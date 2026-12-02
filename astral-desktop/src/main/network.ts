@@ -134,6 +134,16 @@ export function setupNetworkIPC(win: BrowserWindow) {
   ipcMain.handle('network:optimize', async () => {
     logger.info('[Network] Exécution des optimisations réseau (Stack TCP/IP, DNS)...');
     try {
+      const vpnCoex = await detectThirdPartyVpn();
+      if (vpnCoex.thirdPartyActive) {
+        return {
+          success: false,
+          blockedByVpn: true,
+          thirdPartyVpnPreserved: vpnCoex.vpnName,
+          error: `Un VPN tiers (${vpnCoex.vpnName || 'VPN'}) est actuellement actif. Optimisation TCP/IP suspendue pour ne pas dégrader ou couper votre tunnel.`,
+        };
+      }
+
       const readScript = `
         $tcp = netsh int tcp show global
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -218,6 +228,17 @@ export function setupNetworkIPC(win: BrowserWindow) {
   ipcMain.handle('network:restore-tcp-stack', async (_, opts?: { force?: boolean }) => {
     logger.info('[Network] Restauration de la pile TCP/IP d\'origine...');
     try {
+      const vpnCoex = await detectThirdPartyVpn();
+      if (vpnCoex.thirdPartyActive && !opts?.force) {
+        return {
+          success: false,
+          conflict: true,
+          reason: 'third_party_vpn_active',
+          thirdPartyVpnPreserved: vpnCoex.vpnName,
+          message: `Restauration TCP/IP suspendue : ${vpnCoex.vpnName || 'un VPN tiers'} est actif. Déconnectez le VPN avant de restaurer la pile réseau.`,
+        };
+      }
+
       const prefs = loadPreferences();
       const backup = prefs.network?.tcpBackup;
 
@@ -332,6 +353,16 @@ export function setupNetworkIPC(win: BrowserWindow) {
   ipcMain.handle('network:flush-dns-cache', async () => {
     logger.info('[Network] Purge immédiate du cache DNS Windows...');
     try {
+      const vpnCoex = await detectThirdPartyVpn();
+      if (vpnCoex.thirdPartyActive) {
+        return {
+          success: false,
+          blockedByVpn: true,
+          thirdPartyVpnPreserved: vpnCoex.vpnName,
+          error: `${vpnCoex.vpnName || 'Un VPN tiers'} est actif et gère la résolution DNS. Purge DNS ignorée pour éviter toute coupure dans votre navigateur.`,
+        };
+      }
+
       try {
         const helperRes = await executePrivilegedAction('FLUSH_DNS', {});
         if (helperRes.success) {
@@ -524,28 +555,41 @@ export function setupNetworkIPC(win: BrowserWindow) {
 
     logger.info(`[Network] Application du résolveur DNS : ${cleanDns}`);
 
+    const vpnCoex = await detectThirdPartyVpn();
+    if (vpnCoex.thirdPartyActive) {
+      logger.info(`[Network] Modification DNS bloquée car ${vpnCoex.vpnName || 'un VPN tiers'} est actif.`);
+      return {
+        success: false,
+        blockedByVpn: true,
+        thirdPartyVpnPreserved: vpnCoex.vpnName,
+        error: `${vpnCoex.vpnName || 'Un VPN tiers'} est actuellement actif et contrôle la résolution DNS. Déconnectez d'abord ${vpnCoex.vpnName || 'votre VPN'} avant de modifier les DNS Windows.`,
+      };
+    }
+
+    let detectedAdapterName = '';
     try {
       const prefs = loadPreferences();
-      if (!prefs.network?.dnsBackup) {
-        const detectScript = `
-          $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-            $_.Status -eq 'Up' -and
-            $_.InterfaceDescription -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|VPN' -and
-            $_.Name -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
-          } | Select-Object -First 1
-          if ($a) {
-            $dns = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-            [PSCustomObject]@{
-              adapterName = $a.Name
-              interfaceIndex = $a.InterfaceIndex
-              dnsServers = if ($dns) { @($dns) } else { @() }
-              isDhcp = ($dns.Count -eq 0)
-              family = 'IPv4'
-            } | ConvertTo-Json -Compress
-          }
-        `;
-        const detectRes = await runPowerShell(detectScript, { asJson: true, timeout: 3500 });
-        if (detectRes.data) {
+      const detectScript = `
+        $a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+          $_.Status -eq 'Up' -and
+          $_.InterfaceDescription -notmatch 'Nord|NordLynx|NordWhisper|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|VPN' -and
+          $_.Name -notmatch 'Nord|NordLynx|NordWhisper|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
+        } | Select-Object -First 1
+        if ($a) {
+          $dns = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+          [PSCustomObject]@{
+            adapterName = $a.Name
+            interfaceIndex = $a.InterfaceIndex
+            dnsServers = if ($dns) { @($dns) } else { @() }
+            isDhcp = ($dns.Count -eq 0)
+            family = 'IPv4'
+          } | ConvertTo-Json -Compress
+        }
+      `;
+      const detectRes = await runPowerShell(detectScript, { asJson: true, timeout: 3500 });
+      if (detectRes.data) {
+        detectedAdapterName = String(detectRes.data.adapterName || '');
+        if (!prefs.network?.dnsBackup) {
           savePreferences({
             network: {
               ...(prefs.network || {}),
@@ -564,16 +608,30 @@ export function setupNetworkIPC(win: BrowserWindow) {
       logger.warn('[Network] Erreur lors de la capture du backup DNS:', err.message);
     }
 
-    try {
-      const helperRes = await executePrivilegedAction('SET_DNS_PROVIDER', { provider: cleanDns });
-      if (helperRes.success) {
-        return { success: true, dns: cleanDns, servers: helperRes.servers };
+    if (detectedAdapterName === 'Wi-Fi' || detectedAdapterName === 'Ethernet') {
+      try {
+        const helperRes = await executePrivilegedAction('SET_DNS_PROVIDER', { provider: cleanDns });
+        if (helperRes.success) {
+          try {
+            const pCurrent = loadPreferences();
+            savePreferences({
+              network: {
+                ...(pCurrent.network || {}),
+                lastAppliedDns: {
+                  adapterName: detectedAdapterName,
+                  isDhcp: cleanDns === 'auto',
+                  dnsServers: helperRes.servers || [],
+                  appliedAt: new Date().toISOString(),
+                },
+              },
+            });
+          } catch {}
+          return { success: true, dns: cleanDns, servers: helperRes.servers };
+        }
+      } catch (err: any) {
+        logger.warn('[Network] Helper indisponible pour DNS, passage en secours direct:', err.message);
       }
-    } catch (err: any) {
-      logger.warn('[Network] Helper indisponible pour DNS, passage en secours direct:', err.message);
     }
-
-    const vpnCoex = await detectThirdPartyVpn();
 
     let primary = '1.1.1.1';
     let secondary = '1.0.0.1';
@@ -594,8 +652,8 @@ export function setupNetworkIPC(win: BrowserWindow) {
       ? `
         $adapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
           $_.Status -eq 'Up' -and
-          $_.InterfaceDescription -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|VPN' -and
-          $_.Name -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
+          $_.InterfaceDescription -notmatch 'Nord|NordLynx|NordWhisper|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|VPN' -and
+          $_.Name -notmatch 'Nord|NordLynx|NordWhisper|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
         }
         foreach ($a in $adapters) {
           Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue
@@ -607,8 +665,8 @@ export function setupNetworkIPC(win: BrowserWindow) {
       : `
         $adapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
           $_.Status -eq 'Up' -and
-          $_.InterfaceDescription -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|VPN' -and
-          $_.Name -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
+          $_.InterfaceDescription -notmatch 'Nord|NordLynx|NordWhisper|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|VPN' -and
+          $_.Name -notmatch 'Nord|NordLynx|NordWhisper|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
         }
         foreach ($a in $adapters) {
           Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses ('${primary}', '${secondary}') -ErrorAction SilentlyContinue
@@ -631,7 +689,7 @@ export function setupNetworkIPC(win: BrowserWindow) {
           network: {
             ...(pCurrent.network || {}),
             lastAppliedDns: {
-              adapterName: '',
+              adapterName: detectedAdapterName,
               isDhcp: isAuto,
               dnsServers: isAuto ? [] : [primary, secondary],
               appliedAt: new Date().toISOString(),
@@ -653,6 +711,17 @@ export function setupNetworkIPC(win: BrowserWindow) {
   ipcMain.handle('network:restore-previous-dns', async (_, opts?: { force?: boolean }) => {
     logger.info('[Network] Restauration des serveurs DNS précédents...');
     try {
+      const vpnCoex = await detectThirdPartyVpn();
+      if (vpnCoex.thirdPartyActive && !opts?.force) {
+        return {
+          success: false,
+          conflict: true,
+          reason: 'third_party_vpn_active',
+          thirdPartyVpnPreserved: vpnCoex.vpnName,
+          message: `Restauration DNS suspendue : ${vpnCoex.vpnName || 'un VPN tiers'} est actif. Déconnectez-le avant de restaurer les DNS d'origine.`,
+        };
+      }
+
       const prefs = loadPreferences();
       const backup = prefs.network?.dnsBackup;
 
@@ -933,7 +1002,7 @@ export function setupNetworkIPC(win: BrowserWindow) {
       }
 
       const pCloudflare = await measureTcpProbe('1.1.1.1', 443, 600);
-      const pGoogle = await measureTcpProbe('8.8.8.8', 53, 600);
+      const pGoogle = await measureTcpProbe('8.8.8.8', 443, 600);
 
       return {
         success: true,

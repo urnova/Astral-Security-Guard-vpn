@@ -43,9 +43,9 @@ export interface ObservationDimension {
 
 export interface BriefObservations {
   protection: ObservationDimension;
-  storage:    ObservationDimension;
-  workload:   ObservationDimension;
-  network:    ObservationDimension;
+  storage: ObservationDimension;
+  workload: ObservationDimension;
+  network: ObservationDimension;
 }
 
 export interface ContextualAction {
@@ -71,24 +71,24 @@ export interface DailyBrief {
 
 interface Props {
   gamingActive: boolean;
-  currentGame:  string | null;
-  onTabChange:  (id: string) => void;
-  firstName:    string;
+  currentGame: string | null;
+  onTabChange: (id: string) => void;
+  firstName: string;
 }
 
 export default function Dashboard({ gamingActive, currentGame, onTabChange, firstName }: Props) {
   const { metrics, securityStatus } = useSystem();
-  const [cpuHist, setCpuHist]   = useState<number[]>([]);
-  const [ramHist, setRamHist]   = useState<number[]>([]);
+  const [cpuHist, setCpuHist] = useState<number[]>([]);
+  const [ramHist, setRamHist] = useState<number[]>([]);
   const [pingHist, setPingHist] = useState<number[]>([]);
-  const [ping, setPing]         = useState<number>(18);
-  const [events, setEvents]     = useState<{ title: string; desc: string; tag: string; when: string }[]>([]);
-  const [brief, setBrief]       = useState<DailyBrief | null>(null);
+  const [ping, setPing] = useState<number>(0);
+  const [events, setEvents] = useState<{ title: string; desc: string; tag: string; when: string }[]>([]);
+  const [brief, setBrief] = useState<DailyBrief | null>(null);
   const [loadingBrief, setLoadingBrief] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number>(0);
   const [cooldownRemaining, setCooldownRemaining] = useState<number>(0);
   const [vpnConnected, setVpnConnected] = useState(false);
-  const [vpnNode, setVpnNode]           = useState('');
+  const [vpnNode, setVpnNode] = useState('');
 
   // VPN status listener
   useEffect(() => {
@@ -101,16 +101,20 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
         setVpnConnected(false);
         setVpnNode('');
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
-    const c1 = api.on?.('vpn:connected', (d: any) => {
-      setVpnConnected(true);
-      if (d?.serverName) setVpnNode(d.serverName);
-    });
-    const c2 = api.on?.('vpn:disconnected', () => {
-      setVpnConnected(false);
-      setVpnNode('');
-    });
+    const handleVpnUpdate = (d: any) => {
+      const isConn = Boolean(d?.connected || d?.state === 'connected' || d?.type === 'connected');
+      setVpnConnected(isConn);
+      if (isConn && (d?.serverName || d?.server)) {
+        setVpnNode(d.serverName || d.server);
+      } else if (!isConn) {
+        setVpnNode('');
+      }
+    };
+
+    const c1 = api.on?.('vpn:state-changed', handleVpnUpdate);
+    const c2 = api.on?.('vpn-event', handleVpnUpdate);
     return () => { c1?.(); c2?.(); };
   }, []);
 
@@ -164,14 +168,15 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
     // Chargement initial unique au montage (utilise le cache si disponible)
     refreshBrief(false);
 
-    // Live ping polling léger toutes les 5s pour la latence réseau
+    // Chargement initial + écoute événementielle (évite un polling réseau agressif en arrière-plan)
     const checkPing = () => {
+      if (document.visibilityState !== 'visible') return;
       api?.getPing?.().then((res: any) => {
         if (res?.ping && res.ping > 0) setPing(res.ping);
-      }).catch(() => {});
+      }).catch(() => { });
     };
     checkPing();
-    const pingTimer = setInterval(checkPing, 5000);
+    const pingTimer = setInterval(checkPing, 30000);
 
     const cleanupPing = api?.on?.('doctor:ping-update', (d: any) => {
       if (d?.ping && d.ping > 0) setPing(d.ping);
@@ -188,16 +193,20 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
           const items = scRes?.history || [];
           if (Array.isArray(items)) {
             items.slice(0, 8).forEach((it: any) => {
+              const isSafe = it.status === 'safe' || it.status === 'threat_remediated_by_defender' || it.verdict === 'clean';
+              const parsedTs = typeof it.timestamp === 'number' ? it.timestamp : (Date.parse(it.timestamp || '') || 0);
               allEvents.push({
                 title: it.fileName || 'Analyse de fichier',
-                desc: it.verdict === 'clean' ? 'Fichier analysé — sain' : `Menace détectée (${it.threatName || 'Suspect'})`,
-                tag: it.verdict === 'clean' ? 'Sain' : 'Alerte',
-                when: it.timestamp ? new Date(it.timestamp).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : 'Récemment',
-                ts: it.timestamp || 0,
+                desc: isSafe
+                  ? (it.status === 'threat_remediated_by_defender' ? 'Menace neutralisée par Defender' : 'Fichier analysé — sain')
+                  : `Menace détectée (${it.threatName || 'Suspect'})`,
+                tag: isSafe ? 'Sain' : 'Alerte',
+                when: parsedTs ? new Date(parsedTs).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : 'Récemment',
+                ts: parsedTs,
               });
             });
           }
-        } catch {}
+        } catch { }
 
         // 2. Historique des notifications (maintenance, vault, updater, vpn)
         try {
@@ -220,7 +229,7 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
               ts: n.timestamp || 0,
             });
           });
-        } catch {}
+        } catch { }
 
         // Tri anti-chronologique et dédup sur titre+tag
         allEvents.sort((a, b) => b.ts - a.ts);
@@ -259,20 +268,20 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
     ? `${metrics.diskFreeGB} Go libres / ${diskTotalGB} Go`
     : 'Disque système C:';
 
-  const pingVal = ping > 0 ? ping : 18;
+  const pingVal: number | string = ping > 0 ? ping : '—';
 
   const METRICS = [
-    { icon: <Cpu size={14} />,      label: 'Processeur',    val: cpu,     unit: '%',  foot: `${metrics?.cpuCores || 8} cœurs logiques`,   hist: cpuHist },
-    { icon: <Zap size={14} />,      label: 'Mémoire vive',  val: ram,     unit: '%',  foot: metrics?.ramTotal ? `${metrics.ramTotal.toFixed(1)} Go au total` : 'Capacité indisponible',     hist: ramHist },
-    { icon: <HardDrive size={14} />,label: 'Disque C:',     val: diskPct, unit: '%',  foot: diskFoot,                                      hist: [], isDisk: true },
-    { icon: <Wifi size={14} />,     label: 'Latence réseau',val: pingVal, unit: ' ms',foot: 'Connexion active (1.1.1.1)',                 hist: pingHist },
+    { icon: <Cpu size={14} />, label: 'Processeur', val: cpu, unit: '%', foot: `${metrics?.cpuCores || 8} cœurs logiques`, hist: cpuHist },
+    { icon: <Zap size={14} />, label: 'Mémoire vive', val: ram, unit: '%', foot: metrics?.ramTotal ? `${metrics.ramTotal.toFixed(1)} Go au total` : 'Capacité indisponible', hist: ramHist },
+    { icon: <HardDrive size={14} />, label: 'Disque C:', val: diskPct, unit: '%', foot: diskFoot, hist: [], isDisk: true },
+    { icon: <Wifi size={14} />, label: 'Latence réseau', val: pingVal, unit: ping > 0 ? ' ms' : '', foot: 'Connexion active (1.1.1.1)', hist: pingHist },
   ];
 
   const QUICK = [
-    { icon: <Shield size={18} />,   label: 'Sécurité & Analyses',  desc: 'Defender, YARA et exclusions',  tab: 'security' },
-    { icon: <Zap size={18} />,      label: 'Maintenance Système',  desc: 'Nettoyage et démarrage',        tab: 'performance' },
-    { icon: <Cpu size={18} />,      label: 'Performance & Matériel',desc: 'Surveillance et processeur',   tab: 'gaming' },
-    { icon: <Lock size={18} />,     label: 'Astral VPN',           desc: 'Tunnels et relais vérifiés',    tab: 'vpn' },
+    { icon: <Shield size={18} />, label: 'Sécurité & Analyses', desc: 'Defender, YARA et exclusions', tab: 'security' },
+    { icon: <Zap size={18} />, label: 'Maintenance Système', desc: 'Nettoyage et démarrage', tab: 'performance' },
+    { icon: <Cpu size={18} />, label: 'Performance & Matériel', desc: 'Surveillance et processeur', tab: 'gaming' },
+    { icon: <Lock size={18} />, label: 'Astral VPN', desc: 'Tunnels et relais vérifiés', tab: 'vpn' },
   ];
 
   // Analyse des observations factuelles
@@ -416,13 +425,13 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
             background: hasAlert
               ? 'linear-gradient(135deg, rgba(38,16,19,0.96) 0%, rgba(26,12,14,0.98) 100%)'
               : hasWarning
-              ? 'linear-gradient(135deg, rgba(38,28,15,0.96) 0%, rgba(26,19,10,0.98) 100%)'
-              : 'linear-gradient(135deg, rgba(20,24,33,0.95) 0%, rgba(15,18,25,0.98) 100%)',
+                ? 'linear-gradient(135deg, rgba(38,28,15,0.96) 0%, rgba(26,19,10,0.98) 100%)'
+                : 'linear-gradient(135deg, rgba(20,24,33,0.95) 0%, rgba(15,18,25,0.98) 100%)',
             border: hasAlert
               ? '1px solid rgba(239, 68, 68, 0.45)'
               : hasWarning
-              ? '1px solid rgba(245, 158, 11, 0.4)'
-              : '1px solid rgba(var(--a1r), 0.22)',
+                ? '1px solid rgba(245, 158, 11, 0.4)'
+                : '1px solid rgba(var(--a1r), 0.22)',
             boxShadow: hasAlert
               ? '0 8px 30px rgba(239, 68, 68, 0.22)'
               : '0 8px 28px rgba(0,0,0,0.4)',

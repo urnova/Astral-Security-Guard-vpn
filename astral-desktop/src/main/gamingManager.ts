@@ -46,6 +46,13 @@ class GamingManager {
   private previousPriority: string | null = null;
   private previousPowerPlanGuid: string | null = null;
   private isGamingActive = false;
+  private cleanupHooks: Array<() => Promise<void> | void> = [];
+
+  public registerCleanupHook(hook: () => Promise<void> | void): void {
+    if (!this.cleanupHooks.includes(hook)) {
+      this.cleanupHooks.push(hook);
+    }
+  }
 
   private stateFilePath: string;
 
@@ -213,8 +220,21 @@ class GamingManager {
    * Restaure intégralement l'état d'origine (priorité, plan d'alimentation, arrêt PresentMon)
    */
   public async restorePreviousState(): Promise<{ restored: boolean; message: string }> {
+    let extraRestored = false;
+    for (const hook of this.cleanupHooks) {
+      try {
+        await hook();
+        extraRestored = true;
+      } catch (e: any) {
+        logger.warn('[GamingManager] Erreur hook de restauration :', e?.message || e);
+      }
+    }
+
     if (!this.isGamingActive && !this.previousPowerPlanGuid) {
-      return { restored: false, message: 'Aucune session active à restaurer.' };
+      return {
+        restored: extraRestored,
+        message: extraRestored ? 'Priorités navigateurs restaurées.' : 'Aucune session active à restaurer.',
+      };
     }
 
     logger.info('[GamingManager] Restauration des paramètres système d\'origine...');

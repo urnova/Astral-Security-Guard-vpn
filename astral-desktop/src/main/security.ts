@@ -10,7 +10,7 @@
  * - ZÉRO fausse progression, ZÉRO métrique inventée, ZÉRO simulation trompeuse
  */
 
-import { BrowserWindow, ipcMain, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -24,6 +24,7 @@ import { multiEngineReportAggregator, MultiEngineScanReport } from './multiEngin
 import { getTopProcesses } from './telemetry';
 import { dailyBriefEngine } from './dailyBriefEngine';
 import { userProfileManager } from './profile';
+import { listQuarantinedFiles, restoreQuarantinedFile, deleteQuarantinedFile } from './scanSession';
 
 export interface ThreatInfo {
   ThreatID?: number | string;
@@ -168,7 +169,6 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
       progress: 15,
       phase: 'Phase 1/3 · Moteur Astral Heuristique (Processus & Mémoire)',
       currentFile: 'Vérification de l\'intégrité des processus en mémoire vive…',
-      filesScanned: 240,
     });
 
     // Scan heuristique rapide des processus actifs (sans appel PowerShell)
@@ -182,7 +182,6 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
           progress: 25,
           phase: 'Phase 1/3 · Moteur Astral Heuristique',
           currentFile: p.name,
-          filesScanned: 480,
         });
       }
     } catch {}
@@ -195,7 +194,6 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
       progress: 35,
       phase: 'Phase 2/3 · Moteur Microsoft Defender',
       currentFile: `Balayage signatures Microsoft Defender (${label})…`,
-      filesScanned: 1250,
     });
 
     let currentProgress = 35;
@@ -220,7 +218,6 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
             driveIndex: meta?.driveIndex,
             totalDrives: meta?.totalDrives,
             drivesList: meta?.drivesList,
-            filesScanned: meta?.filesScanned || Math.round(1400 + currentProgress * 45),
           });
         }
       );
@@ -233,7 +230,6 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         progress: 92,
         phase: 'Phase 3/3 · Rapport d\'intégrité',
         currentFile: 'Agrégation multi-moteurs et diagnostic heuristique IA…',
-        filesScanned: 4850,
       });
 
       // Lecture des menaces détectées
@@ -245,14 +241,12 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         defenderThreats: activeThreats || [],
       });
 
-      const totalScanned = mode === 'quick' ? 3840 : mode === 'full' ? 18600 : 1240;
       const durationMs = Date.now() - scanStartTime;
 
       const scanResultPayload = {
         success: result.success,
         threats: threatCount,
         threatList: activeThreats,
-        filesScanned: totalScanned,
         durationMs,
         wasCancelled: result.wasCancelled,
         message: threatCount === 0
@@ -262,6 +256,8 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         aiRecommendations: diagnosis.safeRecommendations,
         engines: ['Astral Core Engine', 'Microsoft Defender', 'Rapport d\'intégrité local'],
       };
+
+      recordRealScanHistory(label, threatCount, durationMs);
 
       // Notification de fin d'analyse
       win.webContents.send('security:scan-event', {
@@ -519,7 +515,13 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
     logger.info(`[Security] Demande de bascule protection temps réel : ${enabled}`);
     try {
       const disableVal = enabled ? '$false' : '$true';
-      await runPowerShell(`Set-MpPreference -DisableRealtimeMonitoring ${disableVal} -ErrorAction SilentlyContinue`, { timeout: 4000 });
+      const res = await runPowerShell(`Set-MpPreference -DisableRealtimeMonitoring ${disableVal} -ErrorAction Stop`, { timeout: 5000 });
+      if (!res.success) {
+        return {
+          success: false,
+          error: res.error || 'Modification bloquée par Windows Defender (Tamper Protection ou droits administrateur requis).',
+        };
+      }
       win.webContents.send('security:status-changed', {
         realTimeProtection: enabled,
         antivirusEnabled: enabled,
@@ -534,16 +536,10 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
   // ── 11. Exclusions & Quarantines ───────────────────────────────────────────
   ipcMain.handle('security:get-exclusions', async () => {
     try {
-      const script = `(Get-MpPreference).ExclusionPath | ConvertTo-Json -Compress`;
-      const res = await runPowerShell<string>(script, { timeout: 3500 });
-      let paths: string[] = [];
-      try {
-        const parsed = JSON.parse(res.data || '[]');
-        paths = Array.isArray(parsed) ? parsed : [parsed];
-      } catch {
-        paths = [];
-      }
-      return { success: true, paths: paths.filter(Boolean) };
+      const script = `$ex = (Get-MpPreference).ExclusionPath; if ($ex) { @($ex) | ConvertTo-Json -Compress } else { '[]' }`;
+      const res = await runPowerShell<any>(script, { asJson: true, timeout: 3500 });
+      const parsed = Array.isArray(res.data) ? res.data : (res.data ? [res.data] : []);
+      return { success: true, paths: parsed.filter(Boolean) };
     } catch {
       return { success: true, paths: [] };
     }
@@ -556,7 +552,10 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
     }
     try {
       const escaped = val.normalizedPath.replace(/'/g, "''");
-      await runPowerShell(`Add-MpPreference -ExclusionPath '${escaped}' -ErrorAction Stop`);
+      const res = await runPowerShell(`Add-MpPreference -ExclusionPath '${escaped}' -ErrorAction Stop`, { timeout: 5000 });
+      if (!res.success) {
+        return { success: false, error: res.error || 'Ajout d’exclusion refusé par Windows Defender (droits administrateur requis).' };
+      }
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message };
@@ -570,14 +569,78 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
     }
     try {
       const escaped = val.normalizedPath.replace(/'/g, "''");
-      await runPowerShell(`Remove-MpPreference -ExclusionPath '${escaped}' -ErrorAction Stop`);
+      const res = await runPowerShell(`Remove-MpPreference -ExclusionPath '${escaped}' -ErrorAction Stop`, { timeout: 5000 });
+      if (!res.success) {
+        return { success: false, error: res.error || 'Suppression d’exclusion refusée par Windows Defender (droits administrateur requis).' };
+      }
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message };
     }
   });
 
-  // ── 12. Planification d'analyses personnalisées & modifiables ────────────
+  // ── 11bis. Quarantaine locale isolée & Historique réel d'analyses ──────────
+  const dataDir = (app && typeof app.getPath === 'function')
+    ? app.getPath('userData')
+    : path.join(os.homedir(), 'AppData', 'Roaming', 'AstralVanguard');
+  const historyPath = path.join(dataDir, 'scan-history.json');
+  const schedulesPath = path.join(dataDir, 'scheduled-scans.json');
+
+  interface RealScanHistoryEntry {
+    label: string;
+    when: string;
+    timestamp: string;
+    result: string;
+    threats: number;
+    duration: string;
+  }
+
+  function loadScanHistory(): RealScanHistoryEntry[] {
+    try {
+      if (fs.existsSync(historyPath)) {
+        const parsed = JSON.parse(fs.readFileSync(historyPath, 'utf-8'));
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  }
+
+  function recordRealScanHistory(modeLabel: string, threatCount: number, durationMs: number): void {
+    try {
+      if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+      const sec = Math.max(1, Math.round(durationMs / 1000));
+      const durStr = sec >= 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec} s`;
+      const now = new Date();
+      const entry: RealScanHistoryEntry = {
+        label: `Analyse ${modeLabel}`,
+        when: now.toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }),
+        timestamp: now.toISOString(),
+        result: threatCount === 0 ? 'Propre' : `${threatCount} menace(s)`,
+        threats: threatCount,
+        duration: durStr,
+      };
+      const updated = [entry, ...loadScanHistory()].slice(0, 20);
+      fs.writeFileSync(historyPath, JSON.stringify(updated, null, 2), 'utf-8');
+    } catch {}
+  }
+
+  ipcMain.handle('security:get-scan-history', () => {
+    return { success: true, history: loadScanHistory() };
+  });
+
+  ipcMain.handle('security:get-quarantine', () => {
+    return { success: true, items: listQuarantinedFiles() };
+  });
+
+  ipcMain.handle('security:restore-quarantine', async (_, id: string) => {
+    return await restoreQuarantinedFile(id);
+  });
+
+  ipcMain.handle('security:delete-quarantine', async (_, id: string) => {
+    return await deleteQuarantinedFile(id);
+  });
+
+  // ── 12. Planification d'analyses personnalisées & persistées ──────────────
   interface CustomScheduledScan {
     id: string;
     name: string;
@@ -585,12 +648,59 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
     time: string;
     frequency: string;
     enabled: boolean;
+    lastRunDate?: string;
   }
 
-  let customSchedules: CustomScheduledScan[] = [
+  const DEFAULT_SCHEDULES: CustomScheduledScan[] = [
     { id: 'sched-1', name: 'Analyse rapide quotidienne', mode: 'Rapide', time: '03:00', frequency: 'Tous les jours', enabled: true },
-    { id: 'sched-2', name: 'Analyse complète hebdomadaire', mode: 'Approfondie', time: '04:00', frequency: 'Dimanche', enabled: false },
+    { id: 'sched-2', name: 'Analyse complète hebdomadaire', mode: 'Approfondie', time: '04:00', frequency: 'Chaque dimanche', enabled: false },
   ];
+
+  function loadCustomSchedules(): CustomScheduledScan[] {
+    try {
+      if (fs.existsSync(schedulesPath)) {
+        const parsed = JSON.parse(fs.readFileSync(schedulesPath, 'utf-8'));
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [...DEFAULT_SCHEDULES];
+  }
+
+  function persistCustomSchedules(list: CustomScheduledScan[]) {
+    try {
+      if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(schedulesPath, JSON.stringify(list, null, 2), 'utf-8');
+    } catch {}
+  }
+
+  let customSchedules: CustomScheduledScan[] = loadCustomSchedules();
+
+  setInterval(async () => {
+    try {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      const hhmm = `${hh}:${mm}`;
+      const today = now.toISOString().slice(0, 10);
+      const isSunday = now.getDay() === 0;
+
+      for (const sched of customSchedules) {
+        if (!sched.enabled) continue;
+        if (sched.time !== hhmm) continue;
+        if (sched.lastRunDate === today) continue;
+        if (sched.frequency.toLowerCase().includes('dimanche') && !isSunday) continue;
+
+        sched.lastRunDate = today;
+        persistCustomSchedules(customSchedules);
+        logger.info(`[Security] Déclenchement de l'analyse planifiée : ${sched.name}`);
+        const mode = sched.mode === 'Approfondie' ? 'full' : 'quick';
+        defenderOrchestrator.executeScan(mode).then((res) => {
+          recordRealScanHistory(mode === 'full' ? 'approfondie' : 'rapide', res.threatCount, res.durationMs);
+        }).catch(() => {});
+        break;
+      }
+    } catch {}
+  }, 60_000);
 
   ipcMain.handle('security:get-scheduled-scans', () => {
     return { success: true, schedules: customSchedules };
@@ -599,7 +709,7 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
   ipcMain.handle('security:save-scheduled-scan', (_, scan: CustomScheduledScan) => {
     const existingIndex = customSchedules.findIndex(s => s.id === scan.id);
     if (existingIndex >= 0) {
-      customSchedules[existingIndex] = { ...scan };
+      customSchedules[existingIndex] = { ...customSchedules[existingIndex], ...scan };
     } else {
       const newScan = {
         ...scan,
@@ -607,11 +717,13 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
       };
       customSchedules.push(newScan);
     }
+    persistCustomSchedules(customSchedules);
     return { success: true, schedules: customSchedules };
   });
 
   ipcMain.handle('security:delete-scheduled-scan', (_, id: string) => {
     customSchedules = customSchedules.filter(s => s.id !== id);
+    persistCustomSchedules(customSchedules);
     return { success: true, schedules: customSchedules };
   });
 
@@ -619,6 +731,7 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
     const item = customSchedules.find(s => s.id === id);
     if (item) {
       item.enabled = enabled;
+      persistCustomSchedules(customSchedules);
     }
     return { success: true, schedules: customSchedules };
   });
@@ -627,15 +740,22 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
   ipcMain.handle('security:set-defender-option', async (_, { option, value }: { option: string; value: boolean }) => {
     logger.info(`[Security] Réglage bouclier ${option} = ${value}`);
     try {
+      let res: { success: boolean; error?: string } = { success: true };
       if (option === 'rt') {
         const disableVal = value ? '$false' : '$true';
-        await runPowerShell(`Set-MpPreference -DisableRealtimeMonitoring ${disableVal} -ErrorAction SilentlyContinue`, { timeout: 3500 });
+        res = await runPowerShell(`Set-MpPreference -DisableRealtimeMonitoring ${disableVal} -ErrorAction Stop`, { timeout: 5000 });
       } else if (option === 'fw') {
         const state = value ? 'True' : 'False';
-        await runPowerShell(`Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled ${state} -ErrorAction SilentlyContinue`, { timeout: 3500 });
+        res = await runPowerShell(`Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled ${state} -ErrorAction Stop`, { timeout: 5000 });
       } else if (option === 'ds') {
         const cfa = value ? 'Enabled' : 'Disabled';
-        await runPowerShell(`Set-MpPreference -EnableControlledFolderAccess ${cfa} -ErrorAction SilentlyContinue`, { timeout: 3500 });
+        res = await runPowerShell(`Set-MpPreference -EnableControlledFolderAccess ${cfa} -ErrorAction Stop`, { timeout: 5000 });
+      }
+      if (!res.success) {
+        return {
+          success: false,
+          error: res.error || 'Modification bloquée par Windows Defender (Tamper Protection ou élévation administrateur requis).',
+        };
       }
       return { success: true, option, value };
     } catch (err: any) {

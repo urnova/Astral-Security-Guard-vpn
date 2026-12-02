@@ -508,7 +508,7 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 6,
-                  background: livePhaseType === 'download' ? 'rgba(56,189,248,0.18)' : 'rgba(255,255,255,0.03)',
+                  background: livePhaseType === 'download' ? 'rgba(var(--a1r),0.18)' : 'rgba(255,255,255,0.03)',
                   color: livePhaseType === 'download' ? 'var(--a1)' : (liveDownMbps !== null || speedResult?.downloadMbps !== null ? 'var(--text)' : 'var(--muted)'),
                   border: `1px solid ${livePhaseType === 'download' ? 'var(--a1)' : 'var(--border)'}`,
                   transition: 'all 0.2s ease',
@@ -1056,7 +1056,7 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
 
                   <div style={{ padding: '8px 10px', borderRadius: 6, background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)', textAlign: 'center' }}>
                     <small style={{ fontSize: 10, color: 'var(--muted)', display: 'block' }}>Cloudflare Edge</small>
-                    <b style={{ fontSize: 12, color: netInfo?.probes?.cloudflareMs ? '#38bdf8' : 'var(--muted)' }}>
+                    <b style={{ fontSize: 12, color: netInfo?.probes?.cloudflareMs ? 'var(--a1)' : 'var(--muted)' }}>
                       {netInfo?.probes?.cloudflareMs !== null && netInfo?.probes?.cloudflareMs !== undefined ? `${netInfo.probes.cloudflareMs} ms` : '—'}
                     </b>
                     <small style={{ fontSize: 8.5, color: 'var(--muted)', display: 'block', marginTop: 2 }}>Port 443 TCP</small>

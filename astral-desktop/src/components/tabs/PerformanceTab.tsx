@@ -745,7 +745,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     <defs>
                       <linearGradient id="maintGrad" x1="0" y1="0" x2="1" y2="1">
                         <stop offset="0%" stopColor="var(--a1)" />
-                        <stop offset="100%" stopColor="#38bdf8" />
+                        <stop offset="100%" stopColor="var(--a1)" />
                       </linearGradient>
                     </defs>
                     <circle className="bg-c" cx="100" cy="100" r="85" strokeWidth="11" />
@@ -770,8 +770,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                   <div className="center">
                     {maintaining ? (
                       <div>
-                        <RotateCw size={32} className="spin" style={{ color: '#38bdf8', margin: '0 auto 4px' }} />
-                        <div style={{ fontSize: 24, fontWeight: 800, color: '#38bdf8' }}>{Math.max(5, cleanProgress)}%</div>
+                        <RotateCw size={32} className="spin" style={{ color: 'var(--a1)', margin: '0 auto 4px' }} />
+                        <div style={{ fontSize: 24, fontWeight: 800, color: 'var(--a1)' }}>{Math.max(5, cleanProgress)}%</div>
                       </div>
                     ) : lastReport ? (
                       <div>
@@ -792,7 +792,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 </div>
               </div>
 
-              <div style={{ fontSize: 11.5, color: maintaining ? '#38bdf8' : lastReport ? TONE_VAR[reportTone(lastReport)] : 'var(--muted)', fontWeight: 600, minHeight: 20 }}>
+              <div style={{ fontSize: 11.5, color: maintaining ? 'var(--a1)' : lastReport ? TONE_VAR[reportTone(lastReport)] : 'var(--muted)', fontWeight: 600, minHeight: 20 }}>
                 {maintaining
                   ? cleanMsg || 'Purge des fichiers résiduels…'
                   : lastReport
@@ -858,7 +858,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     {cleanItems.filter(i => i.selected && !i.inaccessible).map(item => (
                       <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5 }}>
                         <span style={{ color: 'var(--text)', minWidth: 0 }}>{item.label}</span>
-                        <b style={{ color: '#38bdf8', whiteSpace: 'nowrap' }}>{item.sizeDisplay || item.size}</b>
+                        <b style={{ color: 'var(--a1)', whiteSpace: 'nowrap' }}>{item.sizeDisplay || item.size}</b>
                       </div>
                     ))}
                   </div>
@@ -871,7 +871,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     </div>
                   )}
                   {cleanItems.some(i => i.selected && i.id === 'dxCache') && (
-                    <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.25)', color: '#7dd3fc' }}>
+                    <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(var(--a1r), 0.08)', border: '1px solid rgba(var(--a1r), 0.25)', color: '#7dd3fc' }}>
                       <b>Shaders DirectX :</b> le premier lancement de certains jeux peut être plus lent.
                     </div>
                   )}
@@ -952,8 +952,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                         style={{
                           padding: '8px 12px',
                           borderRadius: 7,
-                          background: item.selected ? 'rgba(56, 189, 248, 0.05)' : 'rgba(255,255,255,0.015)',
-                          border: item.selected ? '1px solid rgba(56, 189, 248, 0.28)' : '1px solid rgba(255,255,255,0.04)',
+                          background: item.selected ? 'rgba(var(--a1r), 0.05)' : 'rgba(255,255,255,0.015)',
+                          border: item.selected ? '1px solid rgba(var(--a1r), 0.28)' : '1px solid rgba(255,255,255,0.04)',
                           cursor: isLocked || maintaining ? 'not-allowed' : 'pointer',
                           display: 'flex',
                           alignItems: 'center',
@@ -973,7 +973,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                               border: `1.5px solid ${item.selected ? 'var(--a1)' : 'rgba(255,255,255,0.25)'}`,
                               display: 'grid',
                               placeItems: 'center',
-                              color: '#090d16',
+                              color: 'var(--bg)',
                               flexShrink: 0,
                             }}
                           >
@@ -989,7 +989,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                                 </span>
                               )}
                               {item.warning && !isLocked && (
-                                <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(56, 189, 248, 0.12)', color: '#7dd3fc' }}>
+                                <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(var(--a1r), 0.12)', color: '#7dd3fc' }}>
                                   Optionnel
                                 </span>
                               )}
@@ -1005,7 +1005,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                           style={{
                             fontSize: 11,
                             fontWeight: 700,
-                            color: isLocked ? 'var(--muted)' : item.selected ? '#38bdf8' : 'var(--muted)',
+                            color: isLocked ? 'var(--muted)' : item.selected ? 'var(--a1)' : 'var(--muted)',
                             whiteSpace: 'nowrap',
                             flexShrink: 0,
                           }}
@@ -1024,11 +1024,11 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               {maintaining && (
                 <div style={{ background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 8, padding: 12, marginBottom: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, fontSize: 11.5 }}>
-                    <span style={{ color: '#38bdf8', fontWeight: 600 }}>{cleanMsg || 'Purge en cours…'}</span>
+                    <span style={{ color: 'var(--a1)', fontWeight: 600 }}>{cleanMsg || 'Purge en cours…'}</span>
                     <span className="mono" style={{ fontWeight: 700, color: 'var(--text)' }}>{cleanProgress}%</span>
                   </div>
                   <div className="bar" style={{ height: 5 }}>
-                    <i style={{ width: `${Math.max(5, cleanProgress)}%`, background: 'linear-gradient(90deg, var(--a1), #38bdf8)' }} />
+                    <i style={{ width: `${Math.max(5, cleanProgress)}%`, background: 'linear-gradient(90deg, var(--a1), var(--a1))' }} />
                   </div>
                 </div>
               )}
@@ -1068,7 +1068,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     </div>
                     <div>
                       <span style={{ color: 'var(--muted)' }}>Variation d’espace libre mesurée : </span>
-                      <b style={{ color: '#38bdf8' }}>{((lastReport.observedFreeDeltaBytes || 0) / (1024 * 1024)).toFixed(1)} Mo</b>
+                      <b style={{ color: 'var(--a1)' }}>{((lastReport.observedFreeDeltaBytes || 0) / (1024 * 1024)).toFixed(1)} Mo</b>
                     </div>
                   </div>
                   {errors.length > 0 && (
@@ -1174,9 +1174,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                       borderRadius: 6,
                       fontSize: 11,
                       fontWeight: isActive ? 700 : 500,
-                      background: isActive ? 'rgba(56, 189, 248, 0.15)' : 'rgba(255,255,255,0.03)',
-                      border: isActive ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid rgba(255,255,255,0.06)',
-                      color: isActive ? '#38bdf8' : 'var(--muted)',
+                      background: isActive ? 'rgba(var(--a1r), 0.15)' : 'rgba(255,255,255,0.03)',
+                      border: isActive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid rgba(255,255,255,0.06)',
+                      color: isActive ? 'var(--a1)' : 'var(--muted)',
                       cursor: schedule.enabled ? 'pointer' : 'not-allowed',
                       transition: 'all 0.15s ease',
                     }}
@@ -1217,7 +1217,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     disabled={!schedule.enabled}
                     onChange={e => handleUpdateSchedule({ dayOfWeek: parseInt(e.target.value, 10) })}
                     style={{
-                      background: '#090d16',
+                      background: 'var(--bg)',
                       border: '1px solid var(--border)',
                       borderRadius: 6,
                       padding: '4px 8px',
@@ -1239,7 +1239,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
             </div>
 
             {/* Next run text badge */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: '#38bdf8' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--a1)' }}>
               <span style={{ color: 'var(--muted)' }}>Échéance :</span>
               <span className="mono" style={{ fontWeight: 600 }}>{nextRunText}</span>
             </div>
@@ -1350,7 +1350,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     key={gpu.id || gIdx}
                     style={{
                       background: 'rgba(255,255,255,0.02)',
-                      border: gpu.isPrimary ? '1px solid rgba(56, 189, 248, 0.35)' : '1px solid var(--border)',
+                      border: gpu.isPrimary ? '1px solid rgba(var(--a1r), 0.35)' : '1px solid var(--border)',
                       borderRadius: 10,
                       padding: 16,
                       display: 'flex',
@@ -1365,7 +1365,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                           {gpu.isPrimary ? 'Carte graphique principale' : isVirtual ? 'Adaptateur virtuel (affichage déporté)' : 'Carte graphique secondaire'}
                         </span>
                         {gpu.isPrimary && (
-                          <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', fontWeight: 700 }}>
+                          <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(var(--a1r), 0.15)', color: 'var(--a1)', fontWeight: 700 }}>
                             Principale
                           </span>
                         )}
@@ -1382,7 +1382,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 8, fontSize: 11 }}>
                         <div>
                           <span style={{ color: 'var(--muted)' }}>Pilote installé : </span>
-                          <b style={{ color: '#38bdf8' }}>v{gpu.driverVersionDisplay || '—'}</b>
+                          <b style={{ color: 'var(--a1)' }}>v{gpu.driverVersionDisplay || '—'}</b>
                         </div>
                         {gpu.driverVersionRaw && (
                           <div>
@@ -1400,7 +1400,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
 
                       {/* M3: Live NVIDIA Driver Update Flow */}
                       {gpu.isPrimary && isNvidia && !isVirtual && (
-                        <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: 'rgba(56, 189, 248, 0.04)', border: '1px solid rgba(56, 189, 248, 0.18)' }}>
+                        <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: 'rgba(var(--a1r), 0.04)', border: '1px solid rgba(var(--a1r), 0.18)' }}>
                           {!gpuUpdate.checked ? (
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <span style={{ fontSize: 11, color: 'var(--muted)' }}>Vérification officielle NVIDIA :</span>
@@ -1427,7 +1427,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                           ) : gpuUpdate.updateAvailable ? (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ fontSize: 11.5, fontWeight: 700, color: '#38bdf8' }}>
+                                <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--a1)' }}>
                                   Mise à jour officielle disponible : v{gpuUpdate.latestVersion}
                                 </span>
                                 <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
@@ -1545,13 +1545,13 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                   </span>
                 </div>
                 <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={hardware?.motherboard}>
-                  {hardware?.motherboard || 'ASUS ROG STRIX Z370-F GAMING'}
+                  {hardware?.motherboard || 'Carte mère non détectée'}
                 </div>
 
                 <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 8, fontSize: 11 }}>
                   <div>
                     <span style={{ color: 'var(--muted)' }}>Version BIOS : </span>
-                    <b style={{ color: '#38bdf8' }}>v{hardware?.biosVersion || '3004'}</b>
+                    <b style={{ color: 'var(--a1)' }}>{hardware?.biosVersion ? `v${hardware.biosVersion}` : '—'}</b>
                   </div>
                   {hardware?.biosDate && (
                     <div>
@@ -1562,12 +1562,12 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 </div>
 
                 {/* Statut vérification constructeur */}
-                <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: 'rgba(255, 255, 255, 0.03)', border: '1px solid rgba(255, 255, 255, 0.08)', fontSize: 10.5, color: 'var(--muted)' }}>
-                  <b>Statut vérification en ligne :</b> Consultation manuelle requise (API constructeur propriétaire ASUS non accessible publiquement sans jeton interne pour cette plateforme).
+                <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--line)', fontSize: 10.5, color: 'var(--muted)' }}>
+                  <b>Statut vérification en ligne :</b> Consultation manuelle requise via le site support du fabricant.
                 </div>
 
-                {/* Embedded flash safety guide — accordéon pour ne pas surcharger l'affichage principal */}
-                {(hardware?.motherboardManufacturer?.toLowerCase().includes('asus') || hardware?.motherboard?.toLowerCase().includes('asus') || !hardware?.motherboardManufacturer) && (
+                {/* Embedded flash safety guide — uniquement si carte mère ASUS détectée */}
+                {(hardware?.motherboardManufacturer?.toLowerCase().includes('asus') || hardware?.motherboard?.toLowerCase().includes('asus')) && (
                   <details
                     style={{
                       marginTop: 10,
@@ -1604,18 +1604,18 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 )}
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 10 }}>
                 <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
-                  {hardware?.motherboardManufacturer || 'ASUSTeK COMPUTER INC.'}
+                  {hardware?.motherboardManufacturer || 'Constructeur non détecté'}
                 </span>
                 {hardware?.biosUrl && (
                   <button
                     type="button"
-                    className="btn-ghost"
+                    className="btn btn-ghost btn-sm"
                     onClick={() => api?.openExternal?.(hardware.biosUrl)}
-                    style={{ fontSize: 10.5, padding: '4px 10px', borderRadius: 6, display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
                   >
-                    <span>Page support officiel ASUS ROG</span>
+                    <span>Page support constructeur</span>
                     <ExternalLink size={11} />
                   </button>
                 )}
@@ -1673,7 +1673,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     key={diskNum}
                     style={{
                       background: 'rgba(255, 255, 255, 0.025)',
-                      border: isBootDrive ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid var(--border)',
+                      border: isBootDrive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid var(--border)',
                       borderRadius: 10,
                       padding: '16px',
                       display: 'flex',
@@ -1692,20 +1692,20 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                             height: 36,
                             borderRadius: 8,
                             background: isBootDrive
-                              ? 'rgba(56, 189, 248, 0.16)'
+                              ? 'rgba(var(--a1r), 0.16)'
                               : isHdd
                               ? 'rgba(167, 139, 250, 0.12)'
-                              : 'rgba(56, 189, 248, 0.12)',
+                              : 'rgba(var(--a1r), 0.12)',
                             border: `1px solid ${
                               isBootDrive
-                                ? 'rgba(56, 189, 248, 0.45)'
+                                ? 'rgba(var(--a1r), 0.45)'
                                 : isHdd
                                 ? 'rgba(167, 139, 250, 0.3)'
-                                : 'rgba(56, 189, 248, 0.3)'
+                                : 'rgba(var(--a1r), 0.3)'
                             }`,
                             display: 'grid',
                             placeItems: 'center',
-                            color: isBootDrive ? '#38bdf8' : isHdd ? '#a78bfa' : '#38bdf8',
+                            color: isBootDrive ? 'var(--a1)' : isHdd ? '#a78bfa' : 'var(--a1)',
                             flexShrink: 0,
                           }}
                         >
@@ -1713,7 +1713,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                         </div>
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                            <span style={{ fontSize: 11, fontWeight: 700, color: '#38bdf8' }}>
+                            <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--a1)' }}>
                               {isBootDrive && d.driveLetters
                                 ? `Windows (${d.driveLetters})`
                                 : d.driveLetters
@@ -1750,9 +1750,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                                   fontWeight: 700,
                                   padding: '1px 7px',
                                   borderRadius: 4,
-                                  background: 'rgba(56, 189, 248, 0.2)',
-                                  color: '#38bdf8',
-                                  border: '1px solid rgba(56, 189, 248, 0.45)',
+                                  background: 'rgba(var(--a1r), 0.2)',
+                                  color: 'var(--a1)',
+                                  border: '1px solid rgba(var(--a1r), 0.45)',
                                 }}
                               >
                                 [Système / Démarrage]
@@ -1784,7 +1784,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                                 fontWeight: 600,
                                 padding: '1px 6px',
                                 borderRadius: 4,
-                                background: isHdd ? 'rgba(167, 139, 250, 0.15)' : 'rgba(56, 189, 248, 0.12)',
+                                background: isHdd ? 'rgba(167, 139, 250, 0.15)' : 'rgba(var(--a1r), 0.12)',
                                 color: isHdd ? '#c4b5fd' : '#7dd3fc',
                               }}
                             >
@@ -1850,13 +1850,13 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: 6,
-                          color: '#38bdf8',
-                          borderColor: 'rgba(56, 189, 248, 0.25)',
-                          background: 'rgba(56, 189, 248, 0.06)',
+                          color: 'var(--a1)',
+                          borderColor: 'rgba(var(--a1r), 0.25)',
+                          background: 'rgba(var(--a1r), 0.06)',
                           cursor: 'pointer',
                         }}
                       >
-                        <Sparkles size={12} style={{ color: '#38bdf8' }} />
+                        <Sparkles size={12} style={{ color: 'var(--a1)' }} />
                         <span>Optimiser le lecteur</span>
                       </button>
                     </div>
@@ -2054,7 +2054,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               style={{
                 width: '100%',
                 maxWidth: 660,
-                background: '#090d16',
+                background: 'var(--bg)',
                 border: '1px solid var(--border)',
                 borderRadius: 14,
                 boxShadow: '0 24px 64px rgba(0,0,0,0.85), 0 0 0 1px rgba(255,255,255,0.06)',
@@ -2079,11 +2079,11 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                       width: 32,
                       height: 32,
                       borderRadius: 8,
-                      background: 'rgba(56, 189, 248, 0.15)',
-                      border: '1px solid rgba(56, 189, 248, 0.35)',
+                      background: 'rgba(var(--a1r), 0.15)',
+                      border: '1px solid rgba(var(--a1r), 0.35)',
                       display: 'grid',
                       placeItems: 'center',
-                      color: '#38bdf8',
+                      color: 'var(--a1)',
                     }}
                   >
                     <HardDrive size={16} />
@@ -2118,8 +2118,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                       style={{
                         padding: '12px 14px',
                         borderRadius: 8,
-                        background: 'rgba(56, 189, 248, 0.08)',
-                        border: '1px solid rgba(56, 189, 248, 0.25)',
+                        background: 'rgba(var(--a1r), 0.08)',
+                        border: '1px solid rgba(var(--a1r), 0.25)',
                         fontSize: 12,
                         color: '#cbd5e1',
                         lineHeight: 1.5,
@@ -2129,7 +2129,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                         gap: 10,
                       }}
                     >
-                      <Search size={16} style={{ color: '#38bdf8', flexShrink: 0, marginTop: 2 }} />
+                      <Search size={16} style={{ color: 'var(--a1)', flexShrink: 0, marginTop: 2 }} />
                       <div>
                         {diskJunkScanResult?.errorMessage ? (
                           <span style={{ color: '#f87171' }}>
@@ -2160,7 +2160,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                             <b style={{ fontSize: 12, color: 'var(--text)' }}>{cat.label}</b>
                             <p style={{ margin: '2px 0 0', fontSize: 10.5, color: 'var(--muted)' }}>{cat.desc}</p>
                           </div>
-                          <span style={{ fontSize: 12, fontWeight: 700, color: '#38bdf8' }}>{cat.sizeDisplay}</span>
+                          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--a1)' }}>{cat.sizeDisplay}</span>
                         </div>
                       ))}
                     </div>
@@ -2212,7 +2212,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     >
                       <div>
                         <div style={{ fontSize: 11, color: 'var(--muted)' }}>Espace récupérable sur ce lecteur :</div>
-                        <div style={{ fontSize: 17, fontWeight: 800, color: diskJunkScanResult?.errorMessage ? '#f87171' : '#38bdf8' }}>
+                        <div style={{ fontSize: 17, fontWeight: 800, color: diskJunkScanResult?.errorMessage ? '#f87171' : 'var(--a1)' }}>
                           {diskJunkScanResult?.errorMessage
                             ? '— Indisponible'
                             : (diskJunkScanResult?.totalFormatted || '0 Mo')}

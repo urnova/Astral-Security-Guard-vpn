@@ -24,7 +24,7 @@ function getFpsColor(fps: number | null) {
 }
 
 function getUsageColor(v: number) {
-  return v > 85 ? '#f87171' : v > 65 ? '#facc15' : '#38bdf8';
+  return v > 85 ? '#f87171' : v > 65 ? '#facc15' : 'var(--a1)';
 }
 
 function getPingColor(p: number) {
@@ -35,6 +35,8 @@ function getPingColor(p: number) {
 export default function OverlayHUD() {
   const [metrics, setMetrics]       = useState<Metrics>({ cpu: 0, gpu: null, ramPercent: 0 });
   const [ping, setPing]             = useState<number>(0);
+  const [showFps, setShowFps]       = useState<boolean>(true);
+  const [showCpu, setShowCpu]       = useState<boolean>(true);
   const [presentmon, setPresentmon] = useState<PresentMon>({
     status: '—',
     fps: null,
@@ -69,7 +71,9 @@ export default function OverlayHUD() {
           setMetrics({ cpu, gpu, ramPercent: ram });
         }
       }).catch(() => {});
+    };
 
+    const fetchPing = () => {
       api.getPing?.().then((res: any) => {
         if (typeof res?.ping === 'number') setPing(res.ping);
         else if (typeof res === 'number') setPing(res);
@@ -77,7 +81,9 @@ export default function OverlayHUD() {
     };
 
     fetchMetrics();
-    const interval = setInterval(fetchMetrics, 1000);
+    fetchPing();
+    const interval = setInterval(fetchMetrics, 2000);
+    const pingInterval = setInterval(fetchPing, 15000);
 
     api.getPresentMonStatus?.().then((res: any) => {
       if (res?.data) setPresentmon(res.data);
@@ -101,11 +107,32 @@ export default function OverlayHUD() {
       if (d) setPresentmon(d);
     });
 
+    api.getProfile?.().then((p: any) => {
+      if (p) {
+        if (p.theme) document.documentElement.setAttribute('data-theme', p.theme);
+        if (typeof p.overlayFPS === 'boolean') setShowFps(p.overlayFPS);
+        if (typeof p.overlayCPU === 'boolean') setShowCpu(p.overlayCPU);
+      }
+    }).catch(() => {});
+
+    const c4 = api.on?.('overlay:options-changed', (d: any) => {
+      if (typeof d?.overlayFPS === 'boolean') setShowFps(d.overlayFPS);
+      if (typeof d?.overlayCPU === 'boolean') setShowCpu(d.overlayCPU);
+    });
+
+    const c5 = api.on?.('theme:changed', (d: any) => {
+      const nextTheme = typeof d === 'string' ? d : d?.theme;
+      if (nextTheme) document.documentElement.setAttribute('data-theme', nextTheme);
+    });
+
     return () => {
       clearInterval(interval);
+      clearInterval(pingInterval);
       c1?.();
       c2?.();
       c3?.();
+      c4?.();
+      c5?.();
     };
   }, []);
 
@@ -148,8 +175,8 @@ export default function OverlayHUD() {
         style={{
           width: '100%',
           height: 34,
-          background: '#0d111a',
-          border: '1px solid rgba(255, 255, 255, 0.12)',
+          background: 'var(--surface)',
+          border: '1px solid var(--line)',
           borderRadius: 8,
           boxShadow: 'none',
           display: 'flex',
@@ -168,81 +195,88 @@ export default function OverlayHUD() {
               width: 7,
               height: 7,
               borderRadius: '50%',
-              background: presentmon.isCapturing ? '#4ade80' : '#38bdf8',
+              background: presentmon.isCapturing ? '#4ade80' : 'var(--a1)',
             }}
           />
         </div>
 
         {/* FPS */}
-        <div
-          style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}
-          title={!presentmon.isCapturing ? "PresentMon non installé — FPS indisponibles" : `Capture active · 1% Low: ${presentmon.onePercentLowFps ?? '—'}`}
-        >
-          <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>FPS</span>
-          <span
-            style={{
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-              fontSize: 13,
-              fontWeight: 800,
-              color: getFpsColor(presentmon.fps),
-            }}
-          >
-            {presentmon.fps !== null && presentmon.fps !== undefined ? presentmon.fps : '—'}
-          </span>
-        </div>
+        {showFps && (
+          <>
+            <div
+              style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}
+              title={!presentmon.isCapturing ? "PresentMon non installé — FPS indisponibles" : `Capture active · 1% Low: ${presentmon.onePercentLowFps ?? '—'}`}
+            >
+              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>FPS</span>
+              <span
+                style={{
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                  fontSize: 13,
+                  fontWeight: 800,
+                  color: getFpsColor(presentmon.fps),
+                }}
+              >
+                {presentmon.fps !== null && presentmon.fps !== undefined ? presentmon.fps : '—'}
+              </span>
+            </div>
+            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
+          </>
+        )}
 
-        <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
+        {/* CPU & RAM */}
+        {showCpu && (
+          <>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
+              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>CPU</span>
+              <span
+                style={{
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: getUsageColor(metrics.cpu),
+                }}
+              >
+                {metrics.cpu > 0 ? `${metrics.cpu}%` : '—'}
+              </span>
+            </div>
 
-        {/* CPU */}
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-          <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>CPU</span>
-          <span
-            style={{
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-              fontSize: 12.5,
-              fontWeight: 700,
-              color: getUsageColor(metrics.cpu),
-            }}
-          >
-            {metrics.cpu > 0 ? `${metrics.cpu}%` : '—'}
-          </span>
-        </div>
+            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
 
-        <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
+            {/* GPU */}
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
+              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>GPU</span>
+              <span
+                style={{
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: metrics.gpu !== null && metrics.gpu !== undefined ? getUsageColor(metrics.gpu) : '#94a3b8',
+                }}
+              >
+                {metrics.gpu !== null && metrics.gpu !== undefined ? `${metrics.gpu}%` : '—'}
+              </span>
+            </div>
 
-        {/* GPU */}
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-          <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>GPU</span>
-          <span
-            style={{
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-              fontSize: 12.5,
-              fontWeight: 700,
-              color: metrics.gpu !== null && metrics.gpu !== undefined ? getUsageColor(metrics.gpu) : '#94a3b8',
-            }}
-          >
-            {metrics.gpu !== null && metrics.gpu !== undefined ? `${metrics.gpu}%` : '—'}
-          </span>
-        </div>
+            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
 
-        <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
+            {/* RAM */}
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
+              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>RAM</span>
+              <span
+                style={{
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  color: 'var(--a1)',
+                }}
+              >
+                {metrics.ramPercent > 0 ? `${metrics.ramPercent}%` : '—'}
+              </span>
+            </div>
 
-        {/* RAM */}
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-          <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>RAM</span>
-          <span
-            style={{
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-              fontSize: 12.5,
-              fontWeight: 700,
-              color: '#38bdf8',
-            }}
-          >
-            {metrics.ramPercent > 0 ? `${metrics.ramPercent}%` : '—'}
-          </span>
-        </div>
-
-        <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
+            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
+          </>
+        )}
 
         {/* PING */}
         <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>

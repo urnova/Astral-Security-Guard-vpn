@@ -2,6 +2,18 @@ import { BrowserWindow, screen, app } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { logger } from './logger.ts';
+import { loadPreferences } from './profile.ts';
+import { deleteSessionFile, quarantineSessionFile } from './scanSession.ts';
+import { playNotificationTone, type NotificationToneKind } from '../shared/notificationSound.ts';
+
+type ThemeId = 'vanguard-dark' | 'cyber-cyan' | 'midnight-purple' | 'stealth-oled';
+const THEME_PALETTES: Record<ThemeId, { bg: string; surface: string; line: string; text: string; muted: string; a1: string }> = {
+  'vanguard-dark': { bg: '#131518', surface: '#1b1e23', line: '#2c3037', text: '#eceef0', muted: '#a0a6af', a1: '#8eaee8' },
+  'cyber-cyan': { bg: '#111619', surface: '#191e22', line: '#2a3138', text: '#eceef0', muted: '#a0a6af', a1: '#90b5ce' },
+  'midnight-purple': { bg: '#131218', surface: '#1c1b22', line: '#2d2b38', text: '#eceef0', muted: '#a0a6af', a1: '#b4a9d6' },
+  'stealth-oled': { bg: '#080909', surface: '#121514', line: '#252d29', text: '#e8edea', muted: '#a0a6af', a1: '#9bbdaa' },
+};
+const SEVERITY_ACCENTS = { ok: '#68b894', warn: '#d6ad68', bad: '#df8585', info: '#7aa7d4' };
 
 let popupWin: BrowserWindow | null = null;
 let hideTimer: NodeJS.Timeout | null = null;
@@ -75,7 +87,7 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
     },
   });
 
-  popupWin.setAlwaysOnTop(true, 'screen-saver');
+  popupWin.setAlwaysOnTop(true, 'pop-up-menu');
   popupWin.setMenu(null);
   popupWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   popupWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -93,7 +105,6 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
         const u = new URL(url);
         const scanId = u.searchParams.get('scanId');
         if (scanId) {
-          const { deleteSessionFile } = require('./scanSession');
           deleteSessionFile(scanId, true).catch((e: any) => logger.warn('[DownloadScanner] Erreur deleteSessionFile:', e.message));
         } else {
           const targetPath = decodeURIComponent(u.searchParams.get('file') || '');
@@ -111,7 +122,6 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
         const u = new URL(url);
         const scanId = u.searchParams.get('scanId');
         if (scanId) {
-          const { quarantineSessionFile } = require('./scanSession');
           quarantineSessionFile(scanId).catch((e: any) => logger.warn('[DownloadScanner] Erreur quarantineSessionFile:', e.message));
         } else {
           const targetPath = decodeURIComponent(u.searchParams.get('file') || '');
@@ -171,11 +181,23 @@ export function showAvastStyleDownloadScan({
   const { x, y } = getPopupPosition(popupWidth, popupHeight);
   win.setBounds({ x, y, width: popupWidth, height: popupHeight });
 
+  let themeId: ThemeId = 'vanguard-dark';
+  try {
+    const id = loadPreferences().theme as ThemeId;
+    if (THEME_PALETTES[id]) themeId = id;
+  } catch {}
+  const p = THEME_PALETTES[themeId];
+
   const accentColor =
-    isScanning ? '#38bdf8' :
-    isThreat ? '#ef4444' :
-    isSuspect ? '#f59e0b' :
-    '#22c55e';
+    isScanning ? p.a1 :
+    isThreat ? SEVERITY_ACCENTS.bad :
+    isSuspect ? SEVERITY_ACCENTS.warn :
+    SEVERITY_ACCENTS.ok;
+
+  const toneKind: NotificationToneKind = isThreat ? 'alert' : isSuspect ? 'warning' : isSafe ? 'success' : 'info';
+  const soundScript = soundEnabled && volume > 0 && !isScanning
+    ? `(${playNotificationTone.toString()})(${JSON.stringify(toneKind)}, ${Number(volume.toFixed(2))});`
+    : '';
 
   const statusTitle =
     isScanning ? 'Analyse du téléchargement en cours…' :
@@ -224,6 +246,7 @@ export function showAvastStyleDownloadScan({
     <html>
       <head>
         <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
         <style>
           * { box-sizing: border-box; margin: 0; padding: 0; }
           html, body { width: 100%; height: 100%; }
@@ -243,8 +266,9 @@ export function showAvastStyleDownloadScan({
           .card {
             width: 100%;
             height: 100%;
-            background: #0d111a;
-            border: 1px solid ${isScanning ? 'rgba(56, 189, 248, 0.45)' : isThreat ? 'rgba(239, 68, 68, 0.55)' : isSuspect ? 'rgba(245, 158, 11, 0.55)' : 'rgba(34, 197, 94, 0.55)'};
+            background: ${p.surface};
+            border: 1px solid ${p.line};
+            border-left: 3px solid ${accentColor};
             border-radius: 10px;
             box-shadow: none;
             padding: ${isMini ? '10px 14px' : '13px 16px 12px'};
@@ -252,12 +276,12 @@ export function showAvastStyleDownloadScan({
             display: flex;
             flex-direction: column;
             justify-content: space-between;
-            color: #f1f5f9;
+            color: ${p.text};
             box-sizing: border-box;
             animation: slideIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
             transition: border-color 0.2s ease;
           }
-          .card:hover { border-color: ${accentColor}; }
+          .card:hover { border-color: ${p.a1}; border-left-color: ${accentColor}; }
           @keyframes slideIn {
             from { transform: translateY(16px); opacity: 0; }
             to   { transform: translateY(0);    opacity: 1; }
@@ -412,63 +436,7 @@ export function showAvastStyleDownloadScan({
         </div>
 
         <script>
-          ${soundEnabled ? `
-          try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const dest = ctx.createGain(); dest.gain.value = ${Math.max(0, Math.min(1, volume)) / 0.7}; dest.connect(ctx.destination);
-            if (ctx.state === 'suspended') ctx.resume();
-            const now = ctx.currentTime;
-            const isScanning = ${isScanning};
-            const isThreat = ${isThreat};
-            const isSuspect = ${isSuspect};
-
-            if (isScanning) {
-              // High-tech subtle radar blip for download detection
-              const osc = ctx.createOscillator();
-              const gain = ctx.createGain();
-              osc.type = 'sine';
-              osc.frequency.setValueAtTime(659.25, now);
-              osc.frequency.exponentialRampToValueAtTime(880, now + 0.08);
-              gain.gain.setValueAtTime(0.045, now);
-              gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-              osc.connect(gain); gain.connect(dest);
-              osc.start(now); osc.stop(now + 0.1);
-            } else if (isThreat) {
-              // Threat warning alarm
-              const osc = ctx.createOscillator();
-              const gain = ctx.createGain();
-              osc.type = 'sawtooth';
-              osc.frequency.setValueAtTime(880, now);
-              osc.frequency.exponentialRampToValueAtTime(440, now + 0.22);
-              gain.gain.setValueAtTime(0.08, now);
-              gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-              osc.connect(gain); gain.connect(dest);
-              osc.start(now); osc.stop(now + 0.26);
-            } else if (isSuspect) {
-              // Caution tone
-              const osc = ctx.createOscillator();
-              const gain = ctx.createGain();
-              osc.type = 'triangle';
-              osc.frequency.setValueAtTime(659.25, now);
-              osc.frequency.exponentialRampToValueAtTime(554.37, now + 0.16);
-              gain.gain.setValueAtTime(0.06, now);
-              gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-              osc.connect(gain); gain.connect(dest);
-              osc.start(now); osc.stop(now + 0.2);
-            } else {
-              // Clean file positive chime
-              const osc = ctx.createOscillator();
-              const gain = ctx.createGain();
-              osc.type = 'sine';
-              osc.frequency.setValueAtTime(587.33, now);
-              osc.frequency.exponentialRampToValueAtTime(880, now + 0.14);
-              gain.gain.setValueAtTime(0.05, now);
-              gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-              osc.connect(gain); gain.connect(dest);
-              osc.start(now); osc.stop(now + 0.18);
-            }
-          } catch(e) {}
-          ` : ''}
+          ${soundScript}
         </script>
       </body>
     </html>

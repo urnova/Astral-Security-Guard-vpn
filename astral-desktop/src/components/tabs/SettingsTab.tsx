@@ -153,7 +153,7 @@ export default function SettingsTab({
   const [betaChannel, setBetaChannel]       = useState(true);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus]     = useState('');
-  const [currentVersion, setCurrentVersion] = useState('0.1.4');
+  const [currentVersion, setCurrentVersion] = useState('');
   const [updateInfo, setUpdateInfo]         = useState<{ version?: string; hasUpdate?: boolean } | null>(null);
 
   const [notifHistory, setNotifHistory] = useState<any[]>([]);
@@ -225,6 +225,11 @@ export default function SettingsTab({
           setReduceAnimations(p.reduceAnimations);
           document.documentElement.classList.toggle('reduce-motion', p.reduceAnimations);
         }
+        if (typeof p.overlayFPS === 'boolean') setOverlayFPS(p.overlayFPS);
+        if (typeof p.overlayCPU === 'boolean') setOverlayCPU(p.overlayCPU);
+        if (typeof p.gamingAutoDetect === 'boolean') setAutoDetectGames(p.gamingAutoDetect);
+        if (typeof p.openAtLogin === 'boolean') setAutostart(p.openAtLogin);
+        if (typeof p.minimizeToTray === 'boolean') setMinimizeToTray(p.minimizeToTray);
         if (p.network) {
           if (typeof p.network.dnsOverHttps === 'boolean') setDohEnabled(p.network.dnsOverHttps);
           if (typeof p.network.ipv6Disabled === 'boolean') setDisableIpv6(p.network.ipv6Disabled);
@@ -233,14 +238,25 @@ export default function SettingsTab({
       }
     }).catch(() => {});
 
-    // Load autostart status
-    api.getAutostart?.().then((res: any) => {
-      if (res && typeof res.openAtLogin === 'boolean') setAutostart(res.openAtLogin);
+    // Load autostart & minimizeToTray from main settings handler
+    api.getSettings?.().then((res: any) => {
+      if (res) {
+        if (typeof res.openAtLogin === 'boolean') setAutostart(res.openAtLogin);
+        if (typeof res.minimizeToTray === 'boolean') setMinimizeToTray(res.minimizeToTray);
+      }
     }).catch(() => {});
 
-    // Load minimize to tray
-    api.getMinimizeToTray?.().then((res: any) => {
-      if (res && typeof res.minimizeToTray === 'boolean') setMinimizeToTray(res.minimizeToTray);
+    // Load AI Brief consent status
+    api.getAiConsent?.().then((res: any) => {
+      if (res?.consent) setAiConsent(res.consent);
+      if (res) setAiConsentInfo(res);
+    }).catch(() => {});
+
+    // Load live gaming detection state
+    api.getGamingSettings?.().then((res: any) => {
+      if (res?.settings && typeof res.settings.autoDetect === 'boolean') {
+        setAutoDetectGames(res.settings.autoDetect);
+      }
     }).catch(() => {});
 
     // Check system Defender status (lecture seule factuelle)
@@ -763,7 +779,7 @@ export default function SettingsTab({
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4, lineHeight: 1.4 }}>
                       {isAdmin
-                        ? 'Droits administrateur enregistrés de manière persistante (tâche système & compatibilité Windows). Aucun avertissement UAC ne sera redemandé au redémarrage ou lors des mises à jour.'
+                        ? 'Droits administrateur actifs pour cette session et enregistrés pour le lancement système. Windows peut toutefois redemander une confirmation UAC lors de certaines mises à jour.'
                         : 'L’application s’exécute actuellement en mode utilisateur standard. Les optimisations système, VPN et antivirus nécessitent les privilèges administrateur.'}
                     </div>
                   </div>
@@ -775,9 +791,9 @@ export default function SettingsTab({
                     style={{
                       fontSize: 11,
                       flexShrink: 0,
-                      borderColor: 'rgba(56, 189, 248, 0.4)',
-                      background: 'rgba(56, 189, 248, 0.12)',
-                      color: '#38bdf8',
+                      borderColor: 'rgba(var(--a1r), 0.4)',
+                      background: 'rgba(var(--a1r), 0.12)',
+                      color: 'var(--a1)',
                       fontWeight: 600,
                     }}
                     onClick={async () => {
@@ -1290,11 +1306,17 @@ export default function SettingsTab({
                 <div className="setting-row">
                   <div className="setting-info">
                     <div className="setting-title">Détection automatique des jeux</div>
-                    <div className="setting-desc">Active automatiquement le mode haute performance au lancement d'un titre Steam, Epic, Riot</div>
+                    <div className="setting-desc">Active la surveillance en arrière-plan au lancement d'un titre Steam, Epic, Riot</div>
                   </div>
                   <div
                     className={`sw ${autoDetectGames ? 'on' : ''}`}
-                    onClick={() => setAutoDetectGames(!autoDetectGames)}
+                    onClick={async () => {
+                      const next = !autoDetectGames;
+                      setAutoDetectGames(next);
+                      await api?.setGamingSetting?.({ key: 'autoDetect', value: next });
+                      await api?.saveUserProfile?.({ gamingAutoDetect: next });
+                      showToast(next ? 'Détection automatique activée' : 'Détection automatique désactivée');
+                    }}
                     role="switch"
                     aria-checked={autoDetectGames}
                     tabIndex={0}
@@ -1304,11 +1326,16 @@ export default function SettingsTab({
                 <div className="setting-row">
                   <div className="setting-info">
                     <div className="setting-title">Afficher les compteurs FPS & 1% Low</div>
-                    <div className="setting-desc">Mesures d'images par seconde en temps réel via PresentMon</div>
+                    <div className="setting-desc">Mesures d'images par seconde en temps réel via PresentMon (si installé)</div>
                   </div>
                   <div
                     className={`sw ${overlayFPS ? 'on' : ''}`}
-                    onClick={() => setOverlayFPS(!overlayFPS)}
+                    onClick={async () => {
+                      const next = !overlayFPS;
+                      setOverlayFPS(next);
+                      await api?.saveUserProfile?.({ overlayFPS: next });
+                      showToast(next ? 'Compteur FPS affiché dans l’overlay' : 'Compteur FPS masqué dans l’overlay');
+                    }}
                     role="switch"
                     aria-checked={overlayFPS}
                     tabIndex={0}
@@ -1317,12 +1344,17 @@ export default function SettingsTab({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Afficher la charge CPU & Mémoire vive</div>
-                    <div className="setting-desc">Taux d'occupation matériel en cours de partie</div>
+                    <div className="setting-title">Afficher la charge CPU, GPU & Mémoire</div>
+                    <div className="setting-desc">Taux d'occupation matériel affiché dans l’overlay</div>
                   </div>
                   <div
                     className={`sw ${overlayCPU ? 'on' : ''}`}
-                    onClick={() => setOverlayCPU(!overlayCPU)}
+                    onClick={async () => {
+                      const next = !overlayCPU;
+                      setOverlayCPU(next);
+                      await api?.saveUserProfile?.({ overlayCPU: next });
+                      showToast(next ? 'Indicateurs CPU/RAM/GPU affichés dans l’overlay' : 'Indicateurs CPU/RAM/GPU masqués');
+                    }}
                     role="switch"
                     aria-checked={overlayCPU}
                     tabIndex={0}
@@ -1611,16 +1643,16 @@ export default function SettingsTab({
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>
-                        Vanguard Core v{currentVersion}
+                        Vanguard Core v{currentVersion || '—'}
                       </span>
                       <span
                         style={{
                           fontSize: 9.5,
                           fontWeight: 700,
                           letterSpacing: '0.06em',
-                          color: '#38bdf8',
-                          background: 'rgba(56, 189, 248, 0.12)',
-                          border: '1px solid rgba(56, 189, 248, 0.35)',
+                          color: 'var(--a1)',
+                          background: 'rgba(var(--a1r), 0.12)',
+                          border: '1px solid rgba(var(--a1r), 0.35)',
                           padding: '1px 6px',
                           borderRadius: '4px',
                           textTransform: 'uppercase',
@@ -1880,7 +1912,7 @@ export default function SettingsTab({
                 </div>
                 <div>
                   <h2 style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)' }}>Vanguard Core</h2>
-                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>v{currentVersion} (Bêta Pré-release) · Application PC de la suite Vanguard par Astral Security</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>v{currentVersion || '—'} (Bêta Pré-release) · Application PC de la suite Vanguard par Astral Security</div>
                 </div>
               </div>
 
@@ -1904,7 +1936,7 @@ export default function SettingsTab({
                 <span>·</span>
                 <span>Pilote : Wintun x64</span>
                 <span>·</span>
-                <span>FPS Engine : PresentMon v2.3</span>
+                <span>FPS Engine : PresentMon v2.0.0</span>
               </div>
             </div>
           )}

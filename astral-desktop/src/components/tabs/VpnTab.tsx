@@ -123,11 +123,11 @@ function CountryRow({
                       <span
                         style={{
                           fontSize: 9.5,
-                          color: '#38bdf8',
-                          background: 'rgba(56,189,248,0.1)',
+                          color: 'var(--a1)',
+                          background: 'rgba(var(--a1r),0.1)',
                           padding: '1px 6px',
                           borderRadius: 4,
-                          border: '1px solid rgba(56,189,248,0.2)',
+                          border: '1px solid rgba(var(--a1r),0.2)',
                         }}
                       >
                         {node.protocolBadge}
@@ -551,13 +551,13 @@ export default function VpnTab() {
       case 'connected':
         return { label: 'DÉCONNECTER', color: '#22c55e', bg: 'rgba(34,197,94,0.22)', border: '#22c55e' };
       case 'preparing':
-        return { label: 'PRÉPARATION…', color: '#38bdf8', bg: 'rgba(56,189,248,0.22)', border: '#38bdf8' };
+        return { label: 'PRÉPARATION…', color: 'var(--a1)', bg: 'rgba(var(--a1r),0.22)', border: 'var(--a1)' };
       case 'connecting':
-        return { label: 'NÉGOCIATION…', color: '#38bdf8', bg: 'rgba(56,189,248,0.22)', border: '#38bdf8' };
+        return { label: 'NÉGOCIATION…', color: 'var(--a1)', bg: 'rgba(var(--a1r),0.22)', border: 'var(--a1)' };
       case 'authenticating':
-        return { label: 'AUTHENTIFICATION…', color: '#38bdf8', bg: 'rgba(56,189,248,0.22)', border: '#38bdf8' };
+        return { label: 'AUTHENTIFICATION…', color: 'var(--a1)', bg: 'rgba(var(--a1r),0.22)', border: 'var(--a1)' };
       case 'assigning_ip':
-        return { label: 'ROUTAGE IP…', color: '#38bdf8', bg: 'rgba(56,189,248,0.22)', border: '#38bdf8' };
+        return { label: 'ROUTAGE IP…', color: 'var(--a1)', bg: 'rgba(var(--a1r),0.22)', border: 'var(--a1)' };
       case 'verifying_tunnel':
         return { label: 'VÉRIFICATION…', color: '#eab308', bg: 'rgba(234,179,8,0.22)', border: '#eab308' };
       case 'reconnecting':
@@ -627,14 +627,14 @@ export default function VpnTab() {
           style={{
             marginBottom: 16,
             padding: '12px 16px',
-            background: 'rgba(56,189,248,0.06)',
-            border: '1px solid rgba(56,189,248,0.2)',
+            background: 'rgba(var(--a1r),0.06)',
+            border: '1px solid rgba(var(--a1r),0.2)',
             borderRadius: 10,
             fontSize: 12,
             lineHeight: 1.5,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, color: '#38bdf8', marginBottom: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, color: 'var(--a1)', marginBottom: 4 }}>
             <Globe size={15} />
             <span>Relais communautaires bénévoles (Projet académique VPN Gate — Université de Tsukuba)</span>
           </div>
@@ -724,9 +724,9 @@ export default function VpnTab() {
                     onClick={() => setShowInstallerModal(true)}
                     className="btn btn-sm"
                     style={{
-                      background: 'rgba(56,189,248,0.2)',
-                      border: '1px solid rgba(56,189,248,0.4)',
-                      color: '#38bdf8',
+                      background: 'rgba(var(--a1r),0.2)',
+                      border: '1px solid rgba(var(--a1r),0.4)',
+                      color: 'var(--a1)',
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 6,
@@ -781,7 +781,7 @@ export default function VpnTab() {
               style={{
                 width: '100%',
                 maxWidth: 540,
-                background: '#0d111a',
+                background: 'var(--bg)',
                 border: '1px solid rgba(255,255,255,0.15)',
                 borderRadius: 14,
                 padding: 24,
@@ -790,7 +790,7 @@ export default function VpnTab() {
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                 <b style={{ fontSize: 15, color: '#fff', display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Shield size={18} style={{ color: '#38bdf8' }} />
+                  <Shield size={18} style={{ color: 'var(--a1)' }} />
                   Installation Accompagnée OpenVPN Community
                 </b>
                 <button
@@ -813,7 +813,7 @@ export default function VpnTab() {
                 </div>
                 <div style={{ marginBottom: 6 }}>
                   <span style={{ color: 'var(--muted)' }}>Source officielle : </span>
-                  <span style={{ color: '#38bdf8', wordBreak: 'break-all' }}>https://build.openvpn.net/downloads/releases/</span>
+                  <span style={{ color: 'var(--a1)', wordBreak: 'break-all' }}>https://build.openvpn.net/downloads/releases/</span>
                 </div>
                 <div style={{ marginBottom: 6 }}>
                   <span style={{ color: 'var(--muted)' }}>Composants système : </span>
@@ -844,9 +844,9 @@ export default function VpnTab() {
                   }}
                   className="btn btn-sm"
                   style={{
-                    background: 'rgba(56,189,248,0.2)',
-                    border: '1px solid rgba(56,189,248,0.5)',
-                    color: '#38bdf8',
+                    background: 'rgba(var(--a1r),0.2)',
+                    border: '1px solid rgba(var(--a1r),0.5)',
+                    color: 'var(--a1)',
                     padding: '8px 16px',
                     fontWeight: 700,
                   }}
@@ -858,139 +858,23 @@ export default function VpnTab() {
           </div>
         )}
 
-        {/* Contrôles de sécurité : Kill Switch et Basculement automatique (Honnêtement désactivés) */}
+        {/* Information factuelle sur les protections avancées (sans faux boutons désactivés) */}
         <div
+          className="card"
           style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
-            gap: 14,
-            marginBottom: 20,
+            padding: '12px 16px',
+            marginBottom: 18,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            borderColor: 'var(--line)',
+            background: 'rgba(255,255,255,0.02)',
           }}
         >
-          {/* Card 1: Kill Switch Pare-Feu */}
-          <div
-            style={{
-              padding: '16px 18px',
-              background: 'rgba(255,255,255,0.02)',
-              border: '1px solid rgba(255,255,255,0.08)',
-              borderRadius: 12,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 14,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-              <div
-                style={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: '50%',
-                  background: 'rgba(255,255,255,0.05)',
-                  display: 'grid',
-                  placeItems: 'center',
-                  color: 'var(--muted)',
-                  flexShrink: 0,
-                  marginTop: 2,
-                }}
-              >
-                <Lock size={18} />
-              </div>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <b style={{ color: '#fff', fontSize: 13 }}>Kill Switch Pare-Feu</b>
-                  <span
-                    style={{
-                      fontSize: 9.5,
-                      fontWeight: 700,
-                      color: 'var(--muted)',
-                      background: 'rgba(255,255,255,0.08)',
-                      border: '1px solid rgba(255,255,255,0.15)',
-                      padding: '2px 7px',
-                      borderRadius: 6,
-                    }}
-                  >
-                    INDISPONIBLE DANS CETTE VERSION
-                  </span>
-                </div>
-                <p style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 4, lineHeight: 1.45 }}>
-                  Indisponible dans cette version v0.1.6. En cas d'interruption du tunnel VPN, votre trafic Internet ordinaire reprend automatiquement sur votre connexion standard.
-                </p>
-              </div>
-            </div>
-
-            <label
-              className="toggle"
-              style={{ transform: 'scale(1.05)', opacity: 0.5, cursor: 'not-allowed', margin: 0, flexShrink: 0 }}
-              title="Indisponible dans cette version"
-            >
-              <input type="checkbox" checked={false} disabled={true} />
-              <span className="toggle-track" />
-              <span className="toggle-thumb" />
-            </label>
-          </div>
-
-          {/* Card 2: Basculement automatique */}
-          <div
-            style={{
-              padding: '16px 18px',
-              background: 'rgba(255,255,255,0.02)',
-              border: '1px solid rgba(255,255,255,0.08)',
-              borderRadius: 12,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 14,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-              <div
-                style={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: '50%',
-                  background: 'rgba(255,255,255,0.05)',
-                  display: 'grid',
-                  placeItems: 'center',
-                  color: 'var(--muted)',
-                  flexShrink: 0,
-                  marginTop: 2,
-                }}
-              >
-                <Zap size={18} />
-              </div>
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <b style={{ color: '#fff', fontSize: 13 }}>Basculement automatique</b>
-                  <span
-                    style={{
-                      fontSize: 9.5,
-                      fontWeight: 700,
-                      color: 'var(--muted)',
-                      background: 'rgba(255,255,255,0.08)',
-                      border: '1px solid rgba(255,255,255,0.15)',
-                      padding: '2px 7px',
-                      borderRadius: 6,
-                    }}
-                  >
-                    NON IMPLÉMENTÉ
-                  </span>
-                </div>
-                <p style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 4, lineHeight: 1.45 }}>
-                  La bascule automatique et transparente entre relais n'est pas implémentée dans cette version v0.1.6.
-                </p>
-              </div>
-            </div>
-
-            <label
-              className="toggle"
-              style={{ transform: 'scale(1.05)', opacity: 0.5, cursor: 'not-allowed', margin: 0, flexShrink: 0 }}
-              title="Non implémenté"
-            >
-              <input type="checkbox" checked={false} disabled={true} />
-              <span className="toggle-track" />
-              <span className="toggle-thumb" />
-            </label>
+          <span className="ico" style={{ flexShrink: 0 }}><Lock size={15} /></span>
+          <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.45 }}>
+            <b style={{ color: 'var(--text)' }}>Comportement du tunnel OpenVPN :</b>{' '}
+            en cas d'arrêt ou de perte du tunnel Vanguard, le routage revient automatiquement sur votre connexion standard (aucun Kill Switch noyau permanent ni bascule multi-relais automatique dans cette version).
           </div>
         </div>
 
@@ -1006,7 +890,7 @@ export default function VpnTab() {
               alignItems: 'center',
               textAlign: 'center',
               padding: 24,
-              background: 'linear-gradient(135deg, rgba(13,17,26,0.95) 0%, rgba(9,11,18,0.98) 100%)',
+              background: 'linear-gradient(135deg, var(--surface) 0%, var(--bg) 100%)',
               border: '1px solid rgba(255,255,255,0.08)',
               borderRadius: 14,
             }}
@@ -1029,7 +913,7 @@ export default function VpnTab() {
                     boxShadow: connected
                       ? '0 0 35px rgba(34,197,94,0.4), inset 0 0 20px rgba(34,197,94,0.2)'
                       : isTransitioning
-                      ? '0 0 35px rgba(56,189,248,0.45), inset 0 0 20px rgba(56,189,248,0.2)'
+                      ? '0 0 35px rgba(var(--a1r),0.45), inset 0 0 20px rgba(var(--a1r),0.2)'
                       : '0 8px 24px rgba(0,0,0,0.6)',
                     display: 'flex',
                     flexDirection: 'column',
@@ -1046,7 +930,7 @@ export default function VpnTab() {
                         position: 'absolute',
                         inset: -8,
                         borderRadius: '50%',
-                        border: '2px dashed #38bdf8',
+                        border: '2px dashed var(--a1)',
                         animation: 'spin 2.5s linear infinite',
                         opacity: 0.85,
                       }}
@@ -1221,7 +1105,7 @@ export default function VpnTab() {
                       <ArrowDown size={12} />
                       <span>{fmtBytes(downBytes)} reçus</span>
                     </span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--a1)' }}>
                       <ArrowUp size={12} />
                       <span>{fmtBytes(upBytes)} envoyés</span>
                     </span>
@@ -1375,13 +1259,12 @@ export default function VpnTab() {
             </div>
           </div>
         </div>
-      </div>
 
       {/* ── Connexion via profil importé (VPNBook / OVPN utilisateur) ─────── */}
-      <div style={{ padding: '0 16px 16px' }}>
+      <div style={{ marginTop: 18 }}>
         <div style={{
-          border: '1px solid var(--border)',
-          borderRadius: 8,
+          border: '1px solid var(--line)',
+          borderRadius: 'var(--r-md)',
           overflow: 'hidden',
         }}>
           <button
@@ -1392,7 +1275,7 @@ export default function VpnTab() {
               alignItems: 'center',
               justifyContent: 'space-between',
               padding: '10px 14px',
-              background: 'var(--surface-2)',
+              background: 'rgba(255,255,255,0.03)',
               border: 'none',
               cursor: 'pointer',
               fontSize: 13,
@@ -1413,7 +1296,7 @@ export default function VpnTab() {
                 Import manuel : ce n'est pas un catalogue automatique. Choisissez un fichier <code>.ovpn</code> fourni par votre service (ex. VPNBook) et saisissez vos identifiants.
                 Les identifiants ne sont jamais enregistrés sur disque.{' '}
                 <a href="https://www.vpnbook.com/" target="_blank" rel="noopener noreferrer"
-                   style={{ color: 'var(--accent)', textDecoration: 'none' }}>
+                   style={{ color: 'var(--a1)', textDecoration: 'none' }}>
                   vpnbook.com
                 </a>{' '}→ onglet "Free OpenVPN Account" pour les credentials du jour.
               </p>
@@ -1450,7 +1333,7 @@ export default function VpnTab() {
                   style={{
                     width: '100%', fontSize: 11, fontFamily: 'monospace',
                     padding: 8, borderRadius: 4, border: '1px solid var(--border)',
-                    background: 'var(--surface-2)', color: 'var(--text)',
+                    background: 'var(--bg-elevated)', color: 'var(--text)',
                     resize: 'vertical', boxSizing: 'border-box',
                   }}
                 />
@@ -1469,7 +1352,7 @@ export default function VpnTab() {
                   style={{
                     width: '100%', fontSize: 12, padding: '6px 8px',
                     borderRadius: 4, border: '1px solid var(--border)',
-                    background: 'var(--surface-2)', color: 'var(--text)', boxSizing: 'border-box',
+                    background: 'var(--bg-elevated)', color: 'var(--text)', boxSizing: 'border-box',
                   }}
                 />
               </div>
@@ -1488,8 +1371,8 @@ export default function VpnTab() {
                     autoComplete="off"
                     style={{
                       width: '100%', fontSize: 12, padding: '6px 8px',
-                      borderRadius: 4, border: '1px solid var(--border)',
-                      background: 'var(--surface-2)', color: 'var(--text)', boxSizing: 'border-box',
+                      borderRadius: 4, border: '1px solid var(--line)',
+                      background: 'var(--bg)', color: 'var(--text)', boxSizing: 'border-box',
                     }}
                   />
                 </div>
@@ -1505,8 +1388,8 @@ export default function VpnTab() {
                     autoComplete="off"
                     style={{
                       width: '100%', fontSize: 12, padding: '6px 8px',
-                      borderRadius: 4, border: '1px solid var(--border)',
-                      background: 'var(--surface-2)', color: 'var(--text)', boxSizing: 'border-box',
+                      borderRadius: 4, border: '1px solid var(--line)',
+                      background: 'var(--bg)', color: 'var(--text)', boxSizing: 'border-box',
                     }}
                   />
                 </div>
@@ -1602,6 +1485,7 @@ export default function VpnTab() {
             </div>
           )}
         </div>
+      </div>
       </div>
     </div>
   );

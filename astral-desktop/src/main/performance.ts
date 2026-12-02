@@ -16,6 +16,7 @@ import {
 } from './maintenanceManager';
 import { loadPreferences, savePreferences } from './profile';
 import { notifyScheduleChanged } from './maintenanceScheduler';
+import { gamingManager } from './gamingManager';
 import os from 'os';
 
 export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: string, body: string, opts?: any) => void) {
@@ -667,5 +668,22 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
     } catch {
       return { success: true, disks: [] };
     }
+  });
+
+  ipcMain.handle('perf:gaming-mode-on', async () => {
+    const status = gamingManager.getStatus();
+    if (status.isGamingActive) {
+      return { success: true, active: true, game: status.activeGameName };
+    }
+    return {
+      success: false,
+      active: false,
+      message: 'Sélectionnez ou lancez un jeu depuis l’onglet Gaming pour appliquer le profil de performances.',
+    };
+  });
+
+  ipcMain.handle('perf:gaming-mode-off', async () => {
+    const restoreRes = await gamingManager.restorePreviousState();
+    return { success: true, active: false, restored: restoreRes.restored, message: restoreRes.message };
   });
 }

@@ -50,7 +50,7 @@ export async function detectThirdPartyVpn(): Promise<ThirdPartyVpnStatus> {
   try {
     const script = `
       $vpnAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
-        $_.Status -eq 'Up' -and ($_.InterfaceDescription + ' ' + $_.Name) -match 'nordlynx|wireguard|tap-windows|openvpn|proton|surfshark|mullvad|tailscale|cloudflare|warp|wintun'
+        $_.Status -eq 'Up' -and ($_.InterfaceDescription + ' ' + $_.Name) -match 'nordlynx|nordwhisper|nordvpn|wireguard|tap-windows|openvpn|proton|expressvpn|surfshark|mullvad|tailscale|cloudflare|warp|wintun'
       } | Select-Object Name, InterfaceAlias, InterfaceIndex, InterfaceDescription
 
       $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { 

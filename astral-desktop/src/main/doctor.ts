@@ -4,7 +4,7 @@ import { logger } from './logger';
 import { createRollbackSnapshot } from './rollback';
 import { detectThirdPartyVpn } from './vpn';
 import { executePrivilegedAction } from './privilegedHelper';
-import { measureNativePing } from './nativePing';
+import { measureNativePing, measureProbeSeries } from './nativePing';
 
 export type SystemMode = 'gaming' | 'office' | 'shield' | 'eco';
 
@@ -27,10 +27,10 @@ export async function executeSosPing(): Promise<{
 }> {
   logger.info('Exécution de la procédure d\'urgence SOS Déblocage Ping (1002ms)...');
 
-  // 1. Measure Ping Before
+  // 1. Measure Ping Before (TCP 443 to avoid triggering third-party VPN port-53 DNS filters)
   let pingBefore = 0;
   try {
-    pingBefore = await measureNativePing('1.1.1.1', 53, 2000);
+    pingBefore = await measureNativePing('1.1.1.1', 443, 2000);
   } catch {}
 
   // 2. Create lightweight local .reg & system rollback snapshot before modifications
@@ -83,7 +83,7 @@ export async function executeSosPing(): Promise<{
   // 3. Measure Ping After
   let pingAfter = 0;
   try {
-    pingAfter = await measureNativePing('1.1.1.1', 53, 2000);
+    pingAfter = await measureNativePing('1.1.1.1', 443, 2000);
   } catch {}
 
   logger.info(`SOS Ping complété avec succès ! Ping avant : ${pingBefore}ms, après : ${pingAfter}ms`);
@@ -206,10 +206,50 @@ export function setupDoctorIPC(win: BrowserWindow) {
 
   ipcMain.handle('doctor:get-ping', async () => {
     try {
-      const ping = await measureNativePing('1.1.1.1', 53, 2000);
+      const ping = await measureNativePing('1.1.1.1', 443, 1500);
       return { success: ping > 0, ping: ping > 0 ? ping : null };
     } catch {
       return { success: false, ping: null };
+    }
+  });
+
+  // ── Real Lag & Bufferbloat Diagnosis (non-destructive) ──────────────────────
+  ipcMain.handle('doctor:diagnose-lag', async () => {
+    try {
+      const [probeCloudflare, vpnCoex] = await Promise.all([
+        measureProbeSeries('1.1.1.1', 443, 5, 1200),
+        detectThirdPartyVpn(),
+      ]);
+
+      const issues: string[] = [];
+      if (vpnCoex.thirdPartyActive) {
+        issues.push(`Tunnel VPN actif (${vpnCoex.vpnName || 'VPN tiers'}) : Vanguard préserve vos routes et DNS sans modification.`);
+      }
+      if (probeCloudflare.medianLatencyMs === null) {
+        issues.push('Cible 1.1.1.1:443 injoignable — vérifiez la passerelle ou le tunnel VPN actif.');
+      } else {
+        if (probeCloudflare.medianLatencyMs > 120) {
+          issues.push(`Latence médiane élevée (${probeCloudflare.medianLatencyMs} ms).`);
+        }
+        if ((probeCloudflare.jitterMs ?? 0) > 25) {
+          issues.push(`Instabilité / gigue détectée (${probeCloudflare.jitterMs} ms).`);
+        }
+      }
+      if (probeCloudflare.probeFailures > 0) {
+        issues.push(`${probeCloudflare.probeFailures}/${probeCloudflare.attempts} sondes TCP perdues.`);
+      }
+
+      return {
+        success: true,
+        medianLatencyMs: probeCloudflare.medianLatencyMs,
+        jitterMs: probeCloudflare.jitterMs,
+        probeFailures: probeCloudflare.probeFailures,
+        thirdPartyVpn: vpnCoex.thirdPartyActive ? vpnCoex : null,
+        issues,
+        status: issues.length === 0 ? 'healthy' : 'attention',
+      };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Diagnostic latence impossible.' };
     }
   });
 
@@ -226,17 +266,19 @@ function setupWatchdog(win: BrowserWindow) {
 
   const measurePing = async () => {
     try {
-      const ping = await measureNativePing('1.1.1.1', 53, 2000);
+      // Éviter tout trafic réseau en arrière-plan lorsque Vanguard est réduit dans la zone de notification
+      if (win.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
+      const ping = await measureNativePing('1.1.1.1', 443, 1500);
       if (ping > 0 && !win.isDestroyed()) {
         win.webContents.send('doctor:ping-update', { ping });
       }
     } catch {}
   };
 
-  // Immediate ping check on startup
-  setTimeout(measurePing, 1500);
+  // Immediate ping check on startup (only if window visible)
+  setTimeout(measurePing, 2000);
 
-  // Background ping monitor every 20 seconds
-  watchdogTimer = setInterval(measurePing, 20000);
+  // Lightweight ping monitor every 30 seconds while visible
+  watchdogTimer = setInterval(measurePing, 30000);
 }
 

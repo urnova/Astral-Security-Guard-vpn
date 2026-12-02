@@ -37,6 +37,7 @@ const ALLOWED_EVENT_CHANNELS = new Set([
   'overlay:state-changed',
   'overlay:toggle',
   'hud:state-changed',
+  'overlay:options-changed',
   'profile:updated',
   'theme:changed',
   'vault:status-changed',
@@ -101,6 +102,10 @@ const api = {
   deleteScheduledScan: (id: string) => ipcRenderer.invoke('security:delete-scheduled-scan', id),
   toggleScheduledScan: (payload: { id: string; enabled: boolean }) => ipcRenderer.invoke('security:toggle-scheduled-scan', payload),
   setDefenderOption: (payload: { option: string; value: boolean }) => ipcRenderer.invoke('security:set-defender-option', payload),
+  getScanHistory: () => ipcRenderer.invoke('security:get-scan-history'),
+  getQuarantine: () => ipcRenderer.invoke('security:get-quarantine'),
+  restoreQuarantine: (id: string) => ipcRenderer.invoke('security:restore-quarantine', id),
+  deleteQuarantine: (id: string) => ipcRenderer.invoke('security:delete-quarantine', id),
 
   // Performance & Maintenance
   getMetrics: () => ipcRenderer.invoke('perf:get-metrics'),

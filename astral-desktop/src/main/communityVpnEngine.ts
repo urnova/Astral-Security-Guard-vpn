@@ -246,20 +246,6 @@ class CommunityVpnEngine {
       path.resolve(currentDir, '../../bin/openvpn.exe'),
     ];
 
-    try {
-      const nordBase = 'C:\\Program Files\\NordVPN';
-      if (fs.existsSync(nordBase)) {
-        const versions = fs.readdirSync(nordBase).filter((f) => /^\d+\./.test(f)).sort().reverse();
-        for (const v of versions) {
-          const p = path.join(nordBase, v, 'Resources\\Binaries\\64bit\\openvpn-nordvpn.exe');
-          if (fs.existsSync(p)) {
-            candidatePaths.unshift(p);
-            break;
-          }
-        }
-      }
-    } catch {}
-
     for (const p of candidatePaths) {
       if (fs.existsSync(p)) return p;
     }
@@ -702,6 +688,17 @@ class CommunityVpnEngine {
     ];
     if (inProgressStates.includes(this.connectionState)) {
       return { success: false, message: 'Une session ou tentative de connexion est déjà en cours.' };
+    }
+
+    const rawId = typeof serverId === 'string' ? serverId.trim() : '';
+    if (!rawId || /[\s/\\;"'`]|^-/.test(rawId)) {
+      this.connectionState = 'error';
+      this.statusMessage = 'Identifiant de relais introuvable.';
+      if (onStateChange) onStateChange(this.getStatus());
+      return {
+        success: false,
+        message: 'Relais introuvable : identifiant invalide.',
+      };
     }
 
     // 1. Identité unique de la tentative (rejette tout événement obsolète d'une tentative passée)

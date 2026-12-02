@@ -116,9 +116,7 @@ export default function DownloadScanModal() {
   const handleQuarantine = async () => {
     if (!api || !scan) return;
     try {
-      const res = api.quarantineScannedFile
-        ? await api.quarantineScannedFile(scan.id)
-        : await api.quarantineFile?.(scan.id);
+      const res = await api.quarantineScannedFile?.(scan.id);
       if (res?.success) {
         setActionNotice(res.message || "Déplacé vers l'espace d'isolement Vanguard.");
         setTimeout(() => setScan(null), 2200);

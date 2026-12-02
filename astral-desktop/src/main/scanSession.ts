@@ -66,7 +66,7 @@ setInterval(() => {
       activeSessions.delete(id);
     }
   }
-}, 60 * 1000);
+}, 60 * 1000).unref();
 
 /**
  * Computes SHA-256 hash of a file synchronously/safely
@@ -388,6 +388,64 @@ export function openSessionFolder(scanId: string): { success: boolean; error?: s
   }
 }
 
+export interface QuarantinedItem {
+  id: string;
+  fileName: string;
+  originalPath: string;
+  threatName: string;
+  sha256: string;
+  sizeBytes: number;
+  quarantinedAtUtc: string;
+}
+
+function resolveSafeQuarantinePath(idOrPath: string): string | null {
+  if (!idOrPath || typeof idOrPath !== 'string') return null;
+  const qDir = path.resolve(getQuarantineDirectory());
+  const baseName = path.basename(idOrPath);
+  if (!baseName.endsWith('.vanguard_quarantine')) return null;
+  const candidate = path.resolve(qDir, baseName);
+  if (!candidate.startsWith(qDir + path.sep)) return null;
+  return candidate;
+}
+
+export function listQuarantinedFiles(): QuarantinedItem[] {
+  try {
+    const qDir = getQuarantineDirectory();
+    if (!fs.existsSync(qDir)) return [];
+    const entries = fs.readdirSync(qDir);
+    const items: QuarantinedItem[] = [];
+    for (const entry of entries) {
+      if (!entry.endsWith('.vanguard_quarantine')) continue;
+      const fullPath = path.join(qDir, entry);
+      const metaPath = `${fullPath}.meta.json`;
+      let meta: any = {};
+      if (fs.existsSync(metaPath)) {
+        try {
+          meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+        } catch {}
+      }
+      let sizeBytes = Number(meta.sizeBytes || 0);
+      if (!sizeBytes) {
+        try { sizeBytes = fs.statSync(fullPath).size; } catch {}
+      }
+      items.push({
+        id: entry,
+        fileName: String(meta.originalName || entry.replace(/\.vanguard_quarantine$/, '')),
+        originalPath: String(meta.originalPath || ''),
+        threatName: String(meta.threatName || 'Fichier isolé'),
+        sha256: String(meta.sha256 || ''),
+        sizeBytes,
+        quarantinedAtUtc: String(meta.quarantinedAtUtc || ''),
+      });
+    }
+    items.sort((a, b) => (b.quarantinedAtUtc || '').localeCompare(a.quarantinedAtUtc || ''));
+    return items;
+  } catch (err: any) {
+    logger.warn('[ScanSession] Erreur listQuarantinedFiles :', err.message);
+    return [];
+  }
+}
+
 /**
  * Restores a quarantined file to an explicit destination path (requires user confirmation)
  */
@@ -396,10 +454,15 @@ export async function restoreQuarantinedFile(
   targetDestinationPath?: string
 ): Promise<{ success: boolean; restoredPath?: string; error?: string }> {
   try {
-    if (!fs.existsSync(quarantineFilePath)) {
+    const resolvedQPath = resolveSafeQuarantinePath(quarantineFilePath) || (
+      fs.existsSync(quarantineFilePath) && path.resolve(quarantineFilePath).startsWith(path.resolve(getQuarantineDirectory()) + path.sep)
+        ? path.resolve(quarantineFilePath)
+        : null
+    );
+    if (!resolvedQPath || !fs.existsSync(resolvedQPath)) {
       return { success: false, error: 'Fichier de quarantaine introuvable.' };
     }
-    const metaPath = `${quarantineFilePath}.meta.json`;
+    const metaPath = `${resolvedQPath}.meta.json`;
     let targetPath = targetDestinationPath;
     if (!targetPath && fs.existsSync(metaPath)) {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
@@ -415,7 +478,16 @@ export async function restoreQuarantinedFile(
     if (fs.existsSync(targetPath)) {
       return { success: false, error: 'Un fichier existe déjà à l\'emplacement de destination.' };
     }
-    fs.renameSync(quarantineFilePath, targetPath);
+    try {
+      fs.renameSync(resolvedQPath, targetPath);
+    } catch (renameErr: any) {
+      if (renameErr.code === 'EXDEV') {
+        fs.copyFileSync(resolvedQPath, targetPath);
+        fs.unlinkSync(resolvedQPath);
+      } else {
+        throw renameErr;
+      }
+    }
     if (fs.existsSync(metaPath)) {
       try { fs.unlinkSync(metaPath); } catch {}
     }
@@ -434,15 +506,20 @@ export async function deleteQuarantinedFile(
   quarantineFilePath: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    if (!fs.existsSync(quarantineFilePath)) {
+    const resolvedQPath = resolveSafeQuarantinePath(quarantineFilePath) || (
+      path.resolve(quarantineFilePath).startsWith(path.resolve(getQuarantineDirectory()) + path.sep)
+        ? path.resolve(quarantineFilePath)
+        : null
+    );
+    if (!resolvedQPath || !fs.existsSync(resolvedQPath)) {
       return { success: true };
     }
-    fs.unlinkSync(quarantineFilePath);
-    const metaPath = `${quarantineFilePath}.meta.json`;
+    fs.unlinkSync(resolvedQPath);
+    const metaPath = `${resolvedQPath}.meta.json`;
     if (fs.existsSync(metaPath)) {
       try { fs.unlinkSync(metaPath); } catch {}
     }
-    logger.info(`[ScanSession] Fichier de quarantaine définitivement purgé : ${quarantineFilePath}`);
+    logger.info(`[ScanSession] Fichier de quarantaine définitivement purgé : ${resolvedQPath}`);
     return { success: true };
   } catch (err: any) {
     logger.error('[ScanSession] Échec de la suppression en quarantaine :', err.message);

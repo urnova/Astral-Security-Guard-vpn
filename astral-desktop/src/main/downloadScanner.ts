@@ -948,6 +948,18 @@ function updateWatchers() {
  * Passive & Discreet USB Sentinel:
  * Detects plugged USB removable drives and performs silent root check
  */
+function getMountedNonSystemDrives(): string[] {
+  const letters = 'DEFGHIJKLMNOPQRSTUVWXYZ';
+  const mounted: string[] = [];
+  for (let i = 0; i < letters.length; i++) {
+    const drv = `${letters[i]}:`;
+    try {
+      if (fs.existsSync(`${drv}\\`)) mounted.push(drv);
+    } catch {}
+  }
+  return mounted;
+}
+
 function setupUsbSentinel() {
   if (usbWatchInterval) {
     clearInterval(usbWatchInterval);
@@ -956,19 +968,34 @@ function setupUsbSentinel() {
 
   if (!currentConfig.usbScanEnabled || !currentConfig.enabled) return;
 
-  // Initial populate of existing removable drives
+  let previousMountedSnapshot = new Set<string>(getMountedNonSystemDrives());
+
+  // Initial populate of existing removable drives once
   runPowerShell(
     `Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 2 } | Select-Object -ExpandProperty DeviceID`,
     { timeout: 3000 }
   ).then((res) => {
     const drives = (res.stdout || '').split(/\r?\n/).map((d) => d.trim()).filter(Boolean);
     drives.forEach((d) => knownRemovableDrives.add(d.toUpperCase()));
-  });
+  }).catch(() => {});
 
-  // Check every 15 seconds with minimal resource usage
+  // Poll pure Node (0 process spawned) every 15s; only invoke PowerShell if a NEW drive letter appears
   usbWatchInterval = setInterval(async () => {
     if (!currentConfig.usbScanEnabled || !currentConfig.enabled) return;
     try {
+      const currentMounted = getMountedNonSystemDrives();
+      const newMountDetected = currentMounted.some((d) => !previousMountedSnapshot.has(d));
+      previousMountedSnapshot = new Set(currentMounted);
+
+      // Cleanup removed drives from memory without PowerShell
+      for (const known of Array.from(knownRemovableDrives)) {
+        if (!currentMounted.includes(known)) {
+          knownRemovableDrives.delete(known);
+        }
+      }
+
+      if (!newMountDetected) return;
+
       const res = await runPowerShell(
         `Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 2 } | Select-Object -ExpandProperty DeviceID`,
         { timeout: 3000 }
@@ -989,7 +1016,7 @@ function setupUsbSentinel() {
           notificationManager.emit({
             category: 'scanner',
             severity: 'info',
-            title: '🔌 Support amovible connecté',
+            title: 'Support amovible connecté',
             message: `Lecteur ${drive} détecté. Analyse passive de sécurité en cours...`,
             dedupKey: `usb-sentinel-${drive}`,
           });
@@ -1008,13 +1035,6 @@ function setupUsbSentinel() {
               }
             });
           }
-        }
-      }
-
-      // Cleanup removed drives from memory
-      for (const known of Array.from(knownRemovableDrives)) {
-        if (!currentDrives.includes(known)) {
-          knownRemovableDrives.delete(known);
         }
       }
     } catch {}

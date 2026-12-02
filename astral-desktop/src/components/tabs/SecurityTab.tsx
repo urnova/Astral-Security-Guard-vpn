@@ -48,16 +48,14 @@ export default function SecurityTab() {
   const [progress, setProgress]       = useState(0);
   const [logs, setLogs]               = useState<ScanLog[]>([]);
   const [scannedFiles, setScannedFiles] = useState(0);
+  const [quarantineItems, setQuarantineItems] = useState<any[]>([]);
   const [threats, setThreats]         = useState(0);
   const [threatDetails, setThreatDetails] = useState<any[]>([]);
   const [duration, setDuration]       = useState(0);
   const [scanMode, setScanMode]       = useState<'Rapide' | 'Approfondie' | 'Personnalisée'>('Rapide');
   const [scanTab, setScanTab]         = useState<ScanTab>('Boucliers');
   const [exclusions, setExclusions]   = useState<string[]>([]);
-  const [history, setHistory]         = useState<{ label: string; when: string; result: string; duration?: string }[]>([
-    { label: 'Analyse rapide multi-moteurs', when: 'Aujourd\'hui 14:22', result: 'Propre', duration: '18 s' },
-    { label: 'Analyse complète', when: 'Hier 03:00', result: 'Propre', duration: '4 min 12 s' },
-  ]);
+  const [history, setHistory]         = useState<{ label: string; when: string; result: string; duration?: string }[]>([]);
   const [schedules, setSchedules]     = useState<ScheduledScan[]>([
     { id: 'sched-1', name: 'Analyse rapide quotidienne', mode: 'Rapide', time: '03:00', frequency: 'Tous les jours', enabled: true },
     { id: 'sched-2', name: 'Analyse approfondie hebdomadaire', mode: 'Approfondie', time: '04:00', frequency: 'Chaque dimanche', enabled: false },
@@ -111,16 +109,28 @@ export default function SecurityTab() {
       }
     }).catch(() => {});
 
-    // Check active threats on mount
-    api.getDailyBrief?.().then((brief: any) => {
-      if (brief && typeof brief.threatsCount === 'number' && brief.threatsCount > 0) {
-        setThreats(brief.threatsCount);
-        if (Array.isArray(brief.threatList) && brief.threatList.length > 0) {
-          setThreatDetails(brief.threatList);
-        }
-        if (brief.aiSummary) setAiReportText(brief.aiSummary);
+    // Check real active threats from Defender history on mount
+    api.getThreats?.().then((res: any) => {
+      const list = Array.isArray(res?.threats) ? res.threats : (Array.isArray(res) ? res : []);
+      if (list.length > 0) {
+        setThreats(list.length);
+        setThreatDetails(list);
         const now = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-        setScanDone(`${brief.threatsCount} menace(s) · ${now}`);
+        setScanDone(`${list.length} menace(s) · ${now}`);
+      }
+    }).catch(() => {});
+
+    // Real persisted scan history
+    api.getScanHistory?.().then((res: any) => {
+      if (Array.isArray(res?.history)) {
+        setHistory(res.history);
+      }
+    }).catch(() => {});
+
+    // Real isolated quarantine files
+    api.getQuarantine?.().then((res: any) => {
+      if (Array.isArray(res?.items)) {
+        setQuarantineItems(res.items);
       }
     }).catch(() => {});
 
@@ -289,6 +299,13 @@ export default function SecurityTab() {
       },
       ...prev.slice(0, 7),
     ]);
+
+    api?.getScanHistory?.().then((res: any) => {
+      if (Array.isArray(res?.history)) setHistory(res.history);
+    }).catch(() => {});
+    api?.getQuarantine?.().then((res: any) => {
+      if (Array.isArray(res?.items)) setQuarantineItems(res.items);
+    }).catch(() => {});
   };
 
   /* Remediation handler: cleans hostile files and updates state live */
@@ -330,10 +347,21 @@ export default function SecurityTab() {
       api?.saveUserProfile?.({ shields: updated }).catch(() => {});
       return updated;
     });
-    try {
-      await api?.setDefenderOption?.({ option: key, value: val });
-    } catch {
-      // Keep state
+    if (key === 'rt' || key === 'fw' || key === 'ds') {
+      try {
+        const res = await api?.setDefenderOption?.({ option: key, value: val });
+        if (res && res.success === false) {
+          setShields(prev => {
+            const reverted = { ...prev, [key]: !val };
+            api?.saveUserProfile?.({ shields: reverted }).catch(() => {});
+            return reverted;
+          });
+          setNotice(res.error || 'Modification refusée par Windows Defender.');
+          setTimeout(() => setNotice(''), 4500);
+        }
+      } catch (err: any) {
+        setNotice(err?.message || 'Erreur lors de la modification Defender.');
+      }
     }
   };
 
@@ -409,7 +437,7 @@ export default function SecurityTab() {
                     <defs>
                       <linearGradient id="grad" x1="0" y1="0" x2="1" y2="1">
                         <stop offset="0%" stopColor={remediating ? '#ef4444' : 'var(--a1)'} />
-                        <stop offset="100%" stopColor={remediating ? '#f87171' : '#38bdf8'} />
+                        <stop offset="100%" stopColor={remediating ? '#f87171' : 'var(--a1)'} />
                       </linearGradient>
                     </defs>
                     <circle className="bg-c" cx="100" cy="100" r="85" strokeWidth="12" />
@@ -576,11 +604,11 @@ export default function SecurityTab() {
                               gap: 6,
                               padding: '4px 10px',
                               borderRadius: 6,
-                              background: isCurrent ? 'rgba(56,189,248,0.15)' : isDone ? 'rgba(34,197,94,0.12)' : 'rgba(255,255,255,0.03)',
-                              border: `1px solid ${isCurrent ? '#38bdf8' : isDone ? '#22c55e' : 'rgba(255,255,255,0.08)'}`,
+                              background: isCurrent ? 'rgba(var(--a1r),0.15)' : isDone ? 'rgba(34,197,94,0.12)' : 'rgba(255,255,255,0.03)',
+                              border: `1px solid ${isCurrent ? 'var(--a1)' : isDone ? '#22c55e' : 'rgba(255,255,255,0.08)'}`,
                               fontSize: 11,
                               fontWeight: 600,
-                              color: isCurrent ? '#38bdf8' : isDone ? '#22c55e' : 'var(--muted)',
+                              color: isCurrent ? 'var(--a1)' : isDone ? '#22c55e' : 'var(--muted)',
                             }}
                           >
                             <HardDrive size={12} />
@@ -650,12 +678,12 @@ export default function SecurityTab() {
                     </div>
                   )}
                   <p style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 4, maxWidth: 380, margin: '6px auto 0', lineHeight: 1.55 }}>
-                    {scannedFiles > 0 ? scannedFiles.toLocaleString('fr-FR') : 'L\'ensemble des'} fichiers et la mémoire vive ont été inspectés sans aucune charge hostile.
+                    Les volumes et processus sélectionnés ont été inspectés sans aucune charge hostile détectée.
                   </p>
                   <div style={{ display: 'flex', justifyContent: 'center', gap: 20, marginTop: 14 }}>
                     <div style={{ textAlign: 'left', fontSize: 11, color: 'var(--dim)' }}>
-                      <div>• Fichiers contrôlés : <strong style={{ color: 'var(--text)' }}>{scannedFiles > 0 ? scannedFiles.toLocaleString('fr-FR') : '4 120'}</strong></div>
-                      <div>• Durée d'analyse : <strong style={{ color: 'var(--text)' }}>{duration > 0 ? `${duration} s` : '18 s'}</strong></div>
+                      <div>• Volumes inspectés : <strong style={{ color: 'var(--text)' }}>{drivesList.length > 0 ? drivesList.join(', ') : 'Système'}</strong></div>
+                      <div>• Durée d'analyse : <strong style={{ color: 'var(--text)' }}>{duration > 0 ? `${duration} s` : '—'}</strong></div>
                     </div>
                     <div style={{ textAlign: 'left', fontSize: 11, color: 'var(--dim)' }}>
                       <div>• Surveillance résidente : <strong style={{ color: 'var(--ok)' }}>Active</strong></div>
@@ -687,9 +715,9 @@ export default function SecurityTab() {
             {/* Metrics counter row */}
             <div className="grid g3 mt" style={{ gap: 10, borderTop: '1px solid var(--line)', paddingTop: 14 }}>
               {[
-                { label: 'Fichiers balayés', val: scannedFiles > 0 ? scannedFiles.toLocaleString('fr-FR') : (scanning ? 'Analyse…' : (scanDone ? '4 120' : '—')) },
+                { label: 'Volumes contrôlés', val: drivesList.length > 0 ? `${drivesList.length} disque(s)` : (scanning ? 'Analyse…' : (scanDone ? 'Terminé' : '—')) },
                 { label: 'Menaces détectées', val: String(threats), isBad: threats > 0 },
-                { label: 'Durée écoulée',   val: duration > 0 ? `${duration} s` : (scanning ? 'En cours' : (scanDone ? '18 s' : '—')) },
+                { label: 'Durée écoulée',   val: duration > 0 ? `${duration} s` : (scanning ? 'En cours' : '—') },
               ].map(({ label, val, isBad }) => (
                 <div key={label} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                   <small className="mut">{label}</small>
@@ -719,9 +747,9 @@ export default function SecurityTab() {
                   onClick={() => setScanTab(t)}
                   style={{
                     border: 'none',
-                    background: active ? 'rgba(56, 189, 248, 0.12)' : 'transparent',
-                    color: active ? '#38bdf8' : 'var(--muted)',
-                    borderBottom: active ? '1px solid rgba(56, 189, 248, 0.4)' : 'none',
+                    background: active ? 'rgba(var(--a1r), 0.12)' : 'transparent',
+                    color: active ? 'var(--a1)' : 'var(--muted)',
+                    borderBottom: active ? '1px solid rgba(var(--a1r), 0.4)' : 'none',
                     padding: '8px 16px',
                     borderRadius: 7,
                     fontSize: 12,
@@ -883,17 +911,72 @@ export default function SecurityTab() {
 
               {/* Quarantaine */}
               <div style={{ marginTop: 24, paddingTop: 16, borderTop: '1px solid var(--line)' }}>
-                <div className="lbl" style={{ margin: '0 0 10px' }}><Lock size={14} /> Quarantaine système isolée</div>
-                <div style={{ padding: '12px 16px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <Shield size={18} style={{ color: 'var(--muted)' }} />
-                    <div>
-                      <span style={{ fontSize: 12, fontWeight: 600 }}>0 fichier actif en quarantaine</span>
-                      <p style={{ fontSize: 11, color: 'var(--dim)', margin: 0 }}>Les fichiers suspects sont isolés avec une extension inerte (.vanguard_quarantine) pour empêcher leur exécution accidentelle. Restauration possible.</p>
-                    </div>
-                  </div>
-                  <span className="chip idle">Sécurisé</span>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <div className="lbl" style={{ margin: 0 }}><Lock size={14} /> Quarantaine système isolée · {quarantineItems.length}</div>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => api?.getQuarantine?.().then((res: any) => Array.isArray(res?.items) && setQuarantineItems(res.items))}
+                  >
+                    <RefreshCw size={12} /> Actualiser
+                  </button>
                 </div>
+
+                {quarantineItems.length === 0 ? (
+                  <div style={{ padding: '12px 16px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Shield size={18} style={{ color: 'var(--muted)' }} />
+                      <div>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>Aucun fichier actif en quarantaine</span>
+                        <p style={{ fontSize: 11, color: 'var(--dim)', margin: 0 }}>Les fichiers suspects isolés reçoivent une extension inerte (.vanguard_quarantine) pour empêcher toute exécution.</p>
+                      </div>
+                    </div>
+                    <span className="chip ok">Sécurisé</span>
+                  </div>
+                ) : (
+                  <div className="list">
+                    {quarantineItems.map((q) => (
+                      <div className="row" key={q.id}>
+                        <span className="ico" style={{ color: 'var(--warn)' }}><Lock size={15} /></span>
+                        <div className="rt">
+                          <b>{q.fileName}</b>
+                          <small className="truncate">{q.threatName} · {q.originalPath}</small>
+                        </div>
+                        <button
+                          className="btn btn-ghost btn-xs"
+                          title="Restaurer à l'emplacement d'origine"
+                          onClick={async () => {
+                            const r = await api?.restoreQuarantine?.(q.id);
+                            if (r?.success) {
+                              setQuarantineItems(prev => prev.filter(x => x.id !== q.id));
+                              setNotice(`Fichier restauré : ${q.fileName}`);
+                            } else {
+                              setNotice(r?.error || 'Restauration impossible.');
+                            }
+                            setTimeout(() => setNotice(''), 3500);
+                          }}
+                        >
+                          <RotateCw size={12} /> Restaurer
+                        </button>
+                        <button
+                          className="btn btn-ghost btn-xs"
+                          title="Supprimer définitivement"
+                          onClick={async () => {
+                            const r = await api?.deleteQuarantine?.(q.id);
+                            if (r?.success) {
+                              setQuarantineItems(prev => prev.filter(x => x.id !== q.id));
+                              setNotice(`Fichier purgé : ${q.fileName}`);
+                            } else {
+                              setNotice(r?.error || 'Suppression impossible.');
+                            }
+                            setTimeout(() => setNotice(''), 3500);
+                          }}
+                        >
+                          <Trash2 size={12} /> Supprimer
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

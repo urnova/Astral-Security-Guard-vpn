@@ -2,6 +2,7 @@ import * as electronModule from 'electron';
 const electronObj: any = electronModule;
 const app = electronObj?.app || electronObj?.default?.app;
 const ipcMain = electronObj?.ipcMain || electronObj?.default?.ipcMain;
+const BrowserWindow = electronObj?.BrowserWindow || electronObj?.default?.BrowserWindow;
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -35,6 +36,8 @@ export interface UserPreferences {
   downloadScannerEnabled: boolean;
   gamingAutoDetect: boolean; // strictly false by default
   hudEnabled: boolean;        // strictly false by default
+  overlayFPS?: boolean;
+  overlayCPU?: boolean;
   previewChannel: boolean;   // beta/preview update channel
   autoUpdateEnabled: boolean; // automatic background download and quiet installation
   adminElevationEnabled: boolean; // user has acknowledged admin requirement
@@ -92,6 +95,8 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   downloadScannerEnabled: true,
   gamingAutoDetect: false,
   hudEnabled: false,
+  overlayFPS: true,
+  overlayCPU: true,
   previewChannel: true,
   autoUpdateEnabled: true,
   adminElevationEnabled: true,
@@ -160,6 +165,8 @@ export function loadPreferences(): UserPreferences {
           downloadScannerEnabled: typeof parsed.downloadScannerEnabled === 'boolean' ? parsed.downloadScannerEnabled : true,
           gamingAutoDetect: typeof parsed.gamingAutoDetect === 'boolean' ? parsed.gamingAutoDetect : false,
           hudEnabled: typeof parsed.hudEnabled === 'boolean' ? parsed.hudEnabled : false,
+          overlayFPS: typeof parsed.overlayFPS === 'boolean' ? parsed.overlayFPS : true,
+          overlayCPU: typeof parsed.overlayCPU === 'boolean' ? parsed.overlayCPU : true,
           previewChannel: typeof parsed.previewChannel === 'boolean' ? parsed.previewChannel : true,
           autoUpdateEnabled: typeof parsed.autoUpdateEnabled === 'boolean' ? parsed.autoUpdateEnabled : true,
           adminElevationEnabled: typeof parsed.adminElevationEnabled === 'boolean' ? parsed.adminElevationEnabled : true,
@@ -221,6 +228,18 @@ export function setupProfileIPC(): void {
   ipcMain.handle('profile:save', (_: any, prefs: Partial<UserPreferences>) => {
     try {
       const saved = savePreferences(prefs);
+      try {
+        if (BrowserWindow && typeof BrowserWindow.getAllWindows === 'function') {
+          for (const w of BrowserWindow.getAllWindows()) {
+            if (w && !w.isDestroyed()) {
+              w.webContents.send('overlay:options-changed', {
+                overlayFPS: saved.overlayFPS !== false,
+                overlayCPU: saved.overlayCPU !== false,
+              });
+            }
+          }
+        }
+      } catch {}
       return { success: true, profile: saved };
     } catch (e: any) {
       return { success: false, error: (e as Error).message };

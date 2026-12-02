@@ -10,7 +10,7 @@ interface Props {
 
 export default function AppTitlebar({ gamingActive, currentGame }: Props) {
   const [isAdmin, setIsAdmin] = useState(true);
-  const [appVersion, setAppVersion] = useState('0.1.0');
+  const [appVersion, setAppVersion] = useState('');
 
   useEffect(() => {
     api?.getAdminStatus?.().then((r: any) => {
@@ -30,16 +30,16 @@ export default function AppTitlebar({ gamingActive, currentGame }: Props) {
           Vanguard Core
         </span>
         <span className="tb-ver" style={{ fontSize: 10, color: 'var(--dim)', background: 'rgba(255,255,255,0.05)', padding: '2px 6px', borderRadius: '4px', border: '1px solid var(--line)' }}>
-          v{appVersion}
+          v{appVersion || '—'}
         </span>
         <span
           style={{
             fontSize: 9.5,
             fontWeight: 700,
             letterSpacing: '0.06em',
-            color: '#38bdf8',
-            background: 'rgba(56, 189, 248, 0.12)',
-            border: '1px solid rgba(56, 189, 248, 0.35)',
+            color: 'var(--a1)',
+            background: 'rgba(var(--a1r), 0.12)',
+            border: '1px solid rgba(var(--a1r), 0.35)',
             padding: '2px 7px',
             borderRadius: '4px',
             textTransform: 'uppercase',

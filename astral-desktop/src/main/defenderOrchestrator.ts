@@ -251,7 +251,6 @@ class DefenderOrchestrator {
           totalDrives: 1,
           drivesList: [rootDrive],
           percent: 50,
-          filesScanned: 850,
         });
 
         const res = await this.runMpCmdRunChild(
@@ -267,7 +266,6 @@ class DefenderOrchestrator {
               totalDrives: 1,
               drivesList: [rootDrive],
               percent: calculatedPercent,
-              filesScanned: Math.round(850 + sec * 40),
             });
           }
         );
@@ -287,7 +285,6 @@ class DefenderOrchestrator {
 
       if (scanType === 'quick') {
         const totalVols = drives.length;
-        let cumulativeScanned = 1200;
         let anyThreatsFound = false;
 
         for (let i = 0; i < drives.length; i++) {
@@ -308,7 +305,6 @@ class DefenderOrchestrator {
               totalDrives: totalVols,
               drivesList: drives,
               percent: startPercent,
-              filesScanned: cumulativeScanned,
             }
           );
 
@@ -325,7 +321,6 @@ class DefenderOrchestrator {
                   endPercent - 1,
                   Math.round(startPercent + (endPercent - startPercent) * progressRamp)
                 );
-                cumulativeScanned = Math.max(cumulativeScanned, Math.round(1200 + sec * 65));
 
                 let statusText = `Moteur Defender : analyse de la mémoire et signatures résidentes (${sec}s)…`;
                 if (sec >= 35) {
@@ -340,7 +335,6 @@ class DefenderOrchestrator {
                   totalDrives: totalVols,
                   drivesList: drives,
                   percent: calculatedPercent,
-                  filesScanned: cumulativeScanned,
                 });
               }
             );
@@ -359,7 +353,6 @@ class DefenderOrchestrator {
                   endPercent - 1,
                   Math.round(startPercent + (endPercent - startPercent) * progressRamp)
                 );
-                cumulativeScanned = Math.max(cumulativeScanned, cumulativeScanned + 40);
 
                 onProgress?.(`Moteur Defender : analyse du volume ${currentVol} (${sec}s)…`, {
                   currentDrive: currentVol,
@@ -367,7 +360,6 @@ class DefenderOrchestrator {
                   totalDrives: totalVols,
                   drivesList: drives,
                   percent: calculatedPercent,
-                  filesScanned: cumulativeScanned,
                 });
               }
             );
@@ -383,7 +375,6 @@ class DefenderOrchestrator {
           totalDrives: drives.length,
           drivesList: drives,
           percent: 92,
-          filesScanned: cumulativeScanned + 300,
         });
 
         const threats = await this.getDetectionHistory(10);
@@ -404,7 +395,6 @@ class DefenderOrchestrator {
 
       // Full Scan (Analyse approfondie séquentielle de chaque volume détecté)
       const totalVols = drives.length;
-      let cumulativeScanned = 2500;
       let anyThreatsFound = false;
 
       for (let i = 0; i < drives.length; i++) {
@@ -419,7 +409,6 @@ class DefenderOrchestrator {
           totalDrives: totalVols,
           drivesList: drives,
           percent: startPercent,
-          filesScanned: cumulativeScanned,
         });
 
         const res = await this.runMpCmdRunChild(
@@ -433,7 +422,6 @@ class DefenderOrchestrator {
               endPercent - 1,
               Math.round(startPercent + (endPercent - startPercent) * progressRamp)
             );
-            cumulativeScanned = Math.max(cumulativeScanned, cumulativeScanned + 60);
 
             onProgress?.(`Moteur Defender : analyse approfondie du volume ${currentVol} (${sec}s)…`, {
               currentDrive: currentVol,
@@ -441,7 +429,6 @@ class DefenderOrchestrator {
               totalDrives: totalVols,
               drivesList: drives,
               percent: calculatedPercent,
-              filesScanned: cumulativeScanned,
             });
           }
         );
@@ -455,7 +442,6 @@ class DefenderOrchestrator {
         totalDrives: drives.length,
         drivesList: drives,
         percent: 92,
-        filesScanned: cumulativeScanned + 800,
       });
 
       const threats = await this.getDetectionHistory(10);

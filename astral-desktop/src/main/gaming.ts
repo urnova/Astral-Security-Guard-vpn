@@ -838,7 +838,62 @@ export function setupGamingIPC(
     autoDetect: false,
   };
 
-  ipcMain.handle('gaming:get-settings', () => ({ success: true, settings: gamingSettings }));
+  ipcMain.handle('gaming:get-settings', () => ({ success: true, settings: gamingSettings }));
+
+  async function restoreBrowserPriorities(settingsObj: any) {
+    const snapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> =
+      settingsObj._browserPrioritySnapshot || [];
+    if (snapshot.length === 0) {
+      logger.info('[Gaming] Browser restore: no snapshot found — nothing to restore.');
+      return { success: true, action: 'restored', restored: 0, note: 'Aucun instantané — aucune restauration effectuée.' };
+    }
+
+    const entries = snapshot.map(e => `[PSCustomObject]@{ pid=${e.pid}; name='${e.name}'; priority='${e.priority}'; startTime='${e.startTime || ''}' }`).join(',');
+    const restoreScript = `
+      \$entries = @(${entries})
+      \$ok = 0; \$fail = 0; \$gone = 0
+      foreach (\$entry in \$entries) {
+        try {
+          \$p = Get-Process -Id \$entry.pid -ErrorAction SilentlyContinue
+          \$entrySt = if (\$entry.startTime) { [string]\$entry.startTime } else { '' }
+          \$pSt = if (\$p -and \$p.StartTime) { \$p.StartTime.ToString('o') } else { '' }
+          if (\$p -and \$p.ProcessName -ieq \$entry.name -and (-not \$entrySt -or \$pSt -eq \$entrySt)) {
+            \$p.PriorityClass = \$entry.priority
+            \$ok++
+          } else {
+            \$gone++
+          }
+        } catch { \$fail++ }
+      }
+      [PSCustomObject]@{ ok=\$ok; fail=\$fail; gone=\$gone } | ConvertTo-Json -Compress
+    `;
+    try {
+      const restoreRes = await runPowerShell<any>(restoreScript, { asJson: true, timeout: 5000 });
+      const ok = restoreRes?.data?.ok ?? 0;
+      const fail = restoreRes?.data?.fail ?? 0;
+      const gone = restoreRes?.data?.gone ?? 0;
+      settingsObj._browserPrioritySnapshot = [];
+      logger.info(`[Gaming] Browser priority restored: ${ok} ok, ${fail} failed, ${gone} already closed or reassigned`);
+      return {
+        success: fail === 0,
+        action: 'restored',
+        restored: ok,
+        failed: fail,
+        alreadyClosed: gone,
+        note: fail > 0 ? `Restauration partielle : ${fail} processus non restaurés.` : undefined,
+      };
+    } catch (e: any) {
+      logger.warn('[Gaming] Browser restore failed:', e.message);
+      return { success: false, error: e.message, restored: 0 };
+    }
+  }
+
+  gamingManager.registerCleanupHook(async () => {
+    const snap = (gamingSettings as any)._browserPrioritySnapshot;
+    if (Array.isArray(snap) && snap.length > 0) {
+      await restoreBrowserPriorities(gamingSettings);
+    }
+  });
 
   ipcMain.handle('gaming:set-mode', async (_evt, payload: { enabled: boolean; profile?: string }) => {
     const { enabled, profile } = payload;
@@ -1003,52 +1058,7 @@ export function setupGamingIPC(
         return { success: false, error: e.message, modified: 0 };
       }
     } else {
-      // Restauration contrôlée avec validation du nom et du StartTime de processus (anti-collision PID)
-      const snapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> =
-        (gamingSettings as any)._browserPrioritySnapshot || [];
-      if (snapshot.length === 0) {
-        logger.info('[Gaming] Browser restore: no snapshot found — nothing to restore.');
-        return { success: true, action: 'restored', restored: 0, note: 'Aucun instantané — aucune restauration effectuée.' };
-      }
-
-      const entries = snapshot.map(e => `[PSCustomObject]@{ pid=${e.pid}; name='${e.name}'; priority='${e.priority}'; startTime='${e.startTime || ''}' }`).join(',');
-      const restoreScript = `
-        \$entries = @(${entries})
-        \$ok = 0; \$fail = 0; \$gone = 0
-        foreach (\$entry in \$entries) {
-          try {
-            \$p = Get-Process -Id \$entry.pid -ErrorAction SilentlyContinue
-            \$entrySt = if (\$entry.startTime) { [string]\$entry.startTime } else { '' }
-            \$pSt = if (\$p -and \$p.StartTime) { \$p.StartTime.ToString('o') } else { '' }
-            if (\$p -and \$p.ProcessName -ieq \$entry.name -and (-not \$entrySt -or \$pSt -eq \$entrySt)) {
-              \$p.PriorityClass = \$entry.priority
-              \$ok++
-            } else {
-              \$gone++
-            }
-          } catch { \$fail++ }
-        }
-        [PSCustomObject]@{ ok=\$ok; fail=\$fail; gone=\$gone } | ConvertTo-Json -Compress
-      `;
-      try {
-        const restoreRes = await runPowerShell<any>(restoreScript, { asJson: true, timeout: 5000 });
-        const ok = restoreRes?.data?.ok ?? 0;
-        const fail = restoreRes?.data?.fail ?? 0;
-        const gone = restoreRes?.data?.gone ?? 0;
-        (gamingSettings as any)._browserPrioritySnapshot = [];
-        logger.info(`[Gaming] Browser priority restored: ${ok} ok, ${fail} failed, ${gone} already closed or reassigned`);
-        return {
-          success: fail === 0,
-          action: 'restored',
-          restored: ok,
-          failed: fail,
-          alreadyClosed: gone,
-          note: fail > 0 ? `Restauration partielle : ${fail} processus non restaurés.` : undefined,
-        };
-      } catch (e: any) {
-        logger.warn('[Gaming] Browser restore failed:', e.message);
-        return { success: false, error: e.message, restored: 0 };
-      }
+      return await restoreBrowserPriorities(gamingSettings);
     }
   });
 
@@ -1239,6 +1249,7 @@ export function startGameDetection(
   // Ne modifie JAMAIS silencieusement les paramètres système.
   // Propose une activation si une application candidate est identifiée.
   gameDetectionInterval = setInterval(async () => {
+    if (!autoDetectEnabled && currentGameIdentity === null) return;
     try {
       const targetPid = currentGameIdentity?.pid || 0;
       const targetName = currentGameIdentity?.name || '';

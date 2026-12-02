@@ -132,9 +132,9 @@ public:
             return "{\"success\":false,\"error\":\"Fournisseur DNS non autorise dans la liste blanche.\",\"errorCode\":\"INVALID_DNS_PROVIDER\"}";
         }
 
-        // Application via netsh sans shell CMD
-        // Pour les interfaces actives, configurer l'adresse DNS
+        // Application via netsh sans shell CMD sur les interfaces physiques connues
         std::vector<std::wstring> interfaces = { L"Wi-Fi", L"Ethernet" };
+        int updatedCount = 0;
 
         for (const auto& iface : interfaces) {
             STARTUPINFOW si = { sizeof(si) };
@@ -151,23 +151,32 @@ public:
 
             if (CreateProcessW(NULL, cmdLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
                 WaitForSingleObject(pi.hProcess, 4000);
+                DWORD exitCode = 1;
+                GetExitCodeProcess(pi.hProcess, &exitCode);
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
 
-                if (!isDhcp && !secondaryIp.empty()) {
-                    wchar_t cmdLine2[512] = { 0 };
-                    swprintf_s(cmdLine2, L"C:\\Windows\\System32\\netsh.exe interface ip add dns name=\"%s\" %S index=2 validate=no", iface.c_str(), secondaryIp.c_str());
-                    PROCESS_INFORMATION pi2 = { 0 };
-                    STARTUPINFOW si2 = { sizeof(si2) };
-                    si2.dwFlags = STARTF_USESHOWWINDOW;
-                    si2.wShowWindow = SW_HIDE;
-                    if (CreateProcessW(NULL, cmdLine2, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si2, &pi2)) {
-                        WaitForSingleObject(pi2.hProcess, 4000);
-                        CloseHandle(pi2.hProcess);
-                        CloseHandle(pi2.hThread);
+                if (exitCode == 0) {
+                    updatedCount++;
+                    if (!isDhcp && !secondaryIp.empty()) {
+                        wchar_t cmdLine2[512] = { 0 };
+                        swprintf_s(cmdLine2, L"C:\\Windows\\System32\\netsh.exe interface ip add dns name=\"%s\" %S index=2 validate=no", iface.c_str(), secondaryIp.c_str());
+                        PROCESS_INFORMATION pi2 = { 0 };
+                        STARTUPINFOW si2 = { sizeof(si2) };
+                        si2.dwFlags = STARTF_USESHOWWINDOW;
+                        si2.wShowWindow = SW_HIDE;
+                        if (CreateProcessW(NULL, cmdLine2, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si2, &pi2)) {
+                            WaitForSingleObject(pi2.hProcess, 4000);
+                            CloseHandle(pi2.hProcess);
+                            CloseHandle(pi2.hThread);
+                        }
                     }
                 }
             }
+        }
+
+        if (updatedCount == 0) {
+            return "{\"success\":false,\"action\":\"SET_DNS_PROVIDER\",\"error\":\"Aucune interface Wi-Fi ou Ethernet standard mise à jour par le helper.\",\"errorCode\":\"NO_STANDARD_INTERFACE\"}";
         }
 
         std::ostringstream ss;
@@ -176,6 +185,7 @@ public:
            << "\"action\":\"SET_DNS_PROVIDER\","
            << "\"provider\":\"" << provider << "\","
            << "\"isDhcp\":" << (isDhcp ? "true" : "false") << ","
+           << "\"updatedCount\":" << updatedCount << ","
            << "\"servers\":[\"" << primaryIp << "\",\"" << secondaryIp << "\"]"
            << "}";
         return ss.str();

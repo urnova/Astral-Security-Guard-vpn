@@ -372,7 +372,7 @@ export default function GamingTab({
       if (key === 'suspendBg') {
         const res: any = await api?.suspendBrowsers?.(val);
         if (val) {
-          flash('Priorité CPU des navigateurs réduite (priorité Idle).', 'success');
+          flash('Priorité CPU des navigateurs abaissée (BelowNormal). Restauration auto en fin de partie.', 'success');
         } else {
           const partialNote = (res?.failed ?? 0) > 0
             ? ` (${res.failed} processus non restauré(s)).`
@@ -707,10 +707,10 @@ export default function GamingTab({
                     fontSize: 9.5, fontWeight: 700, padding: '2px 6px', borderRadius: 10,
                     background: suspendBg ? 'rgba(234,179,8,0.15)' : 'rgba(255,255,255,0.05)',
                     color: suspendBg ? '#eab308' : 'var(--muted)',
-                  }}>{suspendBg ? 'IDLE' : 'NORMAL'}</span>
+                  }}>{suspendBg ? 'BELOW NORMAL' : 'NORMAL'}</span>
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--muted)', margin: 0, lineHeight: 1.4 }}>
-                  Réduit CPU (priorité Idle). Navigateurs restent ouverts. Restauration à la désactivation.
+                  Abaisse la priorité CPU (BelowNormal) sans fermer vos onglets. Restauré automatiquement à l'arrêt.
                 </p>
                 <p style={{ fontSize: 10, color: 'var(--muted)', margin: 0 }}>
                   Pas de mémoire libérée garantie.
@@ -847,7 +847,7 @@ export default function GamingTab({
                     overflow: 'hidden',
                     borderRadius: 12,
                     border: '1px solid rgba(255,255,255,0.08)',
-                    background: '#0d111a',
+                    background: 'var(--bg)',
                     display: 'flex',
                     flexDirection: 'column',
                     minHeight: 255,
