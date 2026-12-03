@@ -38,6 +38,24 @@ export interface PresentMonMetrics {
   sampleCount: number;
 }
 
+export function buildPresentMonArgs(pid: number): string[] {
+  const args: string[] = [];
+  if (pid > 0) {
+    args.push('--process_id', String(pid), '--terminate_on_proc_exit');
+  } else {
+    args.push(
+      '--exclude',
+      'Vanguard Core.exe',
+      '--exclude',
+      'dwm.exe',
+      '--exclude',
+      'PresentMon-x64.exe'
+    );
+  }
+  args.push('--output_stdout', '--stop_existing_session', '--no_console_stats', '--v1_metrics');
+  return args;
+}
+
 export class PresentMonEngine {
   private customBinaryPath: string | null = null;
   private cachedVersion: { binPath: string; version: string } | null = null;
@@ -47,6 +65,9 @@ export class PresentMonEngine {
   private statusMessage = 'PresentMon non installé';
   private activeGamePid: number | null = null;
   private activeGameName: string | null = null;
+  private stdoutBuffer = '';
+  private subscribers = new Set<(m: PresentMonMetrics) => void>();
+  private lastEmitTs = 0;
 
   // Historique des frametimes (pour calcul précis du 1% low)
   private frametimeHistoryMs: number[] = [];
@@ -58,9 +79,33 @@ export class PresentMonEngine {
   private lastOnePercentLow: number | null = null;
   // État du parseur CSV et sélection stricte de la métrique d'intervalle
   private csvHeaderParsed = false;
+  private applicationColIdx = -1;
   private presentationIntervalIdx = -1;
   private displayChangeIdx = -1;
   private activeIntervalMetric: 'msBetweenPresents' | 'FrameTime' | null = null;
+
+  public subscribe(listener: (m: PresentMonMetrics) => void): () => void {
+    this.subscribers.add(listener);
+    try {
+      listener(this.getCurrentMetrics());
+    } catch {}
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  private notifySubscribers(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastEmitTs < 250) return;
+    this.lastEmitTs = now;
+    if (this.subscribers.size === 0) return;
+    const snapshot = this.getCurrentMetrics();
+    for (const cb of this.subscribers) {
+      try {
+        cb(snapshot);
+      } catch {}
+    }
+  }
 
   /**
    * Localise le binaire officiel de PresentMon sur la machine
@@ -178,15 +223,7 @@ export class PresentMonEngine {
       // -output_stdout : envoi des métriques CSV sur la sortie standard
       // -terminate_on_proc_exit : arrêt automatique avec le jeu
       // -stop_existing_session : évite les conflits de session ETW
-      const args = [
-        '-process_id',
-        String(pid),
-        '-output_stdout',
-        '-terminate_on_proc_exit',
-        '-stop_existing_session',
-        '-no_console_stats',
-        '-v1_metrics',
-      ];
+      const args = buildPresentMonArgs(pid);
 
       this.captureProcess = cp.spawn(bin, args, {
         windowsHide: true,
@@ -194,28 +231,39 @@ export class PresentMonEngine {
       });
 
       this.isCapturing = true;
+      this.stdoutBuffer = '';
       this.currentStatus = 'Capture en cours';
       this.statusMessage = 'Capture des métriques graphiques en direct.';
+      this.notifySubscribers(true);
 
       this.csvHeaderParsed = false;
+      this.applicationColIdx = -1;
       this.presentationIntervalIdx = -1;
       this.displayChangeIdx = -1;
       this.activeIntervalMetric = null;
 
       this.captureProcess.stdout?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        const lines = text.split(/\r?\n/);
+        this.stdoutBuffer += chunk.toString('utf8');
+        const lines = this.stdoutBuffer.split(/\r?\n/);
+        this.stdoutBuffer = lines.pop() ?? '';
         for (const line of lines) {
           this.processCsvLine(line, onMetricsUpdate);
         }
       });
 
       this.captureProcess.stderr?.on('data', (errChunk: Buffer) => {
-        const errText = errChunk.toString('utf8');
+        const errText = errChunk.toString('utf8').trim();
+        if (!errText) return;
+        const lower = errText.toLowerCase();
         logger.warn(`[PresentMon STDERR] ${errText}`);
-        if (errText.includes('Access denied') || errText.includes('EAC') || errText.includes('BattlEye')) {
+        if (lower.includes('eac') || lower.includes('battleye')) {
           this.currentStatus = 'Capture bloquée par le jeu ou l’anti-cheat';
           this.statusMessage = 'Anti-cheat actif : capture ETW refusée sans contournement.';
+          this.notifySubscribers(true);
+        } else if (lower.includes('access denied') || lower.includes('performance log users')) {
+          this.currentStatus = 'Capture refusée';
+          this.statusMessage = 'Droits Administrateur (ou groupe Performance Log Users) requis pour les FPS.';
+          this.notifySubscribers(true);
         }
       });
 
@@ -223,10 +271,12 @@ export class PresentMonEngine {
         logger.info(`[PresentMon] Processus de capture terminé avec code ${code}`);
         this.isCapturing = false;
         this.captureProcess = null;
+        this.stdoutBuffer = '';
         if (this.currentStatus === 'Capture en cours') {
           this.currentStatus = 'Indisponible';
           this.statusMessage = 'Capture arrêtée.';
         }
+        this.notifySubscribers(true);
       });
 
       return true;
@@ -252,8 +302,10 @@ export class PresentMonEngine {
     this.isCapturing = false;
     this.activeGamePid = null;
     this.activeGameName = null;
+    this.stdoutBuffer = '';
     this.currentStatus = 'Indisponible';
     this.statusMessage = 'Capture arrêtée.';
+    this.notifySubscribers(true);
   }
 
   /**
@@ -274,6 +326,7 @@ export class PresentMonEngine {
     const cols = headerLine.split(',').map((c) => c.trim());
     const lowerCols = cols.map((c) => c.toLowerCase());
 
+    this.applicationColIdx = lowerCols.findIndex((c) => c === 'application');
     const mbpIdx = lowerCols.findIndex((c) => c === 'msbetweenpresents');
     const ftIdx = lowerCols.findIndex((c) => c === 'frametime');
     const mbdcIdx = lowerCols.findIndex((c) => c === 'msbetweendisplaychange');
@@ -323,7 +376,18 @@ export class PresentMonEngine {
         if (parts.length > this.presentationIntervalIdx) {
           const rawVal = parseFloat(parts[this.presentationIntervalIdx]);
           if (!isNaN(rawVal) && rawVal > 0 && rawVal < 1000) {
+            if (
+              (this.activeGamePid === 0 || !this.activeGamePid) &&
+              this.applicationColIdx >= 0 &&
+              parts[this.applicationColIdx]
+            ) {
+              const procName = parts[this.applicationColIdx].trim();
+              if (procName && !procName.startsWith('<') && procName.toLowerCase() !== 'dwm.exe') {
+                this.activeGameName = procName;
+              }
+            }
             this.recordFrametimeSample(rawVal);
+            this.notifySubscribers(false);
             if (onMetricsUpdate) {
               onMetricsUpdate(this.getCurrentMetrics());
             }

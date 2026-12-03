@@ -2,7 +2,8 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   FolderLock, Lock, Unlock, KeyRound, ShieldAlert, AlertTriangle,
   CheckCircle2, Plus, ArrowDownToLine, Trash2, RefreshCw, X, Copy,
-  Check, FileText, Search, Clock, Key, ShieldCheck, HardDrive, Download, AlertCircle, Eye, EyeOff
+  Check, FileText, Search, Clock, Key, ShieldCheck, HardDrive, Download,
+  AlertCircle, Eye, EyeOff, Music, Film, Image as ImageIcon, Play, ExternalLink, File
 } from 'lucide-react';
 
 const api = (window as any).vanguard;
@@ -36,6 +37,41 @@ interface ProgressEvent {
   bytesProcessed: number;
   totalBytes: number;
   percent: number;
+}
+
+interface VaultPreviewState {
+  virtualPath: string;
+  fileName: string;
+  category: 'image' | 'audio' | 'video' | 'pdf' | 'text' | 'other';
+  mimeType: string;
+  size: number;
+  dataUrl?: string;
+  textContent?: string;
+}
+
+type VaultFilterGroup = 'all' | 'image' | 'audio' | 'video' | 'document';
+
+function getVaultFileMeta(virtualPath: string): {
+  group: 'image' | 'audio' | 'video' | 'document' | 'other';
+  badge: string;
+  Icon: any;
+  color: string;
+} {
+  const dot = virtualPath.lastIndexOf('.');
+  const ext = dot >= 0 ? virtualPath.slice(dot).toLowerCase() : '';
+  if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.avif'].includes(ext)) {
+    return { group: 'image', badge: 'Photo', Icon: ImageIcon, color: '#60a5fa' };
+  }
+  if (['.mp3', '.wav', '.ogg', '.m4a', '.aac', '.flac'].includes(ext)) {
+    return { group: 'audio', badge: 'Audio', Icon: Music, color: '#34d399' };
+  }
+  if (['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi'].includes(ext)) {
+    return { group: 'video', badge: 'Vidéo', Icon: Film, color: '#c084fc' };
+  }
+  if (['.pdf', '.txt', '.md', '.json', '.csv', '.log', '.xml', '.yaml', '.yml', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt'].includes(ext)) {
+    return { group: 'document', badge: ext === '.pdf' ? 'PDF' : 'Document', Icon: FileText, color: '#f59e0b' };
+  }
+  return { group: 'other', badge: ext ? ext.slice(1).toUpperCase() : 'Fichier', Icon: File, color: 'var(--dim)' };
 }
 
 function formatBytes(bytes: number): string {
@@ -82,8 +118,11 @@ export default function VaultTab() {
 
   // Actions de fichiers
   const [searchQuery, setSearchQuery] = useState('');
+  const [filterGroup, setFilterGroup] = useState<VaultFilterGroup>('all');
   const [fileToDelete, setFileToDelete] = useState<VaultFileItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [previewFile, setPreviewFile] = useState<VaultPreviewState | null>(null);
+  const [openingPath, setOpeningPath] = useState<string | null>(null);
 
   // Progression en vol
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
@@ -350,6 +389,12 @@ export default function VaultTab() {
     }
   };
 
+  useEffect(() => {
+    if (!status?.isOpen) {
+      setPreviewFile(null);
+    }
+  }, [status?.isOpen]);
+
   // Extraction d'un fichier en clair
   const handleExtractFile = async (file: VaultFileItem) => {
     try {
@@ -367,6 +412,50 @@ export default function VaultTab() {
       await refreshStatus();
     } catch (e: any) {
       setError(`Extraction échouée : ${e.message}`);
+    }
+  };
+
+  // Ouverture sécurisée en mémoire (photo, musique, vidéo, PDF, texte) ou application temporaire auto-effacée
+  const handleOpenFile = async (file: VaultFileItem) => {
+    if (!api?.vault?.previewFile) return;
+    setError(null);
+    setFeedback(null);
+    setOpeningPath(file.virtualPath);
+    try {
+      const res = await api.vault.previewFile({ virtualPath: file.virtualPath });
+      if (res?.inlineSupported && (res.dataUrl || typeof res.textContent === 'string')) {
+        setPreviewFile({
+          virtualPath: file.virtualPath,
+          fileName: res.fileName || file.virtualPath,
+          category: res.category,
+          mimeType: res.mimeType,
+          size: res.size ?? file.size,
+          dataUrl: res.dataUrl,
+          textContent: res.textContent,
+        });
+      } else {
+        await handleOpenExternalTemp(file, res?.reason);
+      }
+    } catch (e: any) {
+      setError(`Impossible d'ouvrir « ${file.virtualPath} » : ${e.message}`);
+    } finally {
+      setOpeningPath(null);
+    }
+  };
+
+  const handleOpenExternalTemp = async (file: { virtualPath: string }, reason?: string) => {
+    if (!api?.vault?.openFileTemp) return;
+    try {
+      const res = await api.vault.openFileTemp({ virtualPath: file.virtualPath });
+      if (res?.opened) {
+        setFeedback(
+          `${reason ? `${reason} ` : ''}« ${res.fileName} » ouvert temporairement. Il sera détruit et broyé automatiquement dès le verrouillage ou la fermeture du coffre.`
+        );
+      } else {
+        setError(`Aucune application Windows n'a pu ouvrir ce fichier (${res?.error || 'format non associé'}).`);
+      }
+    } catch (e: any) {
+      setError(`Ouverture temporaire impossible : ${e.message}`);
     }
   };
 
@@ -548,16 +637,30 @@ export default function VaultTab() {
     }
   };
 
-  // Filtrage des fichiers
+  // Filtrage des fichiers par catégorie et recherche
+  const categoryCounts = useMemo(() => {
+    const counts = { all: 0, image: 0, audio: 0, video: 0, document: 0 };
+    if (!status?.files) return counts;
+    counts.all = status.files.length;
+    for (const f of status.files) {
+      const g = getVaultFileMeta(f.virtualPath).group;
+      if (g !== 'other') counts[g]++;
+    }
+    return counts;
+  }, [status?.files]);
+
   const filteredFiles = useMemo(() => {
     if (!status?.files) return [];
-    if (!searchQuery.trim()) return status.files;
-    const q = searchQuery.toLowerCase();
-    return status.files.filter(f =>
-      f.virtualPath.toLowerCase().includes(q) ||
-      f.sha256.toLowerCase().includes(q)
-    );
-  }, [status?.files, searchQuery]);
+    const q = searchQuery.trim().toLowerCase();
+    return status.files.filter(f => {
+      if (filterGroup !== 'all') {
+        const meta = getVaultFileMeta(f.virtualPath);
+        if (meta.group !== filterGroup) return false;
+      }
+      if (!q) return true;
+      return f.virtualPath.toLowerCase().includes(q) || f.sha256.toLowerCase().includes(q);
+    });
+  }, [status?.files, searchQuery, filterGroup]);
 
   if (loading) {
     return (
@@ -1111,45 +1214,45 @@ export default function VaultTab() {
         </div>
       </div>
 
-      {/* Barre d'actions & Recherche */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 220, maxWidth: 360 }}>
-          <div style={{ position: 'relative', width: '100%' }}>
-            <Search size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--dim)' }} />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Rechercher un fichier ou hash..."
-              style={{ width: '100%', padding: '6px 10px 6px 30px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--text)' }}
-            />
-          </div>
-        </div>
+      {/* Barre de recherche, filtres par type & actions */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, flexWrap: 'wrap' }}>
+            <div style={{ position: 'relative', minWidth: 210, maxWidth: 280, flex: 1 }}>
+              <Search size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--dim)' }} />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                placeholder="Rechercher un fichier..."
+                style={{ width: '100%', padding: '7px 10px 7px 30px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 8, color: 'var(--text)' }}
+              />
+            </div>
 
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <span style={{ fontSize: 10.5, color: 'var(--dim)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Sauvegarde chiffrée</span>
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={handleBackupEncrypted}
-            title="Copie chiffrée complète du coffre vers un dossier de votre choix (disque externe, clé USB…) : les fichiers restent chiffrés"
-          >
-            <FolderLock size={13} style={{ marginRight: 6 }} /> Copie chiffrée vers…
-          </button>
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={handleExportPortableArchive}
-            title="Archive unique portable (.vgv), entièrement chiffrée, à enregistrer où vous voulez (clé USB par exemple)"
-          >
-            <HardDrive size={13} style={{ marginRight: 6 }} /> Archive portable (.vgv)…
-          </button>
-          <span style={{ fontSize: 10.5, color: 'var(--warn)', textTransform: 'uppercase', letterSpacing: '0.04em', marginLeft: 8 }}>Sans protection</span>
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => setConfirmPlain(v => !v)}
-            title="Écrit les fichiers lisibles en clair sur le disque : aucune protection cryptographique"
-          >
-            <Download size={13} style={{ marginRight: 6 }} /> Extraire en clair…
-          </button>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              {([
+                { id: 'all', label: 'Tous', count: categoryCounts.all },
+                { id: 'image', label: 'Photos', count: categoryCounts.image },
+                { id: 'audio', label: 'Musique', count: categoryCounts.audio },
+                { id: 'video', label: 'Vidéos', count: categoryCounts.video },
+                { id: 'document', label: 'Documents', count: categoryCounts.document },
+              ] as { id: VaultFilterGroup; label: string; count: number }[]).map(pill => {
+                const active = filterGroup === pill.id;
+                return (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    className={active ? 'btn btn-sm' : 'btn btn-ghost btn-sm'}
+                    style={active ? { background: 'rgba(var(--a1r), 0.16)', color: 'var(--a1)', border: '1px solid rgba(var(--a1r), 0.35)' } : undefined}
+                    onClick={() => setFilterGroup(pill.id)}
+                  >
+                    {pill.label} ({pill.count})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <button
             className="btn btn-success btn-sm"
             disabled={status.recoveryStatus === 'DEGRADED_UNRECONCILED_BACKUP'}
@@ -1159,7 +1262,123 @@ export default function VaultTab() {
             <Plus size={14} style={{ marginRight: 6 }} /> Importer des fichiers
           </button>
         </div>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end' }}>
+          <button
+            className="btn btn-ghost btn-xs"
+            onClick={handleBackupEncrypted}
+            title="Copie chiffrée complète du coffre vers un dossier externe"
+          >
+            <FolderLock size={12} style={{ marginRight: 5 }} /> Copie chiffrée…
+          </button>
+          <button
+            className="btn btn-ghost btn-xs"
+            onClick={handleExportPortableArchive}
+            title="Créer une archive portable (.vgv) entièrement chiffrée"
+          >
+            <HardDrive size={12} style={{ marginRight: 5 }} /> Archive (.vgv)…
+          </button>
+          <button
+            className="btn btn-ghost btn-xs"
+            style={{ color: 'var(--warn)' }}
+            onClick={() => setConfirmPlain(v => !v)}
+            title="Écrit tous les fichiers en clair sur votre disque (sans chiffrement)"
+          >
+            <Download size={12} style={{ marginRight: 5 }} /> Tout extraire en clair…
+          </button>
+        </div>
       </div>
+
+      {/* Visionneuse / Lecteur multimédia sécurisé en mémoire */}
+      {previewFile && (
+        <div className="card card-p" style={{ background: 'var(--surface)', border: '1px solid rgba(var(--a1r), 0.35)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <ShieldCheck size={16} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+              <div style={{ minWidth: 0 }}>
+                <div className="truncate" style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)' }}>
+                  {previewFile.fileName}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+                  Lecture sécurisée en mémoire · {formatBytes(previewFile.size)} · aucune copie conservée sur disque
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                className="btn btn-ghost btn-xs"
+                onClick={() => handleOpenExternalTemp({ virtualPath: previewFile.virtualPath })}
+                title="Ouvrir temporairement avec l'application Windows par défaut"
+              >
+                <ExternalLink size={12} style={{ marginRight: 5 }} /> Ouvrir avec Windows
+              </button>
+              <button
+                className="btn btn-ghost btn-xs"
+                onClick={() => setPreviewFile(null)}
+                title="Fermer l'aperçu"
+              >
+                <X size={13} style={{ marginRight: 4 }} /> Fermer
+              </button>
+            </div>
+          </div>
+
+          {previewFile.category === 'image' && previewFile.dataUrl && (
+            <div style={{ display: 'flex', justifyContent: 'center', background: 'rgba(0,0,0,0.28)', borderRadius: 8, padding: 12 }}>
+              <img
+                src={previewFile.dataUrl}
+                alt={previewFile.fileName}
+                style={{ maxWidth: '100%', maxHeight: 420, objectFit: 'contain', borderRadius: 6 }}
+              />
+            </div>
+          )}
+
+          {previewFile.category === 'audio' && previewFile.dataUrl && (
+            <div style={{ padding: '12px 14px', background: 'rgba(255,255,255,0.03)', borderRadius: 8, display: 'flex', alignItems: 'center', gap: 12 }}>
+              <Music size={20} style={{ color: '#34d399', flexShrink: 0 }} />
+              <audio controls autoPlay src={previewFile.dataUrl} style={{ width: '100%' }} />
+            </div>
+          )}
+
+          {previewFile.category === 'video' && previewFile.dataUrl && (
+            <video
+              controls
+              autoPlay
+              src={previewFile.dataUrl}
+              style={{ width: '100%', maxHeight: 440, borderRadius: 8, background: '#000' }}
+            />
+          )}
+
+          {previewFile.category === 'pdf' && previewFile.dataUrl && (
+            <iframe
+              src={previewFile.dataUrl}
+              title={previewFile.fileName}
+              style={{ width: '100%', height: 480, border: 'none', borderRadius: 8, background: '#fff' }}
+            />
+          )}
+
+          {previewFile.category === 'text' && typeof previewFile.textContent === 'string' && (
+            <pre
+              style={{
+                margin: 0,
+                padding: 14,
+                maxHeight: 380,
+                overflow: 'auto',
+                background: 'rgba(0,0,0,0.32)',
+                border: '1px solid var(--line)',
+                borderRadius: 8,
+                fontFamily: 'JetBrains Mono, monospace',
+                fontSize: 12,
+                lineHeight: 1.55,
+                color: 'var(--text)',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              {previewFile.textContent}
+            </pre>
+          )}
+        </div>
+      )}
 
       {confirmPlain && (
         <div role="alertdialog" aria-label="Confirmer l'extraction en clair" className="card card-warning card-p" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1211,44 +1430,51 @@ export default function VaultTab() {
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
           <thead>
             <tr style={{ borderBottom: '1px solid var(--line)', background: 'rgba(255,255,255,0.02)', textAlign: 'left', color: 'var(--dim)' }}>
-              <th style={{ padding: '10px 14px', fontWeight: 600 }}>Nom du fichier virtuel</th>
-              <th style={{ padding: '10px 14px', fontWeight: 600, width: 100 }}>Taille</th>
-              <th style={{ padding: '10px 14px', fontWeight: 600, width: 140 }}>Empreinte SHA-256</th>
-              <th style={{ padding: '10px 14px', fontWeight: 600, width: 140 }}>Ajouté le</th>
-              <th style={{ padding: '10px 14px', fontWeight: 600, width: 160, textAlign: 'right' }}>Actions</th>
+              <th style={{ padding: '10px 14px', fontWeight: 600 }}>Fichier</th>
+              <th style={{ padding: '10px 14px', fontWeight: 600, width: 90 }}>Type</th>
+              <th style={{ padding: '10px 14px', fontWeight: 600, width: 95 }}>Taille</th>
+              <th style={{ padding: '10px 14px', fontWeight: 600, width: 135 }}>Ajouté le</th>
+              <th style={{ padding: '10px 14px', fontWeight: 600, width: 220, textAlign: 'right' }}>Actions</th>
             </tr>
           </thead>
           <tbody>
             {filteredFiles.length === 0 ? (
               <tr>
                 <td colSpan={5} style={{ padding: 40, textAlign: 'center', color: 'var(--dim)' }}>
-                  {searchQuery ? 'Aucun fichier ne correspond à votre recherche.' : 'Le coffre est vide. Cliquez sur « Importer des fichiers » pour commencer.'}
+                  {searchQuery || filterGroup !== 'all' ? 'Aucun fichier ne correspond à votre filtre.' : 'Le coffre est vide. Cliquez sur « Importer des fichiers » pour commencer.'}
                 </td>
               </tr>
             ) : (
-              filteredFiles.map(file => (
-                <tr key={file.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
+              filteredFiles.map(file => {
+                const meta = getVaultFileMeta(file.virtualPath);
+                const TypeIcon = meta.Icon;
+                const isOpening = openingPath === file.virtualPath;
+                const isViewing = previewFile?.virtualPath === file.virtualPath;
+                return (
+                <tr
+                  key={file.id}
+                  onDoubleClick={() => handleOpenFile(file)}
+                  style={{
+                    borderBottom: '1px solid rgba(255,255,255,0.04)',
+                    cursor: 'pointer',
+                    background: isViewing ? 'rgba(var(--a1r), 0.08)' : undefined,
+                  }}
+                >
                   <td style={{ padding: '10px 14px', fontWeight: 500 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <FileText size={14} style={{ color: 'var(--a1)', flexShrink: 0 }} />
-                      <span className="truncate" style={{ maxWidth: 280 }} title={file.virtualPath}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <TypeIcon size={15} style={{ color: meta.color, flexShrink: 0 }} />
+                      <span className="truncate" style={{ maxWidth: 320 }} title={file.virtualPath}>
                         {file.virtualPath}
                       </span>
                     </div>
                   </td>
+                  <td style={{ padding: '10px 14px' }}>
+                    <span className="badge" style={{ fontSize: 10.5, background: 'rgba(255,255,255,0.05)', color: meta.color }}>
+                      {meta.badge}
+                    </span>
+                  </td>
                   <td style={{ padding: '10px 14px', color: 'var(--dim)', fontFamily: 'JetBrains Mono, monospace' }}>
                     {formatBytes(file.size)}
-                  </td>
-                  <td style={{ padding: '10px 14px' }}>
-                    <button
-                      className="btn btn-ghost btn-xs"
-                      style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: 11 }}
-                      onClick={() => copyToClipboard(file.sha256, true)}
-                      title="Copier le SHA-256 complet"
-                    >
-                      {file.sha256.slice(0, 8)}...
-                      {copiedHash === file.sha256 ? <Check size={10} style={{ marginLeft: 4, color: 'var(--ok)' }} /> : <Copy size={10} style={{ marginLeft: 4, opacity: 0.5 }} />}
-                    </button>
                   </td>
                   <td style={{ padding: '10px 14px', color: 'var(--dim)', fontSize: 11 }}>
                     {new Date(file.createdAt).toLocaleDateString()} {new Date(file.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -1256,11 +1482,34 @@ export default function VaultTab() {
                   <td style={{ padding: '10px 14px', textAlign: 'right' }}>
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                       <button
+                        className="btn btn-xs"
+                        style={{ background: 'rgba(var(--a1r), 0.14)', color: 'var(--a1)', border: '1px solid rgba(var(--a1r), 0.28)' }}
+                        disabled={isOpening}
+                        onClick={() => handleOpenFile(file)}
+                        title="Ouvrir sans désactiver le chiffrement du coffre"
+                      >
+                        {isOpening ? (
+                          <RefreshCw size={12} className="spin" style={{ marginRight: 4 }} />
+                        ) : meta.group === 'audio' || meta.group === 'video' ? (
+                          <Play size={12} style={{ marginRight: 4 }} />
+                        ) : (
+                          <Eye size={12} style={{ marginRight: 4 }} />
+                        )}
+                        Ouvrir
+                      </button>
+                      <button
                         className="btn btn-ghost btn-xs"
                         onClick={() => handleExtractFile(file)}
-                        title="Extraire en clair vers le disque"
+                        title="Enregistrer une copie en clair sur le disque"
                       >
-                        <ArrowDownToLine size={13} style={{ marginRight: 4 }} /> Extraire en clair
+                        <ArrowDownToLine size={13} />
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => copyToClipboard(file.sha256, true)}
+                        title={`Copier SHA-256 : ${file.sha256}`}
+                      >
+                        {copiedHash === file.sha256 ? <Check size={12} style={{ color: 'var(--ok)' }} /> : <Copy size={12} />}
                       </button>
                       <button
                         className="btn btn-ghost btn-xs"
@@ -1273,7 +1522,8 @@ export default function VaultTab() {
                     </div>
                   </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>

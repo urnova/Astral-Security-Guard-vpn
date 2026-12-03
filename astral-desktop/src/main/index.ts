@@ -11,6 +11,7 @@ import { setupPerformanceIPC } from './performance';
 import { setupNetworkIPC } from './network';
 import { setupGamingIPC, startGameDetection } from './gaming';
 import { gamingManager } from './gamingManager';
+import { presentMonEngine } from './presentmonEngine';
 import { setupRollbackIPC } from './rollback';
 import { setupDoctorIPC, executeSosPing } from './doctor';
 import { setupDownloadScannerIPC, stopDownloadScanner } from './downloadScanner';
@@ -322,6 +323,8 @@ function broadcastHudState() {
   }
 }
 
+let overlayPmUnsubscribe: (() => void) | null = null;
+
 export function createOverlay() {
   if (overlayWin && !overlayWin.isDestroyed()) return;
   logger.info('[App] Creating gaming HUD overlay window...');
@@ -365,7 +368,22 @@ export function createOverlay() {
   hudEnabled = true;
   broadcastHudState();
 
+  overlayPmUnsubscribe?.();
+  overlayPmUnsubscribe = presentMonEngine.subscribe((pmMetrics) => {
+    if (overlayWin && !overlayWin.isDestroyed()) {
+      overlayWin.webContents.send('overlay-presentmon', pmMetrics);
+    }
+  });
+  if (!presentMonEngine.getCurrentMetrics().isCapturing) {
+    presentMonEngine.startCapture(0, 'Premier plan');
+  }
+
   overlayWin.on('closed', () => {
+    overlayPmUnsubscribe?.();
+    overlayPmUnsubscribe = null;
+    if (presentMonEngine.getCurrentMetrics().gamePid === 0) {
+      presentMonEngine.stopCapture();
+    }
     overlayWin = null;
     hudEnabled = false;
     broadcastHudState();
@@ -373,6 +391,11 @@ export function createOverlay() {
 }
 
 export function destroyOverlay() {
+  overlayPmUnsubscribe?.();
+  overlayPmUnsubscribe = null;
+  if (presentMonEngine.getCurrentMetrics().gamePid === 0) {
+    presentMonEngine.stopCapture();
+  }
   if (overlayWin && !overlayWin.isDestroyed()) {
     overlayWin.close();
     overlayWin = null;

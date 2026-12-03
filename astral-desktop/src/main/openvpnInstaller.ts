@@ -37,6 +37,13 @@ export const OFFICIAL_OPENVPN_PACKAGE: OfficialMsiPackageInfo = {
   securityNotice: 'Paquet officiel de maintenance OpenVPN 2.6. Intégrité et authenticité garanties par signature numérique Authenticode (OpenVPN, Inc.). L\'empreinte SHA-256 est calculée localement à des fins d\'audit (aucun fichier .sha256 séparé n\'est publié en amont). Les versions exactes des pilotes (wintun, ovpn-dco) et bibliothèques (OpenSSL) dépendent des composants packagés dans le MSI.',
 };
 
+export const OFFICIAL_WINTUN_PACKAGE = {
+  version: '0.14.1',
+  filename: 'wintun-0.14.1.zip',
+  downloadUrl: 'https://www.wintun.net/builds/wintun-0.14.1.zip',
+  expectedSignerSubjects: ['WireGuard LLC', 'OpenVPN, Inc.', 'OpenVPN Inc.'],
+};
+
 export interface ComponentDetectionResult {
   binaryInstalled: boolean;
   binaryPath: string | null;
@@ -320,9 +327,12 @@ export class OpenVpnInstaller {
   }
 
   /**
-   * Vérifie la signature Authenticode Windows d'un fichier MSI téléchargé
+   * Vérifie la signature Authenticode Windows d'un fichier MSI ou pilote téléchargé
    */
-  public async verifyAuthenticodeSignature(filePath: string): Promise<AuthenticodeVerificationResult> {
+  public async verifyAuthenticodeSignature(
+    filePath: string,
+    allowedSubjects: string[] = [OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject, 'OpenVPN Inc.']
+  ): Promise<AuthenticodeVerificationResult> {
     if (this.customSignatureVerifier) {
       return await this.customSignatureVerifier(filePath);
     }
@@ -403,9 +413,7 @@ export class OpenVpnInstaller {
           const data = JSON.parse(stdout.trim());
           const isValid = data.Status === 'Valid';
           const subject = String(data.Subject || '');
-          const publisherMatched =
-            subject.includes(OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject) ||
-            subject.includes('OpenVPN Inc.');
+          const publisherMatched = allowedSubjects.some((expected) => subject.includes(expected));
 
           if (!isValid) {
             return resolve({
@@ -423,7 +431,7 @@ export class OpenVpnInstaller {
               status: data.Status,
               signerSubject: subject || null,
               publisherMatched: false,
-              reason: `L'éditeur du certificat (${subject}) ne correspond pas à l'éditeur officiel attendu (${OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject}).`,
+              reason: `L'éditeur du certificat (${subject}) ne correspond pas à l'éditeur officiel attendu (${allowedSubjects[0]}).`,
             });
           }
 
@@ -668,21 +676,40 @@ export class OpenVpnInstaller {
         return { success: false, message: msg };
       }
 
-      report(92, 'extracting', 'Finalisation des fichiers VPN...');
+      report(88, 'extracting', 'Préparation du pilote réseau Wintun...');
       const openvpnExe = this.findFileRecursive(engineDir, 'openvpn.exe', 4);
-      const wintunDll = this.findFileRecursive(engineDir, 'wintun.dll', 4);
-      if (openvpnExe && wintunDll) {
-        const expectedWintun = path.join(path.dirname(openvpnExe), 'wintun.dll');
-        if (!fs.existsSync(expectedWintun)) {
+      if (!openvpnExe) {
+        const msg = 'Exécutable OpenVPN introuvable après extraction.';
+        report(0, 'error', msg);
+        return { success: false, message: msg };
+      }
+
+      const binDir = path.dirname(openvpnExe);
+      const expectedWintun = path.join(binDir, 'wintun.dll');
+      if (!fs.existsSync(expectedWintun)) {
+        const extractedWintun = this.findFileRecursive(engineDir, 'wintun.dll', 4);
+        if (extractedWintun) {
           try {
-            fs.copyFileSync(wintunDll, expectedWintun);
+            fs.copyFileSync(extractedWintun, expectedWintun);
           } catch {}
+        }
+      }
+
+      if (!fs.existsSync(expectedWintun)) {
+        report(92, 'downloading', 'Téléchargement du pilote Wintun officiel...');
+        const wintunRes = await this.installWintunIntoBinDir(binDir);
+        if (!wintunRes.success) {
+          const msg = wintunRes.error || 'Impossible de préparer le pilote réseau Wintun.';
+          report(0, 'error', msg);
+          return { success: false, message: msg };
         }
       }
 
       const verified = await this.detectComponents();
       if (!verified.binaryInstalled || !verified.driverInstalled) {
-        const msg = 'Certains composants du moteur n’ont pas pu être préparés.';
+        const msg = !verified.binaryInstalled
+          ? 'Le binaire VPN principal est manquant après installation.'
+          : 'Le pilote Wintun n’a pas pu être installé dans le dossier Vanguard.';
         report(0, 'error', msg);
         return { success: false, message: msg };
       }
@@ -697,6 +724,79 @@ export class OpenVpnInstaller {
       const msg = err?.message || 'Erreur inattendue lors de l’installation.';
       report(0, 'error', msg);
       return { success: false, message: msg };
+    }
+  }
+
+  /**
+   * Télécharge, vérifie (Authenticode WireGuard LLC) et extrait wintun.dll amd64
+   * directement dans le dossier binaire VPN de Vanguard.
+   */
+  public async installWintunIntoBinDir(binDir: string): Promise<{ success: boolean; error?: string }> {
+    const zipPath = path.join(os.tmpdir(), `vanguard-wintun-${Date.now()}.zip`);
+    const extractDir = path.join(os.tmpdir(), `vanguard-wintun-extract-${Date.now()}`);
+    try {
+      const dl = await this.downloadWithProgress(OFFICIAL_WINTUN_PACKAGE.downloadUrl, zipPath);
+      if (!dl.success) {
+        return { success: false, error: dl.error || 'Échec du téléchargement du pilote Wintun.' };
+      }
+
+      fs.mkdirSync(extractDir, { recursive: true });
+      const escapedZip = zipPath.replace(/'/g, "''");
+      const escapedExtract = extractDir.replace(/'/g, "''");
+      const expandRes = await new Promise<{ code: number; stderr: string }>((resolve) => {
+        const ps = cp.spawn(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-Command',
+            `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedExtract}' -Force`,
+          ],
+          { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
+        );
+        let stderr = '';
+        ps.stderr?.on('data', (d) => { stderr += d.toString('utf8'); });
+        ps.on('error', (e) => resolve({ code: -1, stderr: e.message }));
+        ps.on('close', (code) => resolve({ code: code ?? -1, stderr }));
+      });
+
+      if (expandRes.code !== 0) {
+        return {
+          success: false,
+          error: expandRes.stderr.trim() || 'Impossible de décompresser l’archive Wintun.',
+        };
+      }
+
+      const amd64Dll = path.join(extractDir, 'wintun', 'bin', 'amd64', 'wintun.dll');
+      const dllSource = fs.existsSync(amd64Dll)
+        ? amd64Dll
+        : this.findFileRecursive(extractDir, 'wintun.dll', 4);
+
+      if (!dllSource || !fs.existsSync(dllSource)) {
+        return { success: false, error: 'Fichier wintun.dll introuvable dans l’archive officielle.' };
+      }
+
+      const sigCheck = await this.verifyAuthenticodeSignature(
+        dllSource,
+        OFFICIAL_WINTUN_PACKAGE.expectedSignerSubjects
+      );
+      if (!sigCheck.valid || !sigCheck.publisherMatched) {
+        return {
+          success: false,
+          error: sigCheck.reason || 'La signature numérique du pilote Wintun est invalide.',
+        };
+      }
+
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.copyFileSync(dllSource, path.join(binDir, 'wintun.dll'));
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Erreur inattendue lors de la préparation Wintun.' };
+    } finally {
+      try { if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath); } catch {}
+      try { if (fs.existsSync(extractDir)) fs.rmSync(extractDir, { recursive: true, force: true }); } catch {}
     }
   }
 

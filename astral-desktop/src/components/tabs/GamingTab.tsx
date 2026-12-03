@@ -47,6 +47,8 @@ export default function GamingTab({
   const { metrics } = useSystem();
   const [gamingActive, setGamingActive] = useState(propGamingActive ?? false);
   const [hudEnabled, setHudEnabled] = useState(false);
+  const [overlayFPS, setOverlayFPS] = useState(true);
+  const [overlayCPU, setOverlayCPU] = useState(true);
   const [suspendBg, setSuspendBg] = useState(false);
   const [autoDetect, setAutoDetect] = useState(false);
   const [currentGame, setCurrentGame] = useState<string | null>(propCurrentGame ?? null);
@@ -124,6 +126,15 @@ export default function GamingTab({
       })
       .catch(() => {});
 
+    api.getProfile?.()
+      .then((p: any) => {
+        if (p) {
+          if (typeof p.overlayFPS === 'boolean') setOverlayFPS(p.overlayFPS);
+          if (typeof p.overlayCPU === 'boolean') setOverlayCPU(p.overlayCPU);
+        }
+      })
+      .catch(() => {});
+
     api.getPresentMonStatus?.()
       .then((res: any) => syncPm(res))
       .catch(() => {});
@@ -166,8 +177,11 @@ export default function GamingTab({
     } else if (status === 'Capture en cours') {
       setPmLabelText(`Actif · ${res.gameProcessName || 'Jeu'}`);
       setPmTone('ok');
-    } else if (status.includes('bloqué') || status.includes('refusé')) {
+    } else if (status.includes('bloqué')) {
       setPmLabelText('Bloqué par un anti-triche');
+      setPmTone('bad');
+    } else if (status.includes('refus')) {
+      setPmLabelText('Droits Administrateur requis');
       setPmTone('bad');
     } else {
       setPmLabelText('Prêt dès lancement d’un jeu');
@@ -563,6 +577,40 @@ export default function GamingTab({
             <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
               Affiche vos FPS en jeu (<code>Ctrl+Maj+O</code>).
             </p>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-xs"
+                style={{
+                  background: overlayFPS ? 'rgba(var(--a1r), 0.14)' : 'rgba(255,255,255,0.03)',
+                  color: overlayFPS ? 'var(--a1)' : 'var(--muted)',
+                  border: `1px solid ${overlayFPS ? 'rgba(var(--a1r), 0.35)' : 'var(--line)'}`,
+                }}
+                onClick={async () => {
+                  const next = !overlayFPS;
+                  setOverlayFPS(next);
+                  await api?.saveUserProfile?.({ overlayFPS: next });
+                }}
+              >
+                FPS & 1% Low
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                style={{
+                  background: overlayCPU ? 'rgba(var(--a1r), 0.14)' : 'rgba(255,255,255,0.03)',
+                  color: overlayCPU ? 'var(--a1)' : 'var(--muted)',
+                  border: `1px solid ${overlayCPU ? 'rgba(var(--a1r), 0.35)' : 'var(--line)'}`,
+                }}
+                onClick={async () => {
+                  const next = !overlayCPU;
+                  setOverlayCPU(next);
+                  await api?.saveUserProfile?.({ overlayCPU: next });
+                }}
+              >
+                CPU / GPU / RAM
+              </button>
+            </div>
             <span style={{ fontSize: 11, fontWeight: 600, color: pmTone === 'ok' ? 'var(--ok)' : pmTone === 'bad' ? 'var(--bad)' : 'var(--a1)' }}>
               {pmLabelText}
             </span>

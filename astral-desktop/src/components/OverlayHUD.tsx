@@ -11,8 +11,11 @@ interface Metrics {
 
 interface PresentMon {
   status: string;
+  statusMessage?: string;
   fps: number | null;
+  frametimeMs?: number | null;
   onePercentLowFps: number | null;
+  gameProcessName?: string | null;
   isCapturing: boolean;
 }
 
@@ -80,13 +83,28 @@ export default function OverlayHUD() {
       }).catch(() => {});
     };
 
+    const fetchHudMetrics = () => {
+      api.getHudMetrics?.().then((res: any) => {
+        if (res?.metrics) setPresentmon(res.metrics);
+      }).catch(() => {});
+    };
+
     fetchMetrics();
     fetchPing();
+    fetchHudMetrics();
     const interval = setInterval(fetchMetrics, 2000);
+    const hudInterval = setInterval(fetchHudMetrics, 1000);
     const pingInterval = setInterval(fetchPing, 15000);
 
     api.getPresentMonStatus?.().then((res: any) => {
-      if (res?.data) setPresentmon(res.data);
+      const avail = res?.data ?? res;
+      if (avail && typeof avail.isAvailable === 'boolean') {
+        setPresentmon((prev: any) => ({
+          ...prev,
+          status: prev.isCapturing ? prev.status : (avail.isAvailable ? 'Capture en cours' : 'Indisponible'),
+          statusMessage: prev.statusMessage || (avail.isAvailable ? 'En attente de trames 3D...' : 'PresentMon non installé'),
+        }));
+      }
     }).catch(() => {});
 
     const c1 = api.on?.('overlay:metrics', (d: any) => {
@@ -127,6 +145,7 @@ export default function OverlayHUD() {
 
     return () => {
       clearInterval(interval);
+      clearInterval(hudInterval);
       clearInterval(pingInterval);
       c1?.();
       c2?.();
@@ -205,7 +224,11 @@ export default function OverlayHUD() {
           <>
             <div
               style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}
-              title={!presentmon.isCapturing ? "PresentMon non installé — FPS indisponibles" : `Capture active · 1% Low: ${presentmon.onePercentLowFps ?? '—'}`}
+              title={
+                presentmon.fps !== null && presentmon.fps !== undefined
+                  ? `${presentmon.gameProcessName || 'Jeu'} · 1% Low: ${presentmon.onePercentLowFps ?? '—'} · Frametime: ${presentmon.frametimeMs ?? '—'} ms`
+                  : (presentmon.statusMessage || 'En attente de trames 3D...')
+              }
             >
               <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>FPS</span>
               <span
@@ -213,10 +236,14 @@ export default function OverlayHUD() {
                   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                   fontSize: 13,
                   fontWeight: 800,
-                  color: getFpsColor(presentmon.fps),
+                  color: presentmon.status === 'Capture refusée' ? '#f87171' : getFpsColor(presentmon.fps),
                 }}
               >
-                {presentmon.fps !== null && presentmon.fps !== undefined ? presentmon.fps : '—'}
+                {presentmon.fps !== null && presentmon.fps !== undefined
+                  ? presentmon.fps
+                  : presentmon.status === 'Capture refusée'
+                    ? 'Admin'
+                    : '—'}
               </span>
             </div>
             <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />

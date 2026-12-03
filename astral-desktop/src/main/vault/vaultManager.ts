@@ -23,6 +23,90 @@ import type {
   VaultProgressEvent,
 } from './vaultProtocol.ts';
 
+export type VaultMediaCategory = 'image' | 'audio' | 'video' | 'pdf' | 'text' | 'other';
+
+export interface VaultFilePreviewPayload {
+  category: VaultMediaCategory;
+  mimeType: string;
+  fileName: string;
+  size: number;
+  inlineSupported: boolean;
+  dataUrl?: string;
+  textContent?: string;
+  reason?: string;
+}
+
+const MIME_MAP: Record<string, { category: VaultMediaCategory; mimeType: string; inline: boolean }> = {
+  '.png': { category: 'image', mimeType: 'image/png', inline: true },
+  '.jpg': { category: 'image', mimeType: 'image/jpeg', inline: true },
+  '.jpeg': { category: 'image', mimeType: 'image/jpeg', inline: true },
+  '.webp': { category: 'image', mimeType: 'image/webp', inline: true },
+  '.gif': { category: 'image', mimeType: 'image/gif', inline: true },
+  '.bmp': { category: 'image', mimeType: 'image/bmp', inline: true },
+  '.svg': { category: 'image', mimeType: 'image/svg+xml', inline: true },
+  '.avif': { category: 'image', mimeType: 'image/avif', inline: true },
+  '.mp3': { category: 'audio', mimeType: 'audio/mpeg', inline: true },
+  '.wav': { category: 'audio', mimeType: 'audio/wav', inline: true },
+  '.ogg': { category: 'audio', mimeType: 'audio/ogg', inline: true },
+  '.m4a': { category: 'audio', mimeType: 'audio/mp4', inline: true },
+  '.aac': { category: 'audio', mimeType: 'audio/aac', inline: true },
+  '.flac': { category: 'audio', mimeType: 'audio/flac', inline: true },
+  '.mp4': { category: 'video', mimeType: 'video/mp4', inline: true },
+  '.webm': { category: 'video', mimeType: 'video/webm', inline: true },
+  '.mov': { category: 'video', mimeType: 'video/mp4', inline: true },
+  '.m4v': { category: 'video', mimeType: 'video/mp4', inline: true },
+  '.pdf': { category: 'pdf', mimeType: 'application/pdf', inline: true },
+  '.txt': { category: 'text', mimeType: 'text/plain', inline: true },
+  '.md': { category: 'text', mimeType: 'text/markdown', inline: true },
+  '.json': { category: 'text', mimeType: 'application/json', inline: true },
+  '.csv': { category: 'text', mimeType: 'text/csv', inline: true },
+  '.log': { category: 'text', mimeType: 'text/plain', inline: true },
+  '.xml': { category: 'text', mimeType: 'application/xml', inline: true },
+  '.yaml': { category: 'text', mimeType: 'text/yaml', inline: true },
+  '.yml': { category: 'text', mimeType: 'text/yaml', inline: true },
+  '.ini': { category: 'text', mimeType: 'text/plain', inline: true },
+  '.conf': { category: 'text', mimeType: 'text/plain', inline: true },
+};
+
+export function classifyVaultFile(virtualPath: string): {
+  category: VaultMediaCategory;
+  mimeType: string;
+  canInlinePreview: boolean;
+} {
+  const ext = path.extname(virtualPath || '').toLowerCase();
+  const match = MIME_MAP[ext];
+  if (match) {
+    return { category: match.category, mimeType: match.mimeType, canInlinePreview: match.inline };
+  }
+  return { category: 'other', mimeType: 'application/octet-stream', canInlinePreview: false };
+}
+
+export function shredAndRemoveFile(filePath: string): void {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const stat = fs.statSync(filePath);
+    if (stat.isFile() && stat.size > 0) {
+      const fd = fs.openSync(filePath, 'r+');
+      try {
+        const chunkSize = Math.min(1024 * 1024, stat.size);
+        const zeroBuf = Buffer.alloc(chunkSize, 0);
+        let offset = 0;
+        while (offset < stat.size) {
+          const toWrite = Math.min(chunkSize, stat.size - offset);
+          fs.writeSync(fd, zeroBuf, 0, toWrite, offset);
+          offset += toWrite;
+        }
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    fs.unlinkSync(filePath);
+  } catch {
+    try { fs.unlinkSync(filePath); } catch {}
+  }
+}
+
 export interface VaultManagerOptions {
   workerScriptPath?: string;
   autoLockTimeoutMs?: number; // Défaut : 15 min (0 = désactivé)
@@ -58,6 +142,8 @@ export class VaultManager {
   private onProgressCallback?: (progress: VaultProgressEvent) => void;
   private operationQueue: Promise<any> = Promise.resolve();
   private isShuttingDown = false;
+  private tempSessionDir: string | null = null;
+  private tempOpenedFiles = new Set<string>();
 
   constructor(options?: VaultManagerOptions) {
     this.workerScriptPath = options?.workerScriptPath || this.resolveWorkerScriptPath();
@@ -343,7 +429,21 @@ export class VaultManager {
     });
   }
 
+  public purgeTempOpenedFiles(): void {
+    for (const filePath of this.tempOpenedFiles) {
+      shredAndRemoveFile(filePath);
+    }
+    this.tempOpenedFiles.clear();
+    if (this.tempSessionDir) {
+      try {
+        fs.rmSync(this.tempSessionDir, { recursive: true, force: true });
+      } catch {}
+      this.tempSessionDir = null;
+    }
+  }
+
   public async lockVault(): Promise<VaultStatusDTO> {
+    this.purgeTempOpenedFiles();
     return this.enqueue(async () => {
       if (!this.cachedStatus.isOpen) {
         return this.cachedStatus;
@@ -480,6 +580,100 @@ export class VaultManager {
     });
   }
 
+  public async previewFile(virtualPath: string): Promise<VaultFilePreviewPayload> {
+    if (!this.cachedStatus.isOpen) {
+      throw new Error('Déverrouillez le coffre avant d’ouvrir un fichier.');
+    }
+    const entry = this.cachedStatus.files.find((f) => f.virtualPath === virtualPath);
+    if (!entry) {
+      throw new Error(`Fichier introuvable dans le coffre : ${virtualPath}`);
+    }
+
+    const fileName = path.basename(virtualPath);
+    const { category, mimeType, canInlinePreview } = classifyVaultFile(virtualPath);
+    const maxInlineBytes = category === 'text' ? 2 * 1024 * 1024 : 64 * 1024 * 1024;
+
+    if (!canInlinePreview) {
+      return {
+        category,
+        mimeType,
+        fileName,
+        size: entry.size,
+        inlineSupported: false,
+        reason: 'Format externe (bureautique / archive) : ouverture via l’application Windows avec effacement automatique.',
+      };
+    }
+
+    if (entry.size > maxInlineBytes) {
+      return {
+        category,
+        mimeType,
+        fileName,
+        size: entry.size,
+        inlineSupported: false,
+        reason: 'Fichier volumineux : ouverture via votre lecteur Windows avec nettoyage automatique à la fermeture.',
+      };
+    }
+
+    const tempPreviewPath = path.join(
+      os.tmpdir(),
+      `vanguard_preview_${crypto.randomBytes(8).toString('hex')}${path.extname(fileName)}`
+    );
+
+    try {
+      await this.extractFile(virtualPath, tempPreviewPath, { overwrite: true });
+      const buf = fs.readFileSync(tempPreviewPath);
+      if (category === 'text') {
+        return {
+          category,
+          mimeType,
+          fileName,
+          size: entry.size,
+          inlineSupported: true,
+          textContent: buf.toString('utf8'),
+        };
+      }
+      return {
+        category,
+        mimeType,
+        fileName,
+        size: entry.size,
+        inlineSupported: true,
+        dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+      };
+    } finally {
+      shredAndRemoveFile(tempPreviewPath);
+    }
+  }
+
+  public async prepareTempOpenFile(virtualPath: string): Promise<{ tempPath: string; fileName: string }> {
+    if (!this.cachedStatus.isOpen) {
+      throw new Error('Déverrouillez le coffre avant d’ouvrir un fichier.');
+    }
+    const entry = this.cachedStatus.files.find((f) => f.virtualPath === virtualPath);
+    if (!entry) {
+      throw new Error(`Fichier introuvable dans le coffre : ${virtualPath}`);
+    }
+
+    if (!this.tempSessionDir) {
+      this.tempSessionDir = path.join(
+        os.tmpdir(),
+        `vanguard_vault_session_${crypto.randomBytes(6).toString('hex')}`
+      );
+      fs.mkdirSync(this.tempSessionDir, { recursive: true });
+    }
+
+    const safeName = path.basename(virtualPath).replace(/[<>:"/\\|?*]/g, '_');
+    const subDir = path.join(this.tempSessionDir, crypto.randomBytes(4).toString('hex'));
+    fs.mkdirSync(subDir, { recursive: true });
+    const tempPath = path.join(subDir, safeName);
+
+    await this.extractFile(virtualPath, tempPath, { overwrite: true });
+    this.tempOpenedFiles.add(tempPath);
+    this.resetInactivityTimer();
+    return { tempPath, fileName: safeName };
+  }
+
   public async cancelCurrentOperation(): Promise<void> {
     await this.sendRequest('CANCEL_CURRENT', {});
   }
@@ -489,6 +683,7 @@ export class VaultManager {
    */
   public async shutdown(): Promise<void> {
     this.isShuttingDown = true;
+    this.purgeTempOpenedFiles();
     if (this.autoLockTimer) {
       clearTimeout(this.autoLockTimer);
       this.autoLockTimer = null;

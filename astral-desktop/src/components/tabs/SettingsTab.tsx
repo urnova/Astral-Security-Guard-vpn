@@ -1,10 +1,9 @@
 import { useState, useEffect } from 'react';
 import { playNotificationTone } from '../../shared/notificationSound';
 import {
-  User, Palette, Sliders, Shield, Gamepad2,
-  Bell, RefreshCw, Cpu, Info, Check, CheckCircle2,
-  AlertTriangle, X, Save, ExternalLink, Monitor,
-  Wifi, Download, Activity, Lock, Volume2, Zap, FlaskConical, Sparkles
+  User, Palette, Sliders, Shield,
+  Bell, RefreshCw, Info, Check, CheckCircle2,
+  AlertTriangle, X, Save, Activity, Volume2, Zap, FlaskConical, Sparkles
 } from 'lucide-react';
 
 const api = (window as any).vanguard;
@@ -21,10 +20,6 @@ export interface SettingsTabProps {
 type Section =
   | 'appearance'
   | 'general'
-  | 'security'
-  | 'downloads'
-  | 'gaming'
-  | 'network'
   | 'notifications'
   | 'updates'
   | 'diagnostic'
@@ -35,11 +30,7 @@ type Section =
 const SECTIONS: { id: Section; label: string; icon: any }[] = [
   { id: 'appearance',    label: 'Apparence',        icon: Palette },
   { id: 'general',       label: 'Général & Système',icon: Sliders },
-  { id: 'security',      label: 'Sécurité & Defender', icon: Shield },
   { id: 'aibrief',       label: 'Brief IA & Synthèse', icon: Sparkles },
-  { id: 'downloads',     label: 'Scanner de fichiers', icon: Download },
-  { id: 'gaming',        label: 'Gaming & Overlay', icon: Gamepad2 },
-  { id: 'network',       label: 'Réseau & DNS',     icon: Wifi },
   { id: 'notifications', label: 'Notifications',    icon: Bell },
   { id: 'updates',       label: 'Mises à jour',     icon: RefreshCw },
   { id: 'diagnostic',    label: 'Diagnostic',       icon: Activity },
@@ -104,34 +95,6 @@ export default function SettingsTab({
   const [autostart, setAutostart]               = useState(true);
   const [minimizeToTray, setMinimizeToTray]     = useState(true);
   const [reduceAnimations, setReduceAnimations] = useState(false);
-
-  // Security & Defender (statuts mesurés factuels en lecture seule)
-  type SecurityStatusValue = 'active' | 'disabled' | 'unknown' | 'unavailable';
-  const [realtimeStatus, setRealtimeStatus] = useState<SecurityStatusValue>('unknown');
-  const [antivirusStatus, setAntivirusStatus] = useState<SecurityStatusValue>('unknown');
-  const [defenderAvailable, setDefenderAvailable] = useState<boolean | null>(null);
-
-  // Downloads Scanner
-  const [scanDownloads, setScanDownloads]     = useState(true);
-  const [blockUnsigned, setBlockUnsigned]     = useState(false);
-  const [usbScanEnabled, setUsbScanEnabled]   = useState(true);
-  const [downloadSound, setDownloadSound]     = useState(true);
-  const [showModalEvenIfSafe, setShowModalEvenIfSafe] = useState(false);
-  const [watchDirs, setWatchDirs]             = useState<string[]>([]);
-  const [discreteMode, setDiscreteMode]       = useState<'window' | 'mini' | 'notification'>('window');
-
-  // Gaming / Overlay
-  const [hudEnabled, setHudEnabled]           = useState(false);
-  const [autoDetectGames, setAutoDetectGames] = useState(false);
-  const [overlayFPS, setOverlayFPS]           = useState(true);
-  const [overlayCPU, setOverlayCPU]           = useState(true);
-  const [overlayRAM, setOverlayRAM]           = useState(true);
-  const [overlayPing, setOverlayPing]         = useState(true);
-
-  // Network & DNS
-  const [dohEnabled, setDohEnabled]       = useState(false);
-  const [disableIpv6, setDisableIpv6]     = useState(false);
-  const [antiBufferbloat, setBufferbloat] = useState(false);
 
   // Notifications
   const [notifEnabled, setNotifEnabled] = useState(true);
@@ -225,16 +188,8 @@ export default function SettingsTab({
           setReduceAnimations(p.reduceAnimations);
           document.documentElement.classList.toggle('reduce-motion', p.reduceAnimations);
         }
-        if (typeof p.overlayFPS === 'boolean') setOverlayFPS(p.overlayFPS);
-        if (typeof p.overlayCPU === 'boolean') setOverlayCPU(p.overlayCPU);
-        if (typeof p.gamingAutoDetect === 'boolean') setAutoDetectGames(p.gamingAutoDetect);
         if (typeof p.openAtLogin === 'boolean') setAutostart(p.openAtLogin);
         if (typeof p.minimizeToTray === 'boolean') setMinimizeToTray(p.minimizeToTray);
-        if (p.network) {
-          if (typeof p.network.dnsOverHttps === 'boolean') setDohEnabled(p.network.dnsOverHttps);
-          if (typeof p.network.ipv6Disabled === 'boolean') setDisableIpv6(p.network.ipv6Disabled);
-          if (typeof p.network.antiBufferbloat === 'boolean') setBufferbloat(p.network.antiBufferbloat);
-        }
       }
     }).catch(() => {});
 
@@ -251,36 +206,6 @@ export default function SettingsTab({
       if (res?.consent) setAiConsent(res.consent);
       if (res) setAiConsentInfo(res);
     }).catch(() => {});
-
-    // Load live gaming detection state
-    api.getGamingSettings?.().then((res: any) => {
-      if (res?.settings && typeof res.settings.autoDetect === 'boolean') {
-        setAutoDetectGames(res.settings.autoDetect);
-      }
-    }).catch(() => {});
-
-    // Check system Defender status (lecture seule factuelle)
-    api.getDefenderStatus?.().then((res: any) => {
-      if (res?.data) {
-        const available = Boolean(res.data.AMServiceEnabled);
-        setDefenderAvailable(available);
-        if (!available) {
-          setRealtimeStatus('unavailable');
-          setAntivirusStatus('unavailable');
-        } else {
-          setRealtimeStatus(res.data.RealTimeProtectionEnabled === true ? 'active' : (res.data.RealTimeProtectionEnabled === false ? 'disabled' : 'unknown'));
-          setAntivirusStatus(res.data.AntivirusEnabled === true ? 'active' : (res.data.AntivirusEnabled === false ? 'disabled' : 'unknown'));
-        }
-      } else {
-        setRealtimeStatus('unavailable');
-        setAntivirusStatus('unavailable');
-        setDefenderAvailable(false);
-      }
-    }).catch(() => {
-      setRealtimeStatus('unavailable');
-      setAntivirusStatus('unavailable');
-      setDefenderAvailable(false);
-    });
 
     // Load preview channel state from electron-updater
     api.getPreviewChannel?.().then((res: any) => {
@@ -305,24 +230,6 @@ export default function SettingsTab({
       }
     }).catch(() => {});
 
-    // Sync HUD state from main process
-    api.hudGetState?.().then((res: any) => {
-      if (typeof res?.active === 'boolean') setHudEnabled(res.active);
-      else if (typeof res === 'boolean') setHudEnabled(res);
-    }).catch(() => {});
-
-    // Sync download scanner config
-    api.getScannerConfig?.().then((res: any) => {
-      if (res?.config) {
-        if (typeof res.config.enabled === 'boolean') setScanDownloads(res.config.enabled);
-        if (typeof res.config.usbScanEnabled === 'boolean') setUsbScanEnabled(res.config.usbScanEnabled);
-        if (typeof res.config.soundEnabled === 'boolean') setDownloadSound(res.config.soundEnabled);
-        if (typeof res.config.showModalEvenIfSafe === 'boolean') setShowModalEvenIfSafe(res.config.showModalEvenIfSafe);
-        if (res.config.discreteMode) setDiscreteMode(res.config.discreteMode);
-        if (Array.isArray(res.config.watchDirs)) setWatchDirs(res.config.watchDirs);
-      }
-    }).catch(() => {});
-
     // Sync notification preferences & categories from central notificationManager
     api.notifications?.getPrefs?.().then((res: any) => {
       if (res) {
@@ -342,14 +249,8 @@ export default function SettingsTab({
       }
     });
 
-    const unHud = api.on?.('hud:state-changed', (d: any) => {
-      if (typeof d?.active === 'boolean') setHudEnabled(d.active);
-      else if (typeof d?.enabled === 'boolean') setHudEnabled(d.enabled);
-    });
-
     return () => {
       unAdmin?.();
-      unHud?.();
     };
   }, []);
 
@@ -403,23 +304,6 @@ export default function SettingsTab({
   const handleVolumeChange = async (vol: number) => {
     setSoundVolume(vol);
     await api?.notifications?.savePrefs?.({ soundVolume: vol });
-  };
-
-  const handleDiscreteModeChange = async (mode: 'window' | 'mini' | 'notification') => {
-    setDiscreteMode(mode);
-    await api?.saveScannerConfig?.({ discreteMode: mode });
-    showToast(`Mode sentinelle : ${mode === 'window' ? 'Fenêtre modale' : (mode === 'mini' ? 'Miniature' : 'Notification de bureau')}`);
-  };
-
-  const handleToggleOverlay = async () => {
-    try {
-      const res = await api?.hudToggle?.();
-      const active = Boolean(res?.active ?? res?.enabled);
-      setHudEnabled(active);
-      showToast(active ? 'Overlay HUD affiché en jeu (Ctrl+Shift+O)' : 'Overlay HUD masqué');
-    } catch {
-      showToast('Action HUD exécutée');
-    }
   };
 
   const isNewerVersion = (remote: string, current: string): boolean => {
@@ -849,89 +733,6 @@ export default function SettingsTab({
             </div>
           )}
 
-          {/* ── Sécurité & Defender ── */}
-          {activeSection === 'security' && (
-            <div className="stack" style={{ gap: 20 }}>
-              <div>
-                <h2 style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)' }}>Sécurité & Microsoft Defender</h2>
-                <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
-                  État réel des protections système observé sans altération unilatérale des politiques Windows.
-                </p>
-              </div>
-
-              <div className="list">
-                <div className="setting-row" style={{ alignItems: 'center', padding: '14px 0' }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>Protection en temps réel</div>
-                    <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                      Surveillance continue des fichiers et processus. État lu via l'API système de Microsoft Defender.
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-                    <span className={`badge ${
-                      realtimeStatus === 'active' ? 'badge-ok' :
-                      realtimeStatus === 'disabled' ? 'badge-danger' :
-                      'badge-neutral'
-                    }`}>
-                      {realtimeStatus === 'active' ? 'Protection active' :
-                       realtimeStatus === 'disabled' ? 'Désactivée' :
-                       realtimeStatus === 'unavailable' ? 'Service indisponible' :
-                       'État non déterminé'}
-                    </span>
-                    <button
-                      className="btn btn-sm btn-ghost"
-                      style={{ fontSize: 11, padding: '4px 10px' }}
-                      onClick={() => api?.openExternal?.('windowsdefender:')}
-                      title="Ouvrir les paramètres dans la Sécurité Windows"
-                    >
-                      Sécurité Windows ↗
-                    </button>
-                  </div>
-                </div>
-
-                <div className="setting-row" style={{ alignItems: 'center', padding: '14px 0' }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>Antivirus résident Defender</div>
-                    <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                      Service système de protection contre les logiciels malveillants (AMService).
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
-                    <span className={`badge ${
-                      antivirusStatus === 'active' ? 'badge-ok' :
-                      antivirusStatus === 'disabled' ? 'badge-danger' :
-                      'badge-neutral'
-                    }`}>
-                      {antivirusStatus === 'active' ? 'Moteur actif' :
-                       antivirusStatus === 'disabled' ? 'Moteur arrêté' :
-                       antivirusStatus === 'unavailable' ? 'Service indisponible' :
-                       'État non déterminé'}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="setting-row" style={{ alignItems: 'center', padding: '14px 0' }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>Pare-feu & Dossiers protégés</div>
-                    <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                      Pour éviter tout blocage réseau ou conflit d'administration, les règles de pare-feu et l'accès contrôlé aux dossiers se pilotent directement dans la console Sécurité Windows.
-                    </div>
-                  </div>
-                  <div style={{ flexShrink: 0 }}>
-                    <button
-                      className="btn btn-sm btn-secondary"
-                      style={{ fontSize: 11, padding: '4px 12px' }}
-                      onClick={() => api?.openExternal?.('windowsdefender:')}
-                    >
-                      Gérer dans Windows ↗
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          
           {/* ── Brief Quotidien & IA ── */}
           {activeSection === 'aibrief' && (
             <div className="stack" style={{ gap: 20 }}>
@@ -1015,320 +816,6 @@ export default function SettingsTab({
                       <li>Mots de passe, tokens et clés de chiffrement</li>
                       <li>Fichiers et métadonnées du futur Astral Vault</li>
                     </ul>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ── Scanner de téléchargements ── */}
-          {activeSection === 'downloads' && (
-            <div className="stack" style={{ gap: 18 }}>
-              <div>
-                <h2 style={{ fontSize: 16, fontWeight: 700, color: 'var(--text)' }}>Scanner de fichiers & clés USB</h2>
-                <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
-                  Vérifie vos fichiers une fois téléchargés et protège votre PC à l’insertion d’une clé USB.
-                </p>
-              </div>
-
-              <div className="list">
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Analyser automatiquement les téléchargements</div>
-                    <div className="setting-desc">Contrôle chaque programme ou archive une fois son téléchargement terminé</div>
-                  </div>
-                  <div
-                    className={`sw ${scanDownloads ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !scanDownloads;
-                      setScanDownloads(next);
-                      await api?.saveScannerConfig?.({ enabled: next });
-                      showToast(next ? 'Scanner de fichiers activé' : 'Scanner de fichiers désactivé');
-                    }}
-                    role="switch"
-                    aria-checked={scanDownloads}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Surveillance des clés USB</div>
-                    <div className="setting-desc">Analyse rapide lorsqu’un disque amovible ou une clé USB est branchée</div>
-                  </div>
-                  <div
-                    className={`sw ${usbScanEnabled ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !usbScanEnabled;
-                      setUsbScanEnabled(next);
-                      await api?.saveScannerConfig?.({ usbScanEnabled: next });
-                      showToast(next ? 'Surveillance USB activée' : 'Surveillance USB désactivée');
-                    }}
-                    role="switch"
-                    aria-checked={usbScanEnabled}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Alerte sonore en cas de danger</div>
-                    <div className="setting-desc">Joue un son d’alerte si un fichier dangereux est bloqué</div>
-                  </div>
-                  <div
-                    className={`sw ${downloadSound ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !downloadSound;
-                      setDownloadSound(next);
-                      await api?.saveScannerConfig?.({ soundEnabled: next });
-                      showToast(next ? 'Alertes sonores activées' : 'Alertes sonores désactivées');
-                    }}
-                    role="switch"
-                    aria-checked={downloadSound}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Afficher aussi lorsque le fichier est sain</div>
-                    <div className="setting-desc">Laissez désactivé pour ne pas être dérangé quand tout est normal</div>
-                  </div>
-                  <div
-                    className={`sw ${showModalEvenIfSafe ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !showModalEvenIfSafe;
-                      setShowModalEvenIfSafe(next);
-                      await api?.saveScannerConfig?.({ showModalEvenIfSafe: next });
-                      showToast(next ? 'Affichage pour tous les fichiers activé' : 'Mode discret activé');
-                    }}
-                    role="switch"
-                    aria-checked={showModalEvenIfSafe}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row" style={{ alignItems: 'center' }}>
-                  <div className="setting-info">
-                    <div className="setting-title">Format d’affichage des alertes</div>
-                    <div className="setting-desc">Choisissez comment les alertes de fichiers apparaissent</div>
-                  </div>
-                  <div style={{ display: 'inline-flex', background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 8, padding: 3, gap: 3 }}>
-                    {(
-                      [
-                        { id: 'window', label: 'Fenêtre' },
-                        { id: 'mini', label: 'Mini' },
-                        { id: 'notification', label: 'Notification' },
-                      ] as const
-                    ).map(item => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={`btn btn-xs ${discreteMode === item.id ? 'btn-primary' : 'btn-ghost'}`}
-                        onClick={() => handleDiscreteModeChange(item.id)}
-                        style={{ border: 'none' }}
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Dossiers surveillés */}
-              <div style={{ background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 'var(--r-md)', padding: 14 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <b style={{ fontSize: 13, color: 'var(--text)' }}>Dossiers surveillés</b>
-                  <button
-                    className="btn btn-ghost btn-xs"
-                    onClick={async () => {
-                      try {
-                        const res = await api?.selectScannerFolder?.();
-                        if (res?.success && res.folderPath) {
-                          const next = Array.from(new Set([...watchDirs, res.folderPath]));
-                          setWatchDirs(next);
-                          await api?.saveScannerConfig?.({ watchDirs: next });
-                          showToast(`Dossier ajouté : ${res.folderPath}`);
-                        }
-                      } catch {}
-                    }}
-                  >
-                    + Ajouter un dossier
-                  </button>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {(watchDirs.length > 0 ? watchDirs : ['Dossier Téléchargements Windows']).map((dir, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        padding: '7px 11px',
-                        background: 'rgba(255,255,255,0.025)',
-                        borderRadius: 'var(--r-sm)',
-                        fontSize: 11.5,
-                        color: 'var(--fg-2)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        border: '1px solid var(--line)',
-                      }}
-                    >
-                      <span className="mono">{dir}</span>
-                      <span className="chip ok" style={{ fontSize: 10 }}>Surveillé</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Test discret */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '12px 14px', borderRadius: 'var(--r-md)', border: '1px solid var(--line)', background: 'var(--bg)' }}>
-                <div>
-                  <b style={{ fontSize: 12.5, color: 'var(--fg-1)' }}>Vérifier le bon fonctionnement du scanner</b>
-                  <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Crée un fichier de test sans danger (standard EICAR) pour vérifier l’alerte.</div>
-                </div>
-                <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                  <button
-                    className="btn btn-ghost btn-xs"
-                    onClick={async () => {
-                      try {
-                        const res = await api?.createEicarTestFile?.();
-                        showToast(res?.success ? 'Fichier de test créé dans Téléchargements' : `Erreur : ${res?.error || 'Échec'}`);
-                      } catch (e: any) {
-                        showToast(`Erreur : ${e.message}`);
-                      }
-                    }}
-                  >
-                    <FlaskConical size={12} /> Tester localement
-                  </button>
-                  <button
-                    className="btn btn-ghost btn-xs"
-                    onClick={() => api?.openExternal?.('https://astral-security-guard-vpn.vercel.app/test-sentinel')}
-                  >
-                    <ExternalLink size={12} /> Test navigateur
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ── Gaming & Overlay ── */}
-          {activeSection === 'gaming' && (
-            <div className="stack" style={{ gap: 20 }}>
-              <div>
-                <h2 style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)' }}>Jeux & Performances</h2>
-                <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
-                  Superposition en jeu légère à zéro impact graphique (DirectX / PresentMon).
-                </p>
-              </div>
-
-              <div className="list">
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Afficher l'overlay HUD en jeu</div>
-                    <div className="setting-desc">Raccourci global clavier : <span className="kbd">Ctrl</span> + <span className="kbd">Shift</span> + <span className="kbd">O</span></div>
-                  </div>
-                  <div
-                    className={`sw ${hudEnabled ? 'on' : ''}`}
-                    onClick={handleToggleOverlay}
-                    role="switch"
-                    aria-checked={hudEnabled}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Détection automatique des jeux</div>
-                    <div className="setting-desc">Active la surveillance en arrière-plan au lancement d'un titre Steam, Epic, Riot</div>
-                  </div>
-                  <div
-                    className={`sw ${autoDetectGames ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !autoDetectGames;
-                      setAutoDetectGames(next);
-                      await api?.setGamingSetting?.({ key: 'autoDetect', value: next });
-                      await api?.saveUserProfile?.({ gamingAutoDetect: next });
-                      showToast(next ? 'Détection automatique activée' : 'Détection automatique désactivée');
-                    }}
-                    role="switch"
-                    aria-checked={autoDetectGames}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Afficher les compteurs FPS & 1% Low</div>
-                    <div className="setting-desc">Mesures d'images par seconde en temps réel via PresentMon (si installé)</div>
-                  </div>
-                  <div
-                    className={`sw ${overlayFPS ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !overlayFPS;
-                      setOverlayFPS(next);
-                      await api?.saveUserProfile?.({ overlayFPS: next });
-                      showToast(next ? 'Compteur FPS affiché dans l’overlay' : 'Compteur FPS masqué dans l’overlay');
-                    }}
-                    role="switch"
-                    aria-checked={overlayFPS}
-                    tabIndex={0}
-                  />
-                </div>
-
-                <div className="setting-row">
-                  <div className="setting-info">
-                    <div className="setting-title">Afficher la charge CPU, GPU & Mémoire</div>
-                    <div className="setting-desc">Taux d'occupation matériel affiché dans l’overlay</div>
-                  </div>
-                  <div
-                    className={`sw ${overlayCPU ? 'on' : ''}`}
-                    onClick={async () => {
-                      const next = !overlayCPU;
-                      setOverlayCPU(next);
-                      await api?.saveUserProfile?.({ overlayCPU: next });
-                      showToast(next ? 'Indicateurs CPU/RAM/GPU affichés dans l’overlay' : 'Indicateurs CPU/RAM/GPU masqués');
-                    }}
-                    role="switch"
-                    aria-checked={overlayCPU}
-                    tabIndex={0}
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ── Réseau & DNS ── */}
-          {activeSection === 'network' && (
-            <div className="stack" style={{ gap: 20 }}>
-              <div>
-                <h2 style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)' }}>Réseau & DNS</h2>
-                <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
-                  Paramètres de connectivité et configuration des résolveurs DNS.
-                </p>
-              </div>
-
-              <div className="list">
-                <div className="setting-row" style={{ alignItems: 'flex-start', padding: '14px 0' }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>DNS sur HTTPS (DoH)</div>
-                    <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                      La résolution DoH dépend de la prise en charge par les adaptateurs et la pile réseau du système d'exploitation Windows. Vanguard configure vos résolveurs IPv4 sans forcer de règle DoH unilatérale.
-                    </div>
-                  </div>
-                  <div style={{ flexShrink: 0 }}>
-                    <span className="badge badge-neutral">Géré par le système d'exploitation</span>
-                  </div>
-                </div>
-
-                <div className="setting-row" style={{ alignItems: 'flex-start', padding: '14px 0' }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>Pile réseau IPv6</div>
-                    <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                      Vanguard ne modifie pas la configuration physique IPv6 de vos interfaces réseau. Le tunnel VPN gère les flux IPv4.
-                    </div>
-                  </div>
-                  <div style={{ flexShrink: 0 }}>
-                    <span className="badge badge-neutral">Réglage Windows conservé</span>
                   </div>
                 </div>
               </div>

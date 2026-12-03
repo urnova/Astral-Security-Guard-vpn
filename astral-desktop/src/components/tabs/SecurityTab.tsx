@@ -2,13 +2,14 @@ import { useState, useEffect, useRef } from 'react';
 import {
   Shield, Search, Play, RefreshCw, Clock, Bug, Lock,
   Globe, Folder, Plus, CheckCircle2, AlertTriangle, X, Sparkles,
-  Zap, ShieldAlert, ShieldCheck, Trash2, Edit2, RotateCw, HardDrive
+  Zap, ShieldAlert, ShieldCheck, Trash2, Edit2, RotateCw, HardDrive,
+  FlaskConical, ExternalLink
 } from 'lucide-react';
 import SlideDrawer from '../common/SlideDrawer';
 
 const api = (window as any).vanguard;
 
-type ScanTab = 'Boucliers' | 'Programmées' | 'Historique' | 'Exclusions';
+type ScanTab = 'Boucliers' | 'Téléchargements & USB' | 'Programmées' | 'Historique' | 'Exclusions';
 interface ScanLog { text: string; type?: 'ok' | 'warn' | 'bad' | ''; }
 interface Shield_ { key: string; label: string; desc: string; icon: React.ReactNode; }
 
@@ -76,6 +77,13 @@ export default function SecurityTab() {
   const [driveIndex, setDriveIndex]     = useState<number>(0);
   const [totalDrives, setTotalDrives]   = useState<number>(0);
 
+  // Configuration Scanner de fichiers & clés USB
+  const [usbScanEnabled, setUsbScanEnabled] = useState(true);
+  const [downloadSound, setDownloadSound] = useState(true);
+  const [showModalEvenIfSafe, setShowModalEvenIfSafe] = useState(false);
+  const [discreteMode, setDiscreteMode] = useState<'window' | 'mini' | 'notification'>('window');
+  const [watchDirs, setWatchDirs] = useState<string[]>([]);
+
   const timerRef = useRef<any>(null);
   const startRef = useRef(0);
   const terminalRef = useRef<HTMLDivElement>(null);
@@ -112,8 +120,15 @@ export default function SecurityTab() {
     }).catch(() => {});
 
     api.getScannerConfig?.().then((res: any) => {
-      if (res?.config && typeof res.config.enabled === 'boolean') {
-        setShields(prev => ({ ...prev, dl: res.config.enabled }));
+      if (res?.config) {
+        if (typeof res.config.enabled === 'boolean') {
+          setShields(prev => ({ ...prev, dl: res.config.enabled }));
+        }
+        if (typeof res.config.usbScanEnabled === 'boolean') setUsbScanEnabled(res.config.usbScanEnabled);
+        if (typeof res.config.soundEnabled === 'boolean') setDownloadSound(res.config.soundEnabled);
+        if (typeof res.config.showModalEvenIfSafe === 'boolean') setShowModalEvenIfSafe(res.config.showModalEvenIfSafe);
+        if (res.config.discreteMode) setDiscreteMode(res.config.discreteMode);
+        if (Array.isArray(res.config.watchDirs)) setWatchDirs(res.config.watchDirs);
       }
     }).catch(() => {});
 
@@ -757,7 +772,7 @@ export default function SecurityTab() {
             gap: 4,
             marginBottom: 20,
           }}>
-            {(['Boucliers', 'Programmées', 'Historique', 'Exclusions'] as ScanTab[]).map(t => {
+            {(['Boucliers', 'Téléchargements & USB', 'Programmées', 'Historique', 'Exclusions'] as ScanTab[]).map(t => {
               const active = scanTab === t;
               return (
                 <button
@@ -831,6 +846,179 @@ export default function SecurityTab() {
                     </div>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1B: Téléchargements & USB */}
+          {scanTab === 'Téléchargements & USB' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <div className="lbl" style={{ margin: 0, fontSize: 12.5 }}>
+                    Analyse temps réel des téléchargements et supports amovibles
+                  </div>
+                  <div className="mut sm" style={{ marginTop: 2 }}>
+                    Contrôle automatique des fichiers entrants et protection lors du branchement d’une clé USB.
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid g2" style={{ gap: 12 }}>
+                <div className="card card-p-sm" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div>
+                    <b style={{ fontSize: 12.5 }}>Analyser les téléchargements</b>
+                    <div className="mut sm" style={{ marginTop: 2 }}>Contrôle chaque programme ou archive terminé</div>
+                  </div>
+                  <Toggle
+                    checked={shields.dl ?? true}
+                    onChange={(next) => toggleShield('dl', next)}
+                  />
+                </div>
+
+                <div className="card card-p-sm" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div>
+                    <b style={{ fontSize: 12.5 }}>Surveillance des clés USB</b>
+                    <div className="mut sm" style={{ marginTop: 2 }}>Analyse rapide dès qu’un disque amovible est branché</div>
+                  </div>
+                  <Toggle
+                    checked={usbScanEnabled}
+                    onChange={async (next) => {
+                      setUsbScanEnabled(next);
+                      await api?.saveScannerConfig?.({ usbScanEnabled: next });
+                      setNotice(next ? 'Surveillance USB activée.' : 'Surveillance USB désactivée.');
+                    }}
+                  />
+                </div>
+
+                <div className="card card-p-sm" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div>
+                    <b style={{ fontSize: 12.5 }}>Alerte sonore si menace détectée</b>
+                    <div className="mut sm" style={{ marginTop: 2 }}>Joue un bip discret lorsqu’un fichier suspect est isolé</div>
+                  </div>
+                  <Toggle
+                    checked={downloadSound}
+                    onChange={async (next) => {
+                      setDownloadSound(next);
+                      await api?.saveScannerConfig?.({ soundEnabled: next });
+                    }}
+                  />
+                </div>
+
+                <div className="card card-p-sm" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div>
+                    <b style={{ fontSize: 12.5 }}>Afficher aussi si le fichier est sain</b>
+                    <div className="mut sm" style={{ marginTop: 2 }}>Désactivez pour n’afficher que les détections critiques</div>
+                  </div>
+                  <Toggle
+                    checked={showModalEvenIfSafe}
+                    onChange={async (next) => {
+                      setShowModalEvenIfSafe(next);
+                      await api?.saveScannerConfig?.({ showModalEvenIfSafe: next });
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="card card-p-sm" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <b style={{ fontSize: 12.5 }}>Format d’affichage des alertes</b>
+                  <div className="mut sm" style={{ marginTop: 2 }}>Choisissez comment les alertes de fichiers apparaissent</div>
+                </div>
+                <div style={{ display: 'inline-flex', background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 8, padding: 3, gap: 3 }}>
+                  {(
+                    [
+                      { id: 'window', label: 'Fenêtre' },
+                      { id: 'mini', label: 'Mini' },
+                      { id: 'notification', label: 'Notification' },
+                    ] as const
+                  ).map(item => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`btn btn-xs ${discreteMode === item.id ? '' : 'btn-ghost'}`}
+                      style={discreteMode === item.id ? { background: 'rgba(var(--a1r), 0.16)', color: 'var(--a1)', border: 'none' } : { border: 'none' }}
+                      onClick={async () => {
+                        setDiscreteMode(item.id);
+                        await api?.saveScannerConfig?.({ discreteMode: item.id });
+                        setNotice(`Affichage des alertes : ${item.label}`);
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card card-p-sm" style={{ padding: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <b style={{ fontSize: 12.5 }}>Dossiers surveillés</b>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={async () => {
+                      try {
+                        const res = await api?.selectScannerFolder?.();
+                        if (res?.success && res.folderPath) {
+                          const next = Array.from(new Set([...watchDirs, res.folderPath]));
+                          setWatchDirs(next);
+                          await api?.saveScannerConfig?.({ watchDirs: next });
+                          setNotice(`Dossier ajouté : ${res.folderPath}`);
+                        }
+                      } catch {}
+                    }}
+                  >
+                    + Ajouter un dossier
+                  </button>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {(watchDirs.length > 0 ? watchDirs : ['Dossier Téléchargements Windows']).map((dir, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '7px 11px',
+                        background: 'rgba(255,255,255,0.025)',
+                        borderRadius: 'var(--r-sm)',
+                        fontSize: 11.5,
+                        color: 'var(--fg-2)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <span className="mono">{dir}</span>
+                      <span className="chip ok" style={{ fontSize: 10 }}>Surveillé</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card card-p-sm" style={{ padding: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                <div>
+                  <b style={{ fontSize: 12.5 }}>Tester la détection de fichiers</b>
+                  <div className="mut sm" style={{ marginTop: 2 }}>Crée un fichier inoffensif (standard EICAR) pour vérifier les alertes</div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={async () => {
+                      try {
+                        const res = await api?.createEicarTestFile?.();
+                        setNotice(res?.success ? 'Fichier de test EICAR créé dans Téléchargements.' : `Erreur : ${res?.error || 'Échec'}`);
+                      } catch (e: any) {
+                        setNotice(`Erreur : ${e.message}`);
+                      }
+                    }}
+                  >
+                    <FlaskConical size={12} /> Tester localement
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => api?.openExternal?.('https://astral-security-guard-vpn.vercel.app/test-sentinel')}
+                  >
+                    <ExternalLink size={12} /> Test navigateur
+                  </button>
+                </div>
               </div>
             </div>
           )}

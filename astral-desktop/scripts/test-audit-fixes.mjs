@@ -10,7 +10,9 @@ import {
   deleteQuarantinedFile,
 } from '../src/main/scanSession.ts';
 import { VpnRoutingEngine } from '../src/main/vpnRouting.ts';
-import { OpenVpnInstaller } from '../src/main/openvpnInstaller.ts';
+import { OpenVpnInstaller, OFFICIAL_WINTUN_PACKAGE } from '../src/main/openvpnInstaller.ts';
+import { buildPresentMonArgs } from '../src/main/presentmonEngine.ts';
+import { classifyVaultFile, shredAndRemoveFile } from '../src/main/vault/vaultManager.ts';
 import { savePreferences, loadPreferences } from '../src/main/profile.ts';
 
 let passed = 0;
@@ -154,6 +156,51 @@ await runTest('8. Disconnected third-party VPN does not set thirdPartyActive and
   const perfSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/performance.ts'), 'utf8');
   assert.ok(perfSrc.includes('chcp.com 65001'), 'Power plans must decode UTF-8 cleanly');
   assert.ok(perfSrc.includes('Win32MemTrim'), 'perf:clean-ram must perform real working-set trim');
+});
+
+await runTest('9. Wintun fallback package targets official signed WireGuard builds', () => {
+  assert.ok(OFFICIAL_WINTUN_PACKAGE.downloadUrl.startsWith('https://www.wintun.net/builds/wintun-'));
+  assert.ok(OFFICIAL_WINTUN_PACKAGE.expectedSignerSubjects.includes('WireGuard LLC'));
+  const inst = new OpenVpnInstaller();
+  assert.strictEqual(typeof inst.installWintunIntoBinDir, 'function');
+});
+
+await runTest('10. PresentMon 2 CLI uses double-dash options and preload allows overlay-presentmon', () => {
+  const pidArgs = buildPresentMonArgs(4242);
+  assert.ok(pidArgs.includes('--process_id') && pidArgs.includes('4242'));
+  assert.ok(pidArgs.includes('--output_stdout') && pidArgs.includes('--v1_metrics'));
+  assert.ok(!pidArgs.includes('-process_id') && !pidArgs.includes('-output_stdout'));
+
+  const fgArgs = buildPresentMonArgs(0);
+  assert.ok(!fgArgs.includes('--process_id'));
+  assert.ok(fgArgs.includes('--exclude') && fgArgs.includes('--v1_metrics'));
+
+  const preloadSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/preload/index.ts'), 'utf8');
+  assert.ok(preloadSrc.includes("'overlay-presentmon'"), 'Preload must whitelist overlay-presentmon');
+});
+
+await runTest('11. Vault classifies media/docs for inline playback and shreds temporary files securely', () => {
+  assert.deepStrictEqual(classifyVaultFile('chanson.mp3'), { category: 'audio', mimeType: 'audio/mpeg', canInlinePreview: true });
+  assert.deepStrictEqual(classifyVaultFile('clip.mp4'), { category: 'video', mimeType: 'video/mp4', canInlinePreview: true });
+  assert.deepStrictEqual(classifyVaultFile('photo.png'), { category: 'image', mimeType: 'image/png', canInlinePreview: true });
+  assert.deepStrictEqual(classifyVaultFile('contrat.pdf'), { category: 'pdf', mimeType: 'application/pdf', canInlinePreview: true });
+  assert.deepStrictEqual(classifyVaultFile('rapport.docx'), { category: 'other', mimeType: 'application/octet-stream', canInlinePreview: false });
+
+  const tmpFile = path.join(os.tmpdir(), `vg_shred_test_${Date.now()}.tmp`);
+  fs.writeFileSync(tmpFile, 'secret-vault-data-12345', 'utf8');
+  assert.strictEqual(fs.existsSync(tmpFile), true);
+  shredAndRemoveFile(tmpFile);
+  assert.strictEqual(fs.existsSync(tmpFile), false);
+});
+
+await runTest('12. SettingsTab moves domain controls cleanly to SecurityTab and GamingTab', () => {
+  const settingsSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/SettingsTab.tsx'), 'utf8');
+  const secSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/SecurityTab.tsx'), 'utf8');
+  const gamSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/GamingTab.tsx'), 'utf8');
+  assert.ok(!settingsSrc.includes("activeSection === 'gaming'"), 'Gaming section should live in Performance/GamingTab');
+  assert.ok(!settingsSrc.includes("activeSection === 'downloads'"), 'Scanner settings should live in SecurityTab');
+  assert.ok(secSrc.includes("Téléchargements & USB"), 'SecurityTab must include Téléchargements & USB');
+  assert.ok(gamSrc.includes("FPS & 1% Low") && gamSrc.includes("CPU / GPU / RAM"), 'GamingTab must host overlay metric toggles');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

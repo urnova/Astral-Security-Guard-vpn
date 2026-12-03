@@ -9,7 +9,7 @@
  *   arbitraire de fichiers système en dehors du coffre.
  */
 
-import { ipcMain, dialog, BrowserWindow, app } from 'electron';
+import { ipcMain, dialog, BrowserWindow, app, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { VaultManager } from './vaultManager.ts';
@@ -235,6 +235,26 @@ export function registerVaultIpc(vaultManager: VaultManager): void {
         }
       }
     );
+  });
+
+  // 10b. Lecture sécurisée en mémoire (image, audio, vidéo, PDF, texte) sans laisser de fichier en clair sur le disque
+  ipcMain.handle('vault:preview-file', async (_event, params: {
+    virtualPath: string;
+  }) => {
+    return vaultManager.previewFile(params.virtualPath);
+  });
+
+  // 10c. Ouverture temporaire via application Windows associée (effacé & broyé automatiquement au verrouillage/fermeture)
+  ipcMain.handle('vault:open-temp', async (_event, params: {
+    virtualPath: string;
+  }): Promise<{ opened: boolean; fileName: string; error?: string }> => {
+    const { tempPath, fileName } = await vaultManager.prepareTempOpenFile(params.virtualPath);
+    const err = await shell.openPath(tempPath);
+    return {
+      opened: !err,
+      fileName,
+      error: err || undefined,
+    };
   });
 
   // 11. Suppression d'un élément dans le coffre
