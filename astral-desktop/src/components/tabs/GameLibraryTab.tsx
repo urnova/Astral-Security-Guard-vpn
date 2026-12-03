@@ -6,13 +6,15 @@ import {
   Search,
   RefreshCw,
   Trash2,
-  X,
   CheckCircle2,
   Cpu,
   Zap,
   Globe,
-  Sparkles,
   AlertTriangle,
+  LayoutGrid,
+  List,
+  FolderOpen,
+  X,
 } from 'lucide-react';
 
 const api = (window as any).vanguard;
@@ -40,59 +42,49 @@ const DEFAULT_PROFILE: GameProfileConfig = {
   throttleKbps: 0,
 };
 
-function LauncherBadge({ launcher }: { launcher: string }) {
-  const palette: Record<string, string> = {
-    Steam: 'rgba(var(--a1r), 0.2)',
-    'Epic Games': 'rgba(255, 255, 255, 0.14)',
-    'Riot Games': 'rgba(223, 133, 133, 0.22)',
-    Xbox: 'rgba(104, 184, 148, 0.2)',
-    EA: 'rgba(214, 173, 104, 0.2)',
-    GOG: 'rgba(180, 169, 214, 0.2)',
-    Rockstar: 'rgba(214, 173, 104, 0.22)',
-    Ubisoft: 'rgba(122, 167, 212, 0.2)',
-  };
+function GameArtwork({ game, portrait = true }: { game: LibraryGame; portrait?: boolean }) {
+  const candidates = useMemo(() => {
+    const urls: string[] = [];
+    if (portrait && game.appId) {
+      urls.push(`https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appId}/library_600x900_2x.jpg`);
+      urls.push(`https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appId}/library_600x900.jpg`);
+    }
+    if (game.bannerUrl) {
+      if (portrait) {
+        const match = game.bannerUrl.match(/\/apps\/(\d+)\//);
+        if (match) {
+          urls.push(`https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${match[1]}/library_600x900_2x.jpg`);
+        }
+      }
+      urls.push(game.bannerUrl);
+    }
+    return Array.from(new Set(urls));
+  }, [game.appId, game.bannerUrl, portrait]);
 
-  return (
-    <span
-      style={{
-        fontSize: 10,
-        fontWeight: 700,
-        padding: '3px 8px',
-        borderRadius: 6,
-        background: palette[launcher] || 'rgba(0, 0, 0, 0.65)',
-        border: '1px solid rgba(255, 255, 255, 0.16)',
-        color: '#ffffff',
-        backdropFilter: 'blur(6px)',
-        letterSpacing: '0.02em',
-      }}
-    >
-      {launcher}
-    </span>
-  );
-}
+  const [idx, setIdx] = useState(0);
 
-function PosterArt({ game }: { game: LibraryGame }) {
-  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setIdx(0);
+  }, [game.name, game.appId, game.bannerUrl]);
 
-  if (game.bannerUrl && !failed) {
+  const src = candidates[idx];
+
+  if (src) {
     return (
       <img
-        src={game.bannerUrl}
+        src={src}
         alt={game.name}
-        onError={() => setFailed(true)}
+        onError={() => setIdx((prev) => prev + 1)}
         style={{
           width: '100%',
           height: '100%',
           objectFit: 'cover',
-          transition: 'transform 0.35s ease',
           display: 'block',
+          transition: 'transform 0.3s ease',
         }}
       />
     );
   }
-
-  const hash = [...game.name].reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const hueOffset = (hash % 30) - 15;
 
   return (
     <div
@@ -103,23 +95,31 @@ function PosterArt({ game }: { game: LibraryGame }) {
         flexDirection: 'column',
         alignItems: 'center',
         justifyContent: 'center',
-        background: `linear-gradient(145deg, rgba(var(--a1r), 0.28) 0%, var(--bg-elevated) 55%, var(--bg) 100%)`,
-        filter: `hue-rotate(${hueOffset}deg)`,
-        position: 'relative',
+        background: 'linear-gradient(165deg, rgba(var(--a1r), 0.16) 0%, var(--bg-elevated) 48%, var(--bg) 100%)',
+        padding: 16,
+        textAlign: 'center',
       }}
     >
       <div
         style={{
-          fontSize: 56,
+          width: 48,
+          height: 48,
+          borderRadius: 12,
+          border: '1px solid rgba(var(--a1r), 0.32)',
+          background: 'rgba(var(--a1r), 0.1)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: 20,
           fontWeight: 800,
-          color: 'rgba(255,255,255,0.12)',
-          letterSpacing: '-0.04em',
-          userSelect: 'none',
+          color: 'var(--a1)',
+          marginBottom: 10,
         }}
       >
         {game.initial}
       </div>
-      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--muted)', marginTop: 4 }}>{game.launcher}</div>
+      <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)', lineHeight: 1.3 }}>{game.name}</div>
+      <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 4 }}>{game.launcher}</div>
     </div>
   );
 }
@@ -127,11 +127,9 @@ function PosterArt({ game }: { game: LibraryGame }) {
 export default function GameLibraryTab({
   currentGame,
   gamingActive,
-  onOpenPerformance,
 }: {
   currentGame?: string | null;
   gamingActive?: boolean;
-  onOpenPerformance?: () => void;
 }) {
   const [games, setGames] = useState<LibraryGame[]>([]);
   const [profiles, setProfiles] = useState<Record<string, GameProfileConfig>>({});
@@ -139,7 +137,9 @@ export default function GameLibraryTab({
   const [search, setSearch] = useState('');
   const [launcherFilter, setLauncherFilter] = useState('Tous');
   const [sortBy, setSortBy] = useState<'alpha' | 'optimized' | 'launcher'>('alpha');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [selectedGame, setSelectedGame] = useState<LibraryGame | null>(null);
+  const [hoveredName, setHoveredName] = useState<string | null>(null);
   const [editing, setEditing] = useState<GameProfileConfig>(DEFAULT_PROFILE);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'bad' | 'info' } | null>(null);
@@ -163,7 +163,6 @@ export default function GameLibraryTab({
         path: g.path,
       }));
       setGames(normalized);
-      setSelectedGame((prev) => prev || normalized[0] || null);
     } catch {
       setGames([]);
     } finally {
@@ -226,25 +225,17 @@ export default function GameLibraryTab({
     });
   }, [games, search, launcherFilter, sortBy, profiles]);
 
-  const featuredGame = useMemo(() => {
-    if (currentGame) {
-      const running = games.find((g) => g.name.toLowerCase() === currentGame.toLowerCase());
-      if (running) return running;
-    }
-    return selectedGame || filteredGames[0] || games[0] || null;
-  }, [currentGame, games, selectedGame, filteredGames]);
-
   const handleLaunch = async (game: LibraryGame) => {
-    flash(`Démarrage de ${game.name}…`, 'info');
+    flash(`Lancement de ${game.name}…`, 'info');
     try {
       const res = await api?.launchGame?.(game);
       if (res?.success) {
-        flash(res.message || `${game.name} lancé.`, 'ok');
+        flash(res.message || `${game.name} démarré.`, 'ok');
       } else {
         flash(res?.error || `Impossible de lancer ${game.name}.`, 'bad');
       }
     } catch (e: any) {
-      flash(e?.message || `Erreur au lancement de ${game.name}.`, 'bad');
+      flash(e?.message || `Erreur au lancement.`, 'bad');
     }
   };
 
@@ -252,12 +243,12 @@ export default function GameLibraryTab({
     try {
       const res = await api?.uninstallGame?.(game);
       if (res?.success) {
-        flash(res.message || `Désinstallation lancée pour ${game.name}.`, 'info');
+        flash(res.message || `Désinstallation ouverte pour ${game.name}.`, 'info');
       } else {
         flash(res?.error || `Impossible de désinstaller ${game.name}.`, 'bad');
       }
     } catch (e: any) {
-      flash(e?.message || `Erreur désinstallation.`, 'bad');
+      flash(e?.message || `Erreur lors de la désinstallation.`, 'bad');
     }
   };
 
@@ -279,38 +270,103 @@ export default function GameLibraryTab({
           await api?.removeQos?.(selectedGame.name).catch(() => {});
         }
         setProfiles((prev) => ({ ...prev, [selectedGame.name]: { ...editing } }));
-        flash(`Réglages enregistrés pour ${selectedGame.name}.`, 'ok');
+        flash(`Optimisation enregistrée pour ${selectedGame.name}.`, 'ok');
       } else {
         flash(res?.error || "Impossible d'enregistrer ces réglages.", 'bad');
       }
     } catch (e: any) {
-      flash(e?.message || 'Erreur lors de la sauvegarde.', 'bad');
+      flash(e?.message || 'Erreur lors de l’enregistrement.', 'bad');
     } finally {
       setSaving(false);
     }
   };
 
-  const optimizedCount = Object.keys(profiles).filter((name) => games.some((g) => g.name === name)).length;
-
   return (
     <div className="page-scroll">
-      <div className="page" style={{ paddingBottom: 40 }}>
-        {/* En-tête */}
-        <div className="page-header" style={{ marginBottom: 16 }}>
+      <div className="page" style={{ paddingBottom: 36 }}>
+        {/* En-tête épuré style NVIDIA App */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 12,
+            marginBottom: 16,
+          }}
+        >
           <div>
-            <h1>Bibliothèque de jeux</h1>
-            <p className="sub">Lancez vos jeux et configurez leur profil de performance individuel en un clic.</p>
+            <h1 style={{ margin: 0 }}>Bibliothèque</h1>
+            <p className="sub" style={{ marginTop: 3 }}>
+              {games.length} jeu{games.length > 1 ? 'x' : ''} installé{games.length > 1 ? 's' : ''} sur ce PC
+            </p>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className="chip">{games.length} jeu{games.length > 1 ? 'x' : ''}</span>
-            <span className="chip ok">{optimizedCount} configuré{optimizedCount > 1 ? 's' : ''}</span>
-            {onOpenPerformance && (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPerformance}>
-                <Zap size={14} style={{ color: 'var(--a1)' }} />
-                <span>Réglages Performance</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ position: 'relative' }}>
+              <Search size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+              <input
+                className="input"
+                type="text"
+                placeholder="Rechercher…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                style={{ paddingLeft: 30, width: 200, height: 34 }}
+              />
+            </div>
+
+            <select
+              className="input"
+              value={launcherFilter}
+              onChange={(e) => setLauncherFilter(e.target.value)}
+              style={{ width: 138, height: 34 }}
+            >
+              {launchers.map((l) => (
+                <option key={l} value={l}>
+                  {l === 'Tous' ? 'Toutes plateformes' : l}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="input"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as any)}
+              style={{ width: 130, height: 34 }}
+            >
+              <option value="alpha">Nom (A-Z)</option>
+              <option value="optimized">Optimisés</option>
+              <option value="launcher">Plateforme</option>
+            </select>
+
+            <div style={{ display: 'inline-flex', background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 8, padding: 2 }}>
+              <button
+                type="button"
+                className={`btn btn-xs ${viewMode === 'grid' ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setViewMode('grid')}
+                title="Affichage en jaquettes"
+              >
+                <LayoutGrid size={13} />
               </button>
-            )}
+              <button
+                type="button"
+                className={`btn btn-xs ${viewMode === 'list' ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => setViewMode('list')}
+                title="Affichage en liste"
+              >
+                <List size={13} />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => loadLibrary(true)}
+              disabled={loading}
+              title="Analyser à nouveau"
+            >
+              <RefreshCw size={14} className={loading ? 'spin' : ''} />
+            </button>
           </div>
         </div>
 
@@ -318,8 +374,8 @@ export default function GameLibraryTab({
         {notice && (
           <div
             style={{
-              marginBottom: 16,
-              padding: '10px 14px',
+              marginBottom: 14,
+              padding: '9px 14px',
               borderRadius: 'var(--r-sm)',
               border: `1px solid ${notice.tone === 'ok' ? 'rgba(104,184,148,0.4)' : notice.tone === 'bad' ? 'rgba(223,133,133,0.4)' : 'rgba(var(--a1r),0.35)'}`,
               background: notice.tone === 'ok' ? 'rgba(104,184,148,0.1)' : notice.tone === 'bad' ? 'rgba(223,133,133,0.1)' : 'rgba(var(--a1r),0.1)',
@@ -336,256 +392,201 @@ export default function GameLibraryTab({
           </div>
         )}
 
-        {/* Spotlight Banner (style NVIDIA App) */}
-        {featuredGame && (
-          <div
-            className="card"
-            style={{
-              position: 'relative',
-              overflow: 'hidden',
-              marginBottom: 20,
-              minHeight: 196,
-              display: 'flex',
-              alignItems: 'flex-end',
-              borderColor: 'rgba(var(--a1r), 0.3)',
-            }}
-          >
-            <div style={{ position: 'absolute', inset: 0, opacity: 0.42 }}>
-              <PosterArt game={featuredGame} />
-            </div>
-            <div
-              style={{
-                position: 'absolute',
-                inset: 0,
-                background: 'linear-gradient(90deg, var(--bg) 15%, rgba(0,0,0,0.65) 55%, rgba(0,0,0,0.35) 100%)',
-              }}
-            />
-            <div
-              style={{
-                position: 'relative',
-                zIndex: 1,
-                width: '100%',
-                padding: '22px 26px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'flex-end',
-                flexWrap: 'wrap',
-                gap: 16,
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                  <LauncherBadge launcher={featuredGame.launcher} />
-                  {gamingActive && currentGame?.toLowerCase() === featuredGame.name.toLowerCase() && (
-                    <span className="chip ok">En cours</span>
-                  )}
-                  {profiles[featuredGame.name] && (
-                    <span className="chip">
-                      <Sparkles size={11} /> Profil enregistré
-                    </span>
-                  )}
-                </div>
-                <h2 style={{ margin: 0, fontSize: 24, fontWeight: 800, color: '#fff', letterSpacing: '-0.02em' }}>
-                  {featuredGame.name}
-                </h2>
-                <p style={{ margin: '5px 0 0', fontSize: 12.5, color: 'rgba(255,255,255,0.75)' }}>
-                  {profiles[featuredGame.name]
-                    ? `Priorité ${profiles[featuredGame.name].priority} · Alimentation ${profiles[featuredGame.name].powerPlan === 'performance' ? 'Haute performance' : 'Équilibrée'}`
-                    : 'Cliquez sur « Configurer » pour personnaliser la priorité et l’alimentation de ce jeu.'}
-                </p>
-              </div>
-
-              <div style={{ display: 'flex', gap: 10 }}>
-                <button type="button" className="btn btn-primary" onClick={() => handleLaunch(featuredGame)}>
-                  <Play size={15} fill="currentColor" />
-                  <span>Jouer</span>
-                </button>
-                <button type="button" className="btn btn-ghost" onClick={() => setSelectedGame(featuredGame)}>
-                  <SlidersHorizontal size={14} />
-                  <span>Configurer</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Barre de filtres & recherche */}
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 12,
-            flexWrap: 'wrap',
-            marginBottom: 16,
-          }}
-        >
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {launchers.map((l) => (
-              <button
-                key={l}
-                type="button"
-                onClick={() => setLauncherFilter(l)}
-                className={`btn btn-xs ${launcherFilter === l ? 'btn-primary' : 'btn-ghost'}`}
-                style={{ borderRadius: 999, padding: '6px 12px' }}
-              >
-                {l}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ position: 'relative' }}>
-              <Search size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
-              <input
-                className="input"
-                type="text"
-                placeholder="Rechercher un jeu…"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                style={{ paddingLeft: 30, width: 200, height: 34 }}
-              />
-            </div>
-
-            <select
-              className="input"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as any)}
-              style={{ width: 155, height: 34 }}
-            >
-              <option value="alpha">Tri : Nom (A-Z)</option>
-              <option value="optimized">Tri : Configurés</option>
-              <option value="launcher">Tri : Plateforme</option>
-            </select>
-
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => loadLibrary(true)}
-              disabled={loading}
-              title="Rechercher les jeux installés"
-            >
-              <RefreshCw size={14} className={loading ? 'spin' : ''} />
-            </button>
-          </div>
-        </div>
-
-        {/* Grille principale + Panneau inspecteur à droite */}
+        {/* Workspace principal : Galerie + Panneau de réglage latéral */}
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: selectedGame ? 'minmax(0, 1fr) 330px' : 'minmax(0, 1fr)',
+            gridTemplateColumns: selectedGame ? 'minmax(0, 1fr) 355px' : 'minmax(0, 1fr)',
             gap: 18,
             alignItems: 'start',
           }}
         >
-          {/* Grille cartes style NVIDIA App */}
+          {/* Zone Galerie / Liste */}
           <div>
             {loading ? (
-              <div className="card state-loading" style={{ padding: 48 }}>
-                <span className="spinner" /> Détection de vos jeux Steam, Epic Games, Riot, Xbox, EA et GOG…
+              <div className="card state-loading" style={{ padding: 56 }}>
+                <span className="spinner" /> Recherche de vos jeux installés…
               </div>
             ) : filteredGames.length === 0 ? (
-              <div className="card state-empty" style={{ padding: 48 }}>
+              <div className="card state-empty" style={{ padding: 56 }}>
                 <Gamepad2 size={28} style={{ color: 'var(--muted)', margin: '0 auto 8px' }} />
                 <b>Aucun jeu trouvé</b>
-                <p>Installez un jeu depuis votre lanceur habituel puis cliquez sur Actualiser.</p>
+                <p>Installez un jeu depuis Steam, Epic, Riot ou Xbox puis actualisez.</p>
               </div>
-            ) : (
+            ) : viewMode === 'grid' ? (
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(178px, 1fr))',
                   gap: 14,
                 }}
               >
                 {filteredGames.map((game) => {
                   const isSelected = selectedGame?.name === game.name;
-                  const hasProfile = Boolean(profiles[game.name]);
+                  const isHovered = hoveredName === game.name;
+                  const isOptimized = Boolean(profiles[game.name]);
+                  const isRunning = gamingActive && currentGame?.toLowerCase() === game.name.toLowerCase();
 
                   return (
                     <div
                       key={`${game.launcher}::${game.name}`}
                       onClick={() => setSelectedGame(game)}
-                      className="card"
+                      onMouseEnter={() => setHoveredName(game.name)}
+                      onMouseLeave={() => setHoveredName(null)}
                       style={{
-                        cursor: 'pointer',
+                        position: 'relative',
+                        aspectRatio: '2 / 3',
+                        borderRadius: 10,
                         overflow: 'hidden',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        borderColor: isSelected ? 'var(--a1)' : 'var(--line)',
-                        boxShadow: isSelected ? '0 0 0 1px var(--a1)' : undefined,
-                        transition: 'border-color 0.15s ease, transform 0.15s ease',
+                        cursor: 'pointer',
+                        background: 'var(--surface)',
+                        border: isSelected ? '2px solid var(--a1)' : '1px solid var(--line)',
+                        boxShadow: isHovered || isSelected ? '0 10px 28px rgba(0,0,0,0.55)' : '0 4px 12px rgba(0,0,0,0.3)',
+                        transform: isHovered ? 'translateY(-3px)' : 'none',
+                        transition: 'transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease',
                       }}
                     >
-                      <div style={{ position: 'relative', height: 155, overflow: 'hidden' }}>
-                        <PosterArt game={game} />
-                        <div
-                          style={{
-                            position: 'absolute',
-                            inset: 0,
-                            background: 'linear-gradient(to top, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.12) 55%, rgba(0,0,0,0.35) 100%)',
-                          }}
-                        />
-                        <div style={{ position: 'absolute', top: 10, left: 10, right: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <LauncherBadge launcher={game.launcher} />
-                          {hasProfile && (
-                            <span
-                              style={{
-                                fontSize: 9.5,
-                                fontWeight: 700,
-                                padding: '2px 7px',
-                                borderRadius: 999,
-                                background: 'rgba(104, 184, 148, 0.24)',
-                                border: '1px solid rgba(104, 184, 148, 0.5)',
-                                color: 'var(--ok)',
-                              }}
-                            >
-                              Optimisé
-                            </span>
-                          )}
-                        </div>
+                      <div style={{ position: 'absolute', inset: 0, transform: isHovered ? 'scale(1.04)' : 'scale(1)', transition: 'transform 0.3s ease' }}>
+                        <GameArtwork game={game} portrait />
                       </div>
 
-                      <div style={{ padding: '12px 14px 14px', display: 'flex', flexDirection: 'column', gap: 10, flex: 1, justifyContent: 'space-between' }}>
-                        <b
+                      {/* Ombre bas pour lisibilité parfaite */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          background: isHovered
+                            ? 'linear-gradient(to top, rgba(8,10,14,0.96) 0%, rgba(8,10,14,0.58) 55%, rgba(8,10,14,0.22) 100%)'
+                            : 'linear-gradient(to top, rgba(8,10,14,0.92) 0%, rgba(8,10,14,0.2) 48%, rgba(8,10,14,0.18) 100%)',
+                          transition: 'background 0.2s ease',
+                        }}
+                      />
+
+                      {/* Haut de carte : statut */}
+                      <div style={{ position: 'absolute', top: 9, left: 9, right: 9, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            padding: '2px 7px',
+                            borderRadius: 5,
+                            background: 'rgba(10,12,16,0.78)',
+                            border: '1px solid rgba(255,255,255,0.14)',
+                            color: '#eef2f6',
+                            backdropFilter: 'blur(6px)',
+                          }}
+                        >
+                          {game.launcher}
+                        </span>
+                        {isRunning ? (
+                          <span style={{ fontSize: 10, fontWeight: 700, padding: '2px 7px', borderRadius: 5, background: 'rgba(104,184,148,0.88)', color: '#09110d' }}>
+                            En cours
+                          </span>
+                        ) : isOptimized ? (
+                          <span style={{ width: 9, height: 9, borderRadius: '50%', background: 'var(--ok)', boxShadow: '0 0 8px var(--ok)' }} title="Optimisé" />
+                        ) : null}
+                      </div>
+
+                      {/* Bas de carte : Titre + Actions au survol */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          bottom: 0,
+                          left: 0,
+                          right: 0,
+                          padding: '12px 11px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8,
+                        }}
+                      >
+                        <div
                           title={game.name}
                           style={{
-                            fontSize: 13.5,
-                            color: 'var(--fg-1)',
-                            whiteSpace: 'nowrap',
+                            fontSize: 13,
+                            fontWeight: 700,
+                            color: '#ffffff',
+                            lineHeight: 1.25,
+                            display: '-webkit-box',
+                            WebkitLineClamp: 2,
+                            WebkitBoxOrient: 'vertical',
                             overflow: 'hidden',
-                            textOverflow: 'ellipsis',
                           }}
                         >
                           {game.name}
-                        </b>
-
-                        <div style={{ display: 'flex', gap: 8 }}>
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            style={{ flex: 1, justifyContent: 'center' }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleLaunch(game);
-                            }}
-                          >
-                            <Play size={12} fill="currentColor" />
-                            <span>Jouer</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            title="Réglages du jeu"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedGame(game);
-                            }}
-                          >
-                            <SlidersHorizontal size={13} />
-                          </button>
                         </div>
+
+                        {isHovered || isSelected ? (
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              style={{ flex: 1, justifyContent: 'center', height: 28 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleLaunch(game);
+                              }}
+                            >
+                              <Play size={11} fill="currentColor" />
+                              <span>Jouer</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              style={{ height: 28, background: 'rgba(20,23,28,0.85)', borderColor: 'rgba(255,255,255,0.2)' }}
+                              title="Optimiser ce jeu"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedGame(game);
+                              }}
+                            >
+                              <SlidersHorizontal size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 10.5, color: isOptimized ? 'var(--ok)' : 'rgba(255,255,255,0.58)' }}>
+                            {isOptimized ? 'Profil optimisé' : 'Cliquer pour régler'}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="card list">
+                {filteredGames.map((game) => {
+                  const isSelected = selectedGame?.name === game.name;
+                  const isOptimized = Boolean(profiles[game.name]);
+                  return (
+                    <div
+                      key={`${game.launcher}::${game.name}`}
+                      onClick={() => setSelectedGame(game)}
+                      className="row clickable"
+                      style={{
+                        borderColor: isSelected ? 'var(--a1)' : undefined,
+                        background: isSelected ? 'rgba(var(--a1r),0.08)' : undefined,
+                      }}
+                    >
+                      <div style={{ width: 64, height: 36, borderRadius: 6, overflow: 'hidden', flexShrink: 0, border: '1px solid var(--line)' }}>
+                        <GameArtwork game={game} portrait={false} />
+                      </div>
+                      <div className="rt">
+                        <b>{game.name}</b>
+                        <small>{game.launcher}</small>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {isOptimized && <span className="chip ok" style={{ fontSize: 10 }}>Optimisé</span>}
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleLaunch(game);
+                          }}
+                        >
+                          <Play size={11} fill="currentColor" /> Jouer
+                        </button>
                       </div>
                     </div>
                   );
@@ -594,66 +595,129 @@ export default function GameLibraryTab({
             )}
           </div>
 
-          {/* Panneau d'optimisation individuel (droite) */}
+          {/* Panneau latéral droit style NVIDIA App */}
           {selectedGame && (
-            <div className="card card-p-lg" style={{ position: 'sticky', top: 12, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                <div style={{ minWidth: 0 }}>
-                  <LauncherBadge launcher={selectedGame.launcher} />
-                  <h3 style={{ margin: '8px 0 2px', fontSize: 16, fontWeight: 700, color: 'var(--fg-1)' }}>
-                    {selectedGame.name}
-                  </h3>
-                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Réglages appliqués au lancement</span>
-                </div>
-                <button type="button" className="btn btn-ghost btn-xs" onClick={() => setSelectedGame(null)}>
+            <div className="card" style={{ position: 'sticky', top: 10, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+              {/* Visuel en-tête du jeu sélectionné */}
+              <div style={{ position: 'relative', height: 145, overflow: 'hidden' }}>
+                <GameArtwork game={selectedGame} portrait={false} />
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    background: 'linear-gradient(to top, var(--surface) 0%, rgba(0,0,0,0.3) 65%, rgba(0,0,0,0.45) 100%)',
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelectedGame(null)}
+                  style={{
+                    position: 'absolute',
+                    top: 10,
+                    right: 10,
+                    width: 26,
+                    height: 26,
+                    borderRadius: 6,
+                    border: '1px solid rgba(255,255,255,0.2)',
+                    background: 'rgba(0,0,0,0.6)',
+                    color: '#fff',
+                    display: 'grid',
+                    placeItems: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
                   <X size={14} />
                 </button>
               </div>
 
-              <div style={{ borderTop: '1px solid var(--line)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ padding: '0 18px 18px', display: 'flex', flexDirection: 'column', gap: 14, marginTop: -22, position: 'relative' }}>
                 <div>
-                  <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-2)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                    <Cpu size={13} style={{ color: 'var(--a1)' }} /> Priorité du processeur
-                  </label>
-                  <select
-                    className="input"
-                    value={editing.priority}
-                    onChange={(e) => setEditing((p) => ({ ...p, priority: e.target.value as GameProfileConfig['priority'] }))}
-                  >
-                    <option value="Normal">Normale (standard Windows)</option>
-                    <option value="AboveNormal">Prioritaire (recommandé)</option>
-                    <option value="High">Maximale (jeux exigeants)</option>
-                  </select>
+                  <span className="chip" style={{ fontSize: 10, marginBottom: 6 }}>{selectedGame.launcher}</span>
+                  <h3 style={{ margin: 0, fontSize: 17, fontWeight: 800, color: 'var(--fg-1)' }}>{selectedGame.name}</h3>
+                  {selectedGame.path && (
+                    <div
+                      title={selectedGame.path}
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--muted)',
+                        marginTop: 4,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      <FolderOpen size={11} style={{ flexShrink: 0 }} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{selectedGame.path}</span>
+                    </div>
+                  )}
                 </div>
 
-                <div>
-                  <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-2)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                    <Zap size={13} style={{ color: 'var(--a1)' }} /> Mode d’énergie Windows
-                  </label>
-                  <select
-                    className="input"
-                    value={editing.powerPlan}
-                    onChange={(e) => setEditing((p) => ({ ...p, powerPlan: e.target.value as GameProfileConfig['powerPlan'] }))}
-                  >
-                    <option value="performance">Performances élevées pendant le jeu</option>
-                    <option value="default">Laisser le mode actuel</option>
-                  </select>
+                {/* Boutons Lancer / Désinstaller */}
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn-primary" onClick={() => handleLaunch(selectedGame)} style={{ flex: 1, justifyContent: 'center' }}>
+                    <Play size={14} fill="currentColor" />
+                    <span>Jouer</span>
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={() => handleUninstall(selectedGame)} title="Désinstaller ce jeu">
+                    <Trash2 size={14} style={{ color: 'var(--bad)' }} />
+                  </button>
                 </div>
 
-                <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, cursor: 'pointer', fontSize: 12, color: 'var(--fg-2)' }}>
-                  <span>Mettre les navigateurs en arrière-plan</span>
-                  <input
-                    type="checkbox"
-                    checked={editing.suspendBrowsers}
-                    onChange={(e) => setEditing((p) => ({ ...p, suspendBrowsers: e.target.checked }))}
-                  />
-                </label>
+                {/* Paramètres d'optimisation NVIDIA-style */}
+                <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)', letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+                    Optimisation du jeu
+                  </div>
 
-                <div>
-                  <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-2)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-                    <Globe size={13} style={{ color: 'var(--a1)' }} /> Limite réseau en ligne (optionnel)
-                  </label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-2)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5 }}>
+                      <Cpu size={13} style={{ color: 'var(--a1)' }} /> Priorité processeur
+                    </label>
+                    <select
+                      className="input"
+                      value={editing.priority}
+                      onChange={(e) => setEditing((p) => ({ ...p, priority: e.target.value as GameProfileConfig['priority'] }))}
+                    >
+                      <option value="Normal">Normale</option>
+                      <option value="AboveNormal">Élevée (recommandé)</option>
+                      <option value="High">Maximale</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-2)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5 }}>
+                      <Zap size={13} style={{ color: 'var(--a1)' }} /> Mode d’énergie Windows
+                    </label>
+                    <select
+                      className="input"
+                      value={editing.powerPlan}
+                      onChange={(e) => setEditing((p) => ({ ...p, powerPlan: e.target.value as GameProfileConfig['powerPlan'] }))}
+                    >
+                      <option value="performance">Haute performance en jeu</option>
+                      <option value="default">Standard Windows</option>
+                    </select>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 0' }}>
+                    <span style={{ fontSize: 12, color: 'var(--fg-2)', fontWeight: 600 }}>Alléger les navigateurs</span>
+                    <label className="toggle">
+                      <input
+                        type="checkbox"
+                        checked={editing.suspendBrowsers}
+                        onChange={(e) => setEditing((p) => ({ ...p, suspendBrowsers: e.target.checked }))}
+                      />
+                      <span className="toggle-track" />
+                      <span className="toggle-thumb" />
+                    </label>
+                  </div>
+
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--fg-2)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5 }}>
+                      <Globe size={13} style={{ color: 'var(--a1)' }} /> Limite réseau sortante (Kbps)
+                    </label>
                     <input
                       className="input"
                       type="number"
@@ -663,24 +727,13 @@ export default function GameLibraryTab({
                       value={editing.throttleKbps}
                       onChange={(e) => setEditing((p) => ({ ...p, throttleKbps: Math.max(0, Number(e.target.value)) }))}
                     />
-                    <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Kbps</span>
+                    <span style={{ fontSize: 10.5, color: 'var(--muted)', display: 'block', marginTop: 3 }}>
+                      0 = aucune limite appliquée
+                    </span>
                   </div>
-                  <span style={{ fontSize: 10.5, color: 'var(--muted)', display: 'block', marginTop: 4 }}>
-                    0 = aucune limitation (recommandé).
-                  </span>
-                </div>
-              </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--line)', paddingTop: 12 }}>
-                <button type="button" className="btn btn-primary" onClick={handleApplyProfile} disabled={saving} style={{ justifyContent: 'center' }}>
-                  {saving ? 'Enregistrement…' : 'Enregistrer ces réglages'}
-                </button>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="btn btn-success btn-sm" onClick={() => handleLaunch(selectedGame)} style={{ flex: 1, justifyContent: 'center' }}>
-                    <Play size={13} fill="currentColor" /> Jouer
-                  </button>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => handleUninstall(selectedGame)} title="Désinstaller ce jeu">
-                    <Trash2 size={13} style={{ color: 'var(--bad)' }} />
+                  <button type="button" className="btn btn-success" onClick={handleApplyProfile} disabled={saving} style={{ justifyContent: 'center' }}>
+                    {saving ? 'Enregistrement…' : 'Optimiser avec ces réglages'}
                   </button>
                 </div>
               </div>
@@ -691,4 +744,3 @@ export default function GameLibraryTab({
     </div>
   );
 }
-

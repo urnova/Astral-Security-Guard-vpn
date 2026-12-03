@@ -416,15 +416,80 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
     }
   });
 
-  // ── Clean RAM (Suppression de la fausse purge GC.Collect - Phase 2) ──────────
+  // ── Clean RAM réel (EmptyWorkingSet Win32 sécurisé) ─────────────────────────
   ipcMain.handle('perf:clean-ram', async () => {
-    logger.info('[Performance] Purge RAM désactivée : [System.GC]::Collect() supprimé. EmptyWorkingSet requiert le service privilégié Phase 3/7.');
-    return {
-      success: false,
-      status: 'unavailable',
-      message: 'Purge RAM non disponible — La fausse purge [System.GC]::Collect() a été supprimée. Une purge réelle (EmptyWorkingSet) requiert le service privilégié de la Phase 3/7.',
-      freedMb: 0,
-    };
+    const beforeFree = os.freemem();
+    const totalMem = os.totalmem();
+    const beforeUsedMB = Math.round((totalMem - beforeFree) / (1024 * 1024));
+
+    if (process.platform !== 'win32') {
+      return {
+        success: true,
+        status: 'ok',
+        freedMb: 0,
+        freedFormatted: '0 Mo',
+        beforeUsedMB,
+        afterUsedMB: beforeUsedMB,
+        processed: 0,
+      };
+    }
+
+    const script = `
+      Add-Type @"
+        using System;
+        using System.Runtime.InteropServices;
+        public class Win32MemTrim {
+          [DllImport("psapi.dll")]
+          public static extern int EmptyWorkingSet(IntPtr hwProc);
+        }
+"@ -ErrorAction SilentlyContinue
+
+      $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Id -gt 4 -and
+        $_.ProcessName -notmatch '^(csrss|dwm|lsass|smss|services|svchost|system|wininit|winlogon|Vanguard Core)$'
+      }
+
+      $count = 0
+      foreach ($p in $procs) {
+        try {
+          if ($p.Handle -ne [IntPtr]::Zero) {
+            $res = [Win32MemTrim]::EmptyWorkingSet($p.Handle)
+            if ($res -ne 0) { $count++ }
+          }
+        } catch {}
+      }
+      [PSCustomObject]@{ processed = $count } | ConvertTo-Json -Compress
+    `;
+
+    try {
+      const res = await runPowerShell<any>(script, { asJson: true, timeout: 8000 });
+      await new Promise((r) => setTimeout(r, 250));
+      const afterFree = os.freemem();
+      const afterUsedMB = Math.round((totalMem - afterFree) / (1024 * 1024));
+      const freedMb = Math.max(0, Math.round((afterFree - beforeFree) / (1024 * 1024)));
+      const freedFormatted = freedMb >= 1024 ? `${(freedMb / 1024).toFixed(2)} Go` : `${freedMb} Mo`;
+      const processed = Number(res?.data?.processed || 0);
+
+      logger.info(`[Performance] Optimisation RAM terminée (${processed} processus, ${freedFormatted} libérés).`);
+      return {
+        success: true,
+        status: 'ok',
+        processed,
+        freedMb,
+        freedFormatted,
+        beforeUsedMB,
+        afterUsedMB,
+        message: freedMb > 0 ? `${freedFormatted} de mémoire libérés.` : `Mémoire vive optimisée (${processed} applications allégées).`,
+      };
+    } catch (e: any) {
+      logger.warn('[Performance] Erreur optimisation RAM:', e.message);
+      return {
+        success: false,
+        status: 'error',
+        error: e?.message || 'Impossible d’optimiser la mémoire vive.',
+        freedMb: 0,
+      };
+    }
   });
 
   // ── EmptyWorkingSet Expérimental (Lot 2 / Phase 9) ──────────────────────────
@@ -705,6 +770,8 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
   ipcMain.handle('perf:get-power-plans', async () => {
     try {
       const script = `
+        chcp.com 65001 | Out-Null
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
         $lines = powercfg /list
         $plans = @()
         foreach ($l in $lines) {
@@ -719,7 +786,8 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
         $plans | ConvertTo-Json -Compress
       `;
       const res = await runPowerShell<any>(script, { asJson: true, timeout: 4000 });
-      const raw = Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []);
+      const raw = (Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []))
+        .filter((p: any) => p && p.guid && p.name);
       return { success: true, plans: raw };
     } catch (e: any) {
       return { success: false, plans: [], error: e.message };

@@ -596,33 +596,60 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
               </button>
             </div>
 
-            <div className="list">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {DNS_PRESETS.map((d) => {
                 const active = selectedDns === d.id;
                 const bench = dnsBenchmarks[d.id];
                 return (
-                  <div
+                  <button
                     key={d.id}
-                    className={`row clickable${active ? ' selected' : ''}`}
+                    type="button"
                     onClick={() => applyDns(d.id, d.name)}
                     style={{
-                      borderColor: active ? 'var(--a1)' : undefined,
-                      background: active ? 'rgba(var(--a1r),0.08)' : undefined,
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--r-sm)',
+                      border: active ? '1px solid var(--a1)' : '1px solid var(--line)',
+                      borderLeft: active ? '3px solid var(--a1)' : '1px solid var(--line)',
+                      background: active ? 'rgba(var(--a1r), 0.1)' : 'rgba(255,255,255,0.02)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      cursor: 'pointer',
+                      transition: 'all 0.15s ease',
                     }}
                   >
-                    <div className="rt">
-                      <b style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {d.name}
-                        {active && <span className="chip ok" style={{ fontSize: 10 }}>Actif</span>}
-                      </b>
-                      <small>{d.label}</small>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 16,
+                          height: 16,
+                          borderRadius: '50%',
+                          border: active ? '5px solid var(--a1)' : '2px solid var(--muted)',
+                          background: active ? 'var(--surface)' : 'transparent',
+                          flexShrink: 0,
+                        }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <b style={{ fontSize: 13, color: active ? 'var(--fg-1)' : 'var(--fg-2)' }}>{d.name}</b>
+                          {active && <span className="chip ok" style={{ fontSize: 10 }}>Actif</span>}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>{d.label}</div>
+                      </div>
                     </div>
+
                     {bench && (
-                      <span className={`chip ${bench.status === 'unreachable' ? 'bad' : bench.latencyMs && bench.latencyMs < 25 ? 'ok' : ''}`}>
+                      <span
+                        className={`chip ${bench.status === 'unreachable' ? 'bad' : bench.latencyMs && bench.latencyMs < 25 ? 'ok' : ''}`}
+                        style={{ flexShrink: 0 }}
+                      >
                         {bench.latencyMs != null ? `${bench.latencyMs} ms` : 'Indisponible'}
                       </span>
                     )}
-                  </div>
+                  </button>
                 );
               })}
             </div>

@@ -198,7 +198,6 @@ export default function App() {
                   gamingActive={gamingModeActive}
                   currentGame={currentGame}
                   onGamingToggle={setGaming}
-                  onOpenLibrary={() => setActiveTab('games')}
                 />
               </div>
 
@@ -206,7 +205,6 @@ export default function App() {
                 <GameLibraryTab
                   gamingActive={gamingModeActive}
                   currentGame={currentGame}
-                  onOpenPerformance={() => setActiveTab('gaming')}
                 />
               </div>
 

@@ -347,65 +347,102 @@ export class OpenVpnInstaller {
     `;
 
     return new Promise((resolve) => {
-      cp.exec(
-        `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "${script.replace(/\r?\n/g, ' ')}"`,
-        { timeout: 8000, windowsHide: true },
-        (err, stdout) => {
-          if (err || !stdout) {
+      const child = cp.spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stdout = '';
+      let stderr = '';
+      let finished = false;
+      const timer = setTimeout(() => {
+        if (!finished) {
+          finished = true;
+          try { child.kill(); } catch {}
+          resolve({
+            valid: false,
+            status: 'Timeout',
+            signerSubject: null,
+            publisherMatched: false,
+            reason: 'Délai dépassé lors de la vérification Authenticode PowerShell.',
+          });
+        }
+      }, 20000);
+
+      child.stdout?.on('data', (d) => { stdout += d.toString('utf8'); });
+      child.stderr?.on('data', (d) => { stderr += d.toString('utf8'); });
+
+      child.on('error', (err) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({
+          valid: false,
+          status: 'ExecutionError',
+          signerSubject: null,
+          publisherMatched: false,
+          reason: `Impossible d'exécuter PowerShell : ${err.message}`,
+        });
+      });
+
+      child.on('close', (code) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (code !== 0 || !stdout.trim()) {
+          return resolve({
+            valid: false,
+            status: 'ExecutionError',
+            signerSubject: null,
+            publisherMatched: false,
+            reason: stderr.trim() || 'Impossible d\'exécuter la vérification de signature Authenticode PowerShell.',
+          });
+        }
+
+        try {
+          const data = JSON.parse(stdout.trim());
+          const isValid = data.Status === 'Valid';
+          const subject = String(data.Subject || '');
+          const publisherMatched =
+            subject.includes(OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject) ||
+            subject.includes('OpenVPN Inc.');
+
+          if (!isValid) {
             return resolve({
               valid: false,
-              status: 'ExecutionError',
-              signerSubject: null,
+              status: data.Status,
+              signerSubject: subject || null,
               publisherMatched: false,
-              reason: 'Impossible d\'exécuter la vérification de signature Authenticode PowerShell.',
+              reason: `La signature Authenticode du fichier n'est pas valide (Statut : ${data.Status}).`,
             });
           }
 
-          try {
-            const data = JSON.parse(stdout.trim());
-            const isValid = data.Status === 'Valid';
-            const subject = data.Subject || '';
-            const publisherMatched =
-              subject.includes(OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject) ||
-              subject.includes('OpenVPN Inc.');
-
-            if (!isValid) {
-              return resolve({
-                valid: false,
-                status: data.Status,
-                signerSubject: subject || null,
-                publisherMatched: false,
-                reason: `La signature Authenticode du fichier n'est pas valide (Statut : ${data.Status}).`,
-              });
-            }
-
-            if (!publisherMatched) {
-              return resolve({
-                valid: false,
-                status: data.Status,
-                signerSubject: subject || null,
-                publisherMatched: false,
-                reason: `L'éditeur du certificat (${subject}) ne correspond pas à l'éditeur officiel attendu (${OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject}).`,
-              });
-            }
-
-            resolve({
-              valid: true,
-              status: 'Valid',
-              signerSubject: subject,
-              publisherMatched: true,
-            });
-          } catch (parseErr: any) {
-            resolve({
+          if (!publisherMatched) {
+            return resolve({
               valid: false,
-              status: 'ParseError',
-              signerSubject: null,
+              status: data.Status,
+              signerSubject: subject || null,
               publisherMatched: false,
-              reason: `Erreur d'analyse de la réponse Authenticode : ${parseErr.message}`,
+              reason: `L'éditeur du certificat (${subject}) ne correspond pas à l'éditeur officiel attendu (${OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject}).`,
             });
           }
+
+          resolve({
+            valid: true,
+            status: 'Valid',
+            signerSubject: subject,
+            publisherMatched: true,
+          });
+        } catch (parseErr: any) {
+          resolve({
+            valid: false,
+            status: 'ParseError',
+            signerSubject: null,
+            publisherMatched: false,
+            reason: `Erreur d'analyse de la réponse Authenticode : ${parseErr.message}`,
+          });
         }
-      );
+      });
     });
   }
 
@@ -571,6 +608,15 @@ export class OpenVpnInstaller {
     try {
       report(5, 'preparing', 'Préparation de l’installation dans Vanguard...');
 
+      // Toujours repartir d'un fichier sain si un ancien téléchargement partiel existe
+      if (fs.existsSync(controlledPath)) {
+        try {
+          if (fs.statSync(controlledPath).size < 1000000) {
+            fs.unlinkSync(controlledPath);
+          }
+        } catch {}
+      }
+
       if (!fs.existsSync(controlledPath)) {
         report(10, 'downloading', 'Téléchargement du moteur VPN...');
         let dl = await this.downloadWithProgress(OFFICIAL_OPENVPN_PACKAGE.downloadUrl, controlledPath, (ratio) => {
@@ -592,7 +638,7 @@ export class OpenVpnInstaller {
       const sigCheck = await this.verifyAuthenticodeSignature(controlledPath);
       if (!sigCheck.valid || !sigCheck.publisherMatched) {
         try { fs.unlinkSync(controlledPath); } catch {}
-        const msg = 'La vérification de sécurité du fichier a échoué.';
+        const msg = sigCheck.reason || 'La vérification de sécurité du fichier a échoué.';
         report(0, 'error', msg);
         return { success: false, message: msg };
       }

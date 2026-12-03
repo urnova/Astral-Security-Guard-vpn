@@ -1284,13 +1284,98 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                         </div>
 
                         {letter && (
-                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => openDiskOptimizer(d)} style={{ justifyContent: 'center' }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${showDiskOptModal && selectedDiskForOpt?.driveLetters === d.driveLetters ? 'btn-primary' : 'btn-ghost'}`}
+                            onClick={() => openDiskOptimizer(d)}
+                            style={{ justifyContent: 'center' }}
+                          >
                             <Trash2 size={13} /> Nettoyer ce disque
                           </button>
                         )}
                       </div>
                     );
                   })}
+                </div>
+              )}
+
+              {/* Panneau inline de nettoyage par disque (sans modal flouté) */}
+              {showDiskOptModal && selectedDiskForOpt && (
+                <div
+                  style={{
+                    marginTop: 18,
+                    padding: 18,
+                    borderRadius: 'var(--r-md)',
+                    border: '1px solid rgba(var(--a1r), 0.35)',
+                    background: 'rgba(var(--a1r), 0.05)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                    <div>
+                      <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>
+                        Nettoyage du lecteur {selectedDiskForOpt.driveLetters || 'Disque'}
+                      </b>
+                      <span style={{ fontSize: 11.5, color: 'var(--muted)', marginLeft: 10 }}>
+                        {selectedDiskForOpt.model || 'Disque local'}
+                      </span>
+                    </div>
+                    <button type="button" onClick={() => setShowDiskOptModal(false)} className="btn btn-ghost btn-xs">
+                      <X size={15} /> Fermer
+                    </button>
+                  </div>
+
+                  {diskJunkScanning ? (
+                    <div className="state-loading">
+                      <span className="spinner" /> Analyse du lecteur {selectedDiskForOpt.driveLetters}…
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--fg-2)' }}>
+                        {diskJunkScanResult?.errorMessage
+                          ? `Analyse indisponible : ${diskJunkScanResult.errorMessage}`
+                          : diskJunkScanResult?.summary || 'Fichiers temporaires détectés sur ce lecteur.'}
+                      </div>
+
+                      <div className="list">
+                        {(diskJunkScanResult?.categories || []).map((cat: any) => (
+                          <div className="row" key={cat.id} style={{ justifyContent: 'space-between' }}>
+                            <div className="rt">
+                              <b>{cat.label}</b>
+                              <small>{cat.desc}</small>
+                            </div>
+                            <span className="chip">{cat.sizeDisplay}</span>
+                          </div>
+                        ))}
+                      </div>
+
+                      {diskJunkNotice && (
+                        <div style={{ padding: '10px 12px', borderRadius: 8, fontSize: 12, background: toneBg(diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone, 12), color: TONE_VAR[diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone] }}>
+                          {diskJunkNotice.text}
+                        </div>
+                      )}
+
+                      <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--fg-2)', cursor: 'pointer' }}>
+                        <input type="checkbox" checked={diskEmptyBin} onChange={(e) => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} />
+                        <span>Vider aussi la Corbeille de ce disque (suppression définitive)</span>
+                      </label>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 12 }}>
+                        <div>
+                          <span style={{ fontSize: 11, color: 'var(--muted)', display: 'block' }}>Espace récupérable</span>
+                          <b style={{ fontSize: 16, color: 'var(--a1)' }}>{diskJunkScanResult?.totalFormatted || '0 Mo'}</b>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={cleanDiskJunk}
+                          disabled={diskJunkCleaning || maintaining || !diskJunkScanResult?.totalMB || !!diskJunkScanResult?.errorMessage}
+                        >
+                          <Trash2 size={14} />
+                          <span>{diskJunkCleaning ? 'Nettoyage…' : `Nettoyer (${diskJunkScanResult?.totalFormatted || '0 Mo'})`}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1475,91 +1560,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 })}
               </div>
             )}
-          </div>
-        )}
-
-        {/* Modal nettoyage disque individuel */}
-        {showDiskOptModal && selectedDiskForOpt && (
-          <div
-            style={{
-              position: 'fixed',
-              inset: 0,
-              zIndex: 10000,
-              background: 'rgba(0, 0, 0, 0.75)',
-              backdropFilter: 'blur(8px)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: 20,
-            }}
-          >
-            <div className="card" style={{ width: '100%', maxWidth: 600, background: 'var(--surface)', overflow: 'hidden' }}>
-              <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: 'var(--fg-1)' }}>
-                    Nettoyage du lecteur {selectedDiskForOpt.driveLetters || 'Disque'}
-                  </h3>
-                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>{selectedDiskForOpt.model || 'Disque local'}</span>
-                </div>
-                <button onClick={() => setShowDiskOptModal(false)} className="btn btn-ghost btn-xs">
-                  <X size={16} />
-                </button>
-              </div>
-
-              <div style={{ padding: 20 }}>
-                {diskJunkScanning ? (
-                  <div className="state-loading">
-                    <span className="spinner" /> Analyse du lecteur {selectedDiskForOpt.driveLetters}…
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                    <div style={{ fontSize: 12.5, color: 'var(--fg-2)' }}>
-                      {diskJunkScanResult?.errorMessage
-                        ? `Analyse indisponible : ${diskJunkScanResult.errorMessage}`
-                        : diskJunkScanResult?.summary || 'Fichiers temporaires détectés sur ce lecteur.'}
-                    </div>
-
-                    <div className="list">
-                      {(diskJunkScanResult?.categories || []).map((cat: any) => (
-                        <div className="row" key={cat.id} style={{ justifyContent: 'space-between' }}>
-                          <div className="rt">
-                            <b>{cat.label}</b>
-                            <small>{cat.desc}</small>
-                          </div>
-                          <span className="chip">{cat.sizeDisplay}</span>
-                        </div>
-                      ))}
-                    </div>
-
-                    {diskJunkNotice && (
-                      <div style={{ padding: '10px 12px', borderRadius: 8, fontSize: 12, background: toneBg(diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone, 12), color: TONE_VAR[diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone] }}>
-                        {diskJunkNotice.text}
-                      </div>
-                    )}
-
-                    <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--fg-2)', cursor: 'pointer' }}>
-                      <input type="checkbox" checked={diskEmptyBin} onChange={(e) => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} />
-                      <span>Vider aussi la Corbeille de ce disque (suppression définitive)</span>
-                    </label>
-
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 14 }}>
-                      <div>
-                        <span style={{ fontSize: 11, color: 'var(--muted)', display: 'block' }}>Espace récupérable</span>
-                        <b style={{ fontSize: 16, color: 'var(--a1)' }}>{diskJunkScanResult?.totalFormatted || '0 Mo'}</b>
-                      </div>
-                      <button
-                        className="btn btn-primary"
-                        onClick={cleanDiskJunk}
-                        disabled={diskJunkCleaning || maintaining || !diskJunkScanResult?.totalMB || !!diskJunkScanResult?.errorMessage}
-                      >
-                        <Trash2 size={14} />
-                        <span>{diskJunkCleaning ? 'Nettoyage…' : `Nettoyer (${diskJunkScanResult?.totalFormatted || '0 Mo'})`}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
           </div>
         )}
       </div>

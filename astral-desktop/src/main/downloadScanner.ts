@@ -214,41 +214,71 @@ const knownRemovableDrives = new Set<string>();
 /**
  * Waits until file write is completely finished and file is closed
  */
-async function waitForFileStabilization(filePath: string, maxWaitMs = 20000): Promise<boolean> {
+function hasCompanionTempDownload(filePath: string): boolean {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const companions = [
+    `${filePath}.crdownload`,
+    `${filePath}.part`,
+    `${filePath}.opdownload`,
+    `${filePath}.partial`,
+    `${filePath}.tmp`,
+  ];
+  for (const c of companions) {
+    try {
+      if (fs.existsSync(c)) return true;
+    } catch {}
+  }
+  try {
+    if (fs.existsSync(path.join(dir, `.${base}.crdownload`))) return true;
+  } catch {}
+  return false;
+}
+
+/**
+ * Waits until file write is completely finished and browser lock is released
+ */
+async function waitForFileStabilization(filePath: string, maxWaitMs = 90000): Promise<boolean> {
   const start = Date.now();
   let lastSize = -1;
+  let lastMtime = -1;
   let stableReadings = 0;
 
   while (Date.now() - start < maxWaitMs) {
     if (!fs.existsSync(filePath)) return false;
+    if (hasCompanionTempDownload(filePath)) {
+      stableReadings = 0;
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      continue;
+    }
 
     try {
       const stat = fs.statSync(filePath);
-      if (stat.size > 0 && stat.size === lastSize) {
+      if (stat.size > 0 && stat.size === lastSize && stat.mtimeMs === lastMtime) {
         stableReadings++;
-        // If file size remained identical across 2 checks, verify write lock is released
         if (stableReadings >= 2) {
           try {
-            const fd = fs.openSync(filePath, 'r');
+            // Test r+ without modifying contents so we never touch files still held open for writing by Chrome/Edge
+            const fd = fs.openSync(filePath, 'r+');
             fs.closeSync(fd);
             return true;
           } catch {
-            // Still locked by browser
             stableReadings = 0;
           }
         }
       } else {
         stableReadings = 0;
         lastSize = stat.size;
+        lastMtime = stat.mtimeMs;
       }
     } catch {
       return false;
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await new Promise((resolve) => setTimeout(resolve, 750));
   }
 
-  return fs.existsSync(filePath);
+  return false;
 }
 
 function buildAndStoreScanResult(
@@ -900,8 +930,9 @@ function updateWatchers() {
           if (ent.isFile()) {
             try {
               const fp = path.join(dir, ent.name);
+              const normFp = path.resolve(fp).toLowerCase();
               const st = fs.statSync(fp);
-              const k = `${fp}:${st.mtimeMs}:${st.size}`;
+              const k = `${normFp}:${st.mtimeMs}:${st.size}`;
               if (!scannedCache.has(k)) {
                 scannedCache.set(k, {
                   result: {
@@ -923,12 +954,23 @@ function updateWatchers() {
       } catch {}
 
       try {
-        const watcher = fs.watch(dir, { recursive: false }, (eventType, filename) => {
-          if (filename) {
-            handleFileEvent(dir, filename.toString()).catch((err) => {
-              logger.warn(`[DownloadScanner] Error handling file event on ${filename}:`, err.message);
-            });
-          }
+        const debounceTimers = new Map<string, NodeJS.Timeout>();
+        const watcher = fs.watch(dir, { recursive: false }, (_eventType, filename) => {
+          if (!filename) return;
+          const nameStr = filename.toString();
+          if (shouldIgnoreFile(nameStr, currentConfig.ignoredExtensions)) return;
+          const fullKey = path.resolve(path.join(dir, nameStr)).toLowerCase();
+          const existing = debounceTimers.get(fullKey);
+          if (existing) clearTimeout(existing);
+          debounceTimers.set(
+            fullKey,
+            setTimeout(() => {
+              debounceTimers.delete(fullKey);
+              handleFileEvent(dir, nameStr).catch((err) => {
+                logger.warn(`[DownloadScanner] Error handling file event on ${nameStr}:`, err.message);
+              });
+            }, 500)
+          );
         });
 
         watcher.on('error', (err) => {

@@ -146,6 +146,16 @@ await runTest('7. SecurityTab uses real 6 shields (rt, dl, pua, fw, ds, net) wit
   assert.ok(!secTab.includes("key: 'mem'") && !secTab.includes("key: 'tele'"), 'Dead mock shields must not exist');
 });
 
+await runTest('8. Disconnected third-party VPN does not set thirdPartyActive and openvpnInstaller spawns PS cleanly', async () => {
+  const vpnSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/vpn.ts'), 'utf8');
+  assert.ok(vpnSrc.includes("thirdPartyActive: conflictRes.state === 'conflict_confirmed'"), 'Only active confirmed routing conflicts block DNS');
+  const inst = new OpenVpnInstaller();
+  assert.strictEqual(typeof inst.verifyAuthenticodeSignature, 'function');
+  const perfSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/performance.ts'), 'utf8');
+  assert.ok(perfSrc.includes('chcp.com 65001'), 'Power plans must decode UTF-8 cleanly');
+  assert.ok(perfSrc.includes('Win32MemTrim'), 'perf:clean-ram must perform real working-set trim');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

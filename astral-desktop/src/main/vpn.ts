@@ -49,13 +49,13 @@ export const CURATED_INTERNATIONAL_SERVERS: VpnServerItem[] = [];
 export async function detectThirdPartyVpn(): Promise<ThirdPartyVpnStatus> {
   try {
     const script = `
-      $vpnAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
+      $vpnAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { 
         $_.Status -eq 'Up' -and ($_.InterfaceDescription + ' ' + $_.Name) -match 'nordlynx|nordwhisper|nordvpn|wireguard|tap-windows|openvpn|proton|expressvpn|surfshark|mullvad|tailscale|cloudflare|warp|wintun'
-      } | Select-Object Name, InterfaceAlias, InterfaceIndex, InterfaceDescription
+      } | Select-Object Name, InterfaceAlias, InterfaceIndex, InterfaceDescription)
 
-      $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { 
+      $routes = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { 
         $_.DestinationPrefix -match '^(0\\.0\\.0\\.0/(0|1)|128\\.0\\.0\\.0/1)' 
-      } | Select-Object DestinationPrefix, InterfaceAlias, InterfaceIndex, NextHop, RouteMetric
+      } | Select-Object DestinationPrefix, InterfaceAlias, InterfaceIndex, NextHop, RouteMetric)
 
       [PSCustomObject]@{
         adapters = $vpnAdapters
@@ -65,8 +65,10 @@ export async function detectThirdPartyVpn(): Promise<ThirdPartyVpnStatus> {
 
     const res = await runPowerShell(script, { asJson: true, timeout: 3500 });
     if (res.success && res.data) {
-      const rawAdapters = res.data.adapters ? (Array.isArray(res.data.adapters) ? res.data.adapters : [res.data.adapters]) : [];
-      const rawRoutes = res.data.routes ? (Array.isArray(res.data.routes) ? res.data.routes : [res.data.routes]) : [];
+      const rawAdapters = (res.data.adapters ? (Array.isArray(res.data.adapters) ? res.data.adapters : [res.data.adapters]) : [])
+        .filter((a: any) => a && (a.Name || a.InterfaceAlias || a.InterfaceDescription));
+      const rawRoutes = (res.data.routes ? (Array.isArray(res.data.routes) ? res.data.routes : [res.data.routes]) : [])
+        .filter((r: any) => r && r.DestinationPrefix);
 
       const knownAdapters: ThirdPartyVpnAdapter[] = rawAdapters.map((a: any) => {
         const desc = ((a.InterfaceDescription || '') + ' ' + (a.Name || '')).toLowerCase();
@@ -91,7 +93,7 @@ export async function detectThirdPartyVpn(): Promise<ThirdPartyVpnStatus> {
 
       return {
         status: conflictRes.state,
-        thirdPartyActive: conflictRes.state === 'conflict_confirmed' || conflictRes.state === 'vpn_suspected',
+        thirdPartyActive: conflictRes.state === 'conflict_confirmed',
         vpnName: conflictRes.vpnName || undefined,
         adapterName: conflictRes.adapter || undefined,
         details: conflictRes.adapter ? `Adaptateur détecté: ${conflictRes.adapter}` : undefined,

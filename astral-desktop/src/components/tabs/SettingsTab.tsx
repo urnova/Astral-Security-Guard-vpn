@@ -1023,19 +1023,19 @@ export default function SettingsTab({
 
           {/* ── Scanner de téléchargements ── */}
           {activeSection === 'downloads' && (
-            <div className="stack" style={{ gap: 20 }}>
+            <div className="stack" style={{ gap: 18 }}>
               <div>
-                <h2 style={{ fontSize: 16, fontWeight: 700, color: 'var(--text)' }}>Scanner de téléchargements & Sentinelle USB</h2>
+                <h2 style={{ fontSize: 16, fontWeight: 700, color: 'var(--text)' }}>Scanner de fichiers & clés USB</h2>
                 <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
-                  Surveillance native des dossiers entrants (%USERPROFILE%\Downloads) et contrôle des clés USB sans charge CPU.
+                  Vérifie vos fichiers une fois téléchargés et protège votre PC à l’insertion d’une clé USB.
                 </p>
               </div>
 
               <div className="list">
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Surveillance proactive des téléchargements</div>
-                    <div className="setting-desc">Analyse instantanée des exécutables et archives (.exe, .msi, .zip, .rar, .iso) dès stabilisation d'écriture</div>
+                    <div className="setting-title">Analyser automatiquement les téléchargements</div>
+                    <div className="setting-desc">Contrôle chaque programme ou archive une fois son téléchargement terminé</div>
                   </div>
                   <div
                     className={`sw ${scanDownloads ? 'on' : ''}`}
@@ -1043,7 +1043,7 @@ export default function SettingsTab({
                       const next = !scanDownloads;
                       setScanDownloads(next);
                       await api?.saveScannerConfig?.({ enabled: next });
-                      showToast(next ? 'Scanner de téléchargements activé' : 'Scanner de téléchargements désactivé');
+                      showToast(next ? 'Scanner de fichiers activé' : 'Scanner de fichiers désactivé');
                     }}
                     role="switch"
                     aria-checked={scanDownloads}
@@ -1053,8 +1053,8 @@ export default function SettingsTab({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Sentinelle des périphériques USB & amovibles</div>
-                    <div className="setting-desc">Détecte l'insertion de clés USB et analyse les fichiers détectés sur les volumes amovibles</div>
+                    <div className="setting-title">Surveillance des clés USB</div>
+                    <div className="setting-desc">Analyse rapide lorsqu’un disque amovible ou une clé USB est branchée</div>
                   </div>
                   <div
                     className={`sw ${usbScanEnabled ? 'on' : ''}`}
@@ -1062,7 +1062,7 @@ export default function SettingsTab({
                       const next = !usbScanEnabled;
                       setUsbScanEnabled(next);
                       await api?.saveScannerConfig?.({ usbScanEnabled: next });
-                      showToast(next ? 'Sentinelle USB activée' : 'Sentinelle USB désactivée');
+                      showToast(next ? 'Surveillance USB activée' : 'Surveillance USB désactivée');
                     }}
                     role="switch"
                     aria-checked={usbScanEnabled}
@@ -1072,8 +1072,8 @@ export default function SettingsTab({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Alertes sonores lors de la détection de menaces</div>
-                    <div className="setting-desc">Émet un signal sonore distinctif lorsqu'un fichier malveillant ou suspect est neutralisé</div>
+                    <div className="setting-title">Alerte sonore en cas de danger</div>
+                    <div className="setting-desc">Joue un son d’alerte si un fichier dangereux est bloqué</div>
                   </div>
                   <div
                     className={`sw ${downloadSound ? 'on' : ''}`}
@@ -1091,8 +1091,8 @@ export default function SettingsTab({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Afficher la notification même si le fichier est sain</div>
-                    <div className="setting-desc">Recommandé : Désactivé (mode discret sans interruption pour les fichiers sûrs)</div>
+                    <div className="setting-title">Afficher aussi lorsque le fichier est sain</div>
+                    <div className="setting-desc">Laissez désactivé pour ne pas être dérangé quand tout est normal</div>
                   </div>
                   <div
                     className={`sw ${showModalEvenIfSafe ? 'on' : ''}`}
@@ -1100,7 +1100,7 @@ export default function SettingsTab({
                       const next = !showModalEvenIfSafe;
                       setShowModalEvenIfSafe(next);
                       await api?.saveScannerConfig?.({ showModalEvenIfSafe: next });
-                      showToast(next ? 'Affichage pour tous les fichiers activé' : 'Mode discret activé (alertes uniquement)');
+                      showToast(next ? 'Affichage pour tous les fichiers activé' : 'Mode discret activé');
                     }}
                     role="switch"
                     aria-checked={showModalEvenIfSafe}
@@ -1108,56 +1108,39 @@ export default function SettingsTab({
                   />
                 </div>
 
-                <div className="setting-row">
+                <div className="setting-row" style={{ alignItems: 'center' }}>
                   <div className="setting-info">
-                    <div className="setting-title">Style d'affichage de la Sentinelle</div>
-                    <div className="setting-desc">Déterminez la visibilité lors de la détection ou l'analyse des téléchargements</div>
+                    <div className="setting-title">Format d’affichage des alertes</div>
+                    <div className="setting-desc">Choisissez comment les alertes de fichiers apparaissent</div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'inline-flex', background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 8, padding: 3, gap: 3 }}>
                     {(
                       [
-                        { id: 'window', label: 'Fenêtre modale', desc: 'Complète au centre' },
-                        { id: 'mini', label: 'Miniature', desc: 'Bannière coin inférieur' },
-                        { id: 'notification', label: 'Notification de bureau', desc: 'Petite fenêtre près de la zone de notification' },
+                        { id: 'window', label: 'Fenêtre' },
+                        { id: 'mini', label: 'Mini' },
+                        { id: 'notification', label: 'Notification' },
                       ] as const
                     ).map(item => (
                       <button
                         key={item.id}
                         type="button"
-                        className={`btn btn-sm ${discreteMode === item.id ? 'btn-primary' : 'btn-ghost'}`}
+                        className={`btn btn-xs ${discreteMode === item.id ? 'btn-primary' : 'btn-ghost'}`}
                         onClick={() => handleDiscreteModeChange(item.id)}
-                        style={{
-                          fontSize: 11,
-                          padding: '6px 12px',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'flex-start',
-                          gap: 2,
-                          borderRadius: 'var(--r-sm)',
-                        }}
+                        style={{ border: 'none' }}
                       >
-                        <span style={{ fontWeight: 600 }}>{item.label}</span>
-                        <span style={{ fontSize: 9.5, opacity: 0.75 }}>{item.desc}</span>
+                        {item.label}
                       </button>
                     ))}
                   </div>
                 </div>
               </div>
 
-              {/* Dossiers sous surveillance */}
-              <div style={{
-                background: 'var(--bg)',
-                border: '1px solid var(--line)',
-                borderRadius: 'var(--r-md)',
-                padding: 16,
-              }}>
+              {/* Dossiers surveillés */}
+              <div style={{ background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 'var(--r-md)', padding: 14 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <div>
-                    <b style={{ fontSize: 13, color: 'var(--text)' }}>Dossiers sous surveillance continue</b>
-                    <p style={{ fontSize: 11, color: 'var(--muted)', margin: '2px 0 0' }}>Emplacements analysés automatiquement par le FileSystemWatcher natif.</p>
-                  </div>
+                  <b style={{ fontSize: 13, color: 'var(--text)' }}>Dossiers surveillés</b>
                   <button
-                    className="btn btn-sm"
+                    className="btn btn-ghost btn-xs"
                     onClick={async () => {
                       try {
                         const res = await api?.selectScannerFolder?.();
@@ -1169,113 +1152,60 @@ export default function SettingsTab({
                         }
                       } catch {}
                     }}
-                    style={{ fontSize: 11, padding: '5px 12px' }}
                   >
                     + Ajouter un dossier
                   </button>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {(watchDirs.length > 0 ? watchDirs : ['%USERPROFILE%\\Downloads (Dossier Téléchargements par défaut)']).map((dir, idx) => (
+                  {(watchDirs.length > 0 ? watchDirs : ['Dossier Téléchargements Windows']).map((dir, idx) => (
                     <div
                       key={idx}
                       style={{
-                        padding: '6px 12px',
-                        background: 'rgba(255,255,255,0.03)',
+                        padding: '7px 11px',
+                        background: 'rgba(255,255,255,0.025)',
                         borderRadius: 'var(--r-sm)',
                         fontSize: 11.5,
-                        color: 'var(--text)',
+                        color: 'var(--fg-2)',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
-                        border: '1px solid rgba(255,255,255,0.05)',
+                        border: '1px solid var(--line)',
                       }}
                     >
                       <span className="mono">{dir}</span>
-                      <span style={{ fontSize: 9.5, color: '#22c55e', background: 'rgba(34,197,94,0.12)', padding: '1px 7px', borderRadius: 10, fontWeight: 700 }}>
-                        SURVEILLÉ
-                      </span>
+                      <span className="chip ok" style={{ fontSize: 10 }}>Surveillé</span>
                     </div>
                   ))}
                 </div>
               </div>
 
-              {/* Banc d'essai sentinelle & EICAR test */}
-              <div style={{
-                background: 'rgba(239, 68, 68, 0.05)',
-                border: '1px solid rgba(239, 68, 68, 0.25)',
-                borderRadius: 'var(--r-md)',
-                padding: 16,
-              }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                    <div style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 8,
-                      background: 'rgba(239, 68, 68, 0.15)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      color: '#ef4444',
-                      flexShrink: 0
-                    }}>
-                      <FlaskConical size={18} />
-                    </div>
-                    <div>
-                      <b style={{ fontSize: 13, color: 'var(--text)' }}>Banc d'essai : Tester la Sentinelle & l'Alerte Sonore</b>
-                      <p style={{ fontSize: 11, color: 'var(--muted)', margin: '2px 0 0', lineHeight: 1.4 }}>
-                        Générez un fichier de test inoffensif conforme au standard international <b>EICAR</b> (68 octets sans danger).
-                        La sentinelle l'interceptera immédiatement et déclenchera la bannière rouge et l'alarme sonore.
-                      </p>
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                    <button
-                      className="btn"
-                      onClick={async () => {
-                        try {
-                          showToast('🧪 Génération du fichier de test EICAR dans Téléchargements...');
-                          const res = await api?.createEicarTestFile?.();
-                          if (res?.success) {
-                            showToast('✓ Fichier EICAR créé ! Interception par Vanguard en cours...');
-                          } else {
-                            showToast(`Erreur : ${res?.error || 'Échec de génération'}`);
-                          }
-                        } catch (e: any) {
-                          showToast(`Erreur : ${e.message}`);
-                        }
-                      }}
-                      style={{
-                        fontSize: 11,
-                        padding: '7px 14px',
-                        background: 'rgba(239, 68, 68, 0.15)',
-                        borderColor: 'rgba(239, 68, 68, 0.4)',
-                        color: '#f87171',
-                        fontWeight: 600,
-                      }}
-                    >
-                      <FlaskConical size={13} style={{ marginRight: 6 }} />
-                      Tester la Sentinelle (EICAR)
-                    </button>
-                    <button
-                      className="btn btn-ghost"
-                      onClick={() => {
-                        api?.openExternal?.('https://astral-security-guard-vpn.vercel.app/test-sentinel');
-                      }}
-                      style={{
-                        fontSize: 11,
-                        padding: '7px 12px',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                      }}
-                      title="Ouvrir le laboratoire de test web dans le navigateur"
-                    >
-                      <ExternalLink size={13} />
-                      <span>Test Web</span>
-                    </button>
-                  </div>
+              {/* Test discret */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '12px 14px', borderRadius: 'var(--r-md)', border: '1px solid var(--line)', background: 'var(--bg)' }}>
+                <div>
+                  <b style={{ fontSize: 12.5, color: 'var(--fg-1)' }}>Vérifier le bon fonctionnement du scanner</b>
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Crée un fichier de test sans danger (standard EICAR) pour vérifier l’alerte.</div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={async () => {
+                      try {
+                        const res = await api?.createEicarTestFile?.();
+                        showToast(res?.success ? 'Fichier de test créé dans Téléchargements' : `Erreur : ${res?.error || 'Échec'}`);
+                      } catch (e: any) {
+                        showToast(`Erreur : ${e.message}`);
+                      }
+                    }}
+                  >
+                    <FlaskConical size={12} /> Tester localement
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => api?.openExternal?.('https://astral-security-guard-vpn.vercel.app/test-sentinel')}
+                  >
+                    <ExternalLink size={12} /> Test navigateur
+                  </button>
                 </div>
               </div>
             </div>

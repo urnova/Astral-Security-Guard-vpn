@@ -5,13 +5,12 @@ import {
   Eye,
   Cpu,
   Clock,
-  Gamepad2,
   CheckCircle2,
   AlertTriangle,
   Sparkles,
   BatteryCharging,
   MemoryStick,
-  ArrowRight,
+  RotateCw,
 } from 'lucide-react';
 import { useSystem } from '../../context/SystemContext';
 
@@ -21,7 +20,6 @@ interface GamingTabProps {
   gamingActive?: boolean;
   currentGame?: string | null;
   onGamingToggle?: (val: boolean) => void;
-  onOpenLibrary?: () => void;
 }
 
 interface PowerPlanOption {
@@ -30,28 +28,21 @@ interface PowerPlanOption {
   active: boolean;
 }
 
-const POWER_PLAN_DESCRIPTIONS: Record<string, string> = {
-  balanced: 'Adapte automatiquement la puissance selon vos activités pour rester silencieux et économique.',
-  high: 'Garde le processeur à pleine réactivité pour éviter les ralentissements dans les tâches lourdes ou les jeux.',
-  power: 'Réduit la consommation au minimum pour préserver la batterie sur ordinateur portable.',
-};
-
 function describePowerPlan(name: string): string {
   const lower = name.toLowerCase();
-  if (lower.includes('élevé') || lower.includes('high') || lower.includes('ultimate') || lower.includes('optim')) {
-    return POWER_PLAN_DESCRIPTIONS.high;
+  if (lower.includes('élev') || lower.includes('high') || lower.includes('ultimate') || lower.includes('optim')) {
+    return 'Maintient la puissance maximale en permanence sur secteur.';
   }
-  if (lower.includes('économie') || lower.includes('saver')) {
-    return POWER_PLAN_DESCRIPTIONS.power;
+  if (lower.includes('écono') || lower.includes('econom') || lower.includes('saver')) {
+    return 'Réduit la consommation pour préserver l’autonomie sur batterie.';
   }
-  return POWER_PLAN_DESCRIPTIONS.balanced;
+  return 'Ajuste automatiquement la puissance selon vos tâches.';
 }
 
 export default function GamingTab({
   gamingActive: propGamingActive,
   currentGame: propCurrentGame,
   onGamingToggle,
-  onOpenLibrary,
 }: GamingTabProps = {}) {
   const { metrics } = useSystem();
   const [gamingActive, setGamingActive] = useState(propGamingActive ?? false);
@@ -61,12 +52,14 @@ export default function GamingTab({
   const [currentGame, setCurrentGame] = useState<string | null>(propCurrentGame ?? null);
   const [sessionSec, setSessionSec] = useState(0);
   const [detectionProposal, setDetectionProposal] = useState<{ pid: number; name: string } | null>(null);
-  const [pmLabelText, setPmLabelText] = useState('Prêt pour la mesure en jeu');
+  const [pmLabelText, setPmLabelText] = useState('Prêt en jeu');
   const [pmTone, setPmTone] = useState<'ok' | 'bad' | 'info'>('info');
 
   const [powerPlans, setPowerPlans] = useState<PowerPlanOption[]>([]);
   const [switchingPlan, setSwitchingPlan] = useState(false);
+
   const [cleaningRam, setCleaningRam] = useState(false);
+  const [ramProgress, setRamProgress] = useState(0);
   const [ramNotice, setRamNotice] = useState<string | null>(null);
 
   const [notice, setNotice] = useState('');
@@ -168,16 +161,16 @@ export default function GamingTab({
     if (!res) return;
     const status = String(res.status || res.currentStatus || '');
     if (!res.isAvailable) {
-      setPmLabelText('Compteur FPS indisponible sur ce PC');
+      setPmLabelText('Indisponible sur ce PC');
       setPmTone('info');
     } else if (status === 'Capture en cours') {
-      setPmLabelText(`Mesure en direct : ${res.gameProcessName || 'jeu actif'}`);
+      setPmLabelText(`Actif · ${res.gameProcessName || 'Jeu'}`);
       setPmTone('ok');
     } else if (status.includes('bloqué') || status.includes('refusé')) {
-      setPmLabelText('Mesure bloquée par un logiciel anti-triche');
+      setPmLabelText('Bloqué par un anti-triche');
       setPmTone('bad');
     } else {
-      setPmLabelText('Prêt : se déclenche dès qu’un jeu démarre');
+      setPmLabelText('Prêt dès lancement d’un jeu');
       setPmTone('info');
     }
   };
@@ -200,15 +193,15 @@ export default function GamingTab({
       const res: any = await api?.setGamingMode?.({ enabled: next });
       flash(
         next
-          ? 'Mode Performance activé : votre PC privilégie votre jeu ou application active.'
+          ? 'Boost temporaire activé : la priorité système est donnée à votre jeu en cours.'
           : res?.success
-          ? 'Mode Performance désactivé : vos réglages habituels ont été restaurés.'
-          : 'Mode Performance désactivé.',
+          ? 'Boost désactivé : vos réglages Windows précédents sont rétablis.'
+          : 'Boost désactivé.',
         'success'
       );
       loadPowerPlans();
     } catch (e: any) {
-      flash(e?.message || 'Impossible de modifier le mode Performance.', 'error');
+      flash(e?.message || 'Impossible de modifier le Boost.', 'error');
     }
   };
 
@@ -219,7 +212,7 @@ export default function GamingTab({
       const res = await api?.setPowerPlan?.(plan.guid);
       if (res?.success) {
         setPowerPlans((prev) => prev.map((p) => ({ ...p, active: p.guid === plan.guid })));
-        flash(`Mode d'alimentation activé : ${plan.name}`, 'success');
+        flash(`Mode d'alimentation appliqué : ${plan.name}`, 'success');
       } else {
         flash(res?.error || 'Impossible de changer le mode d’alimentation.', 'error');
       }
@@ -234,21 +227,31 @@ export default function GamingTab({
     if (cleaningRam) return;
     setCleaningRam(true);
     setRamNotice(null);
+    setRamProgress(15);
+    const stepTimer = setInterval(() => {
+      setRamProgress((p) => (p < 85 ? p + 12 : p));
+    }, 140);
+
     try {
       const res = await api?.cleanRam?.();
+      clearInterval(stepTimer);
+      setRamProgress(100);
+
       if (res?.success) {
-        const msg = res.freedFormatted
-          ? `${res.freedFormatted} de mémoire libérés immédiatement.`
-          : 'Mémoire vive optimisée.';
+        const msg = res.message || (res.freedFormatted ? `${res.freedFormatted} de mémoire libérés.` : 'Mémoire vive optimisée.');
         setRamNotice(msg);
         flash(msg, 'success');
       } else {
-        flash(res?.error || 'Impossible d’optimiser la RAM.', 'error');
+        flash(res?.error || res?.message || 'Impossible d’optimiser la RAM.', 'error');
       }
     } catch (e: any) {
+      clearInterval(stepTimer);
       flash(e?.message || 'Erreur lors de la libération mémoire.', 'error');
     } finally {
-      setCleaningRam(false);
+      setTimeout(() => {
+        setCleaningRam(false);
+        setRamProgress(0);
+      }, 450);
     }
   };
 
@@ -259,7 +262,7 @@ export default function GamingTab({
         await api?.suspendBrowsers?.(val);
         flash(
           val
-            ? 'Les navigateurs en arrière-plan consomment désormais moins de processeur.'
+            ? 'Navigateurs mis en priorité réduite.'
             : 'Priorité normale rétablie pour vos navigateurs.',
           'success'
         );
@@ -276,39 +279,27 @@ export default function GamingTab({
   const ramPct = Math.round(metrics?.ramPercent ?? 0);
   const ramUsed = metrics?.ramUsed ?? 0;
   const ramTotal = metrics?.ramTotal ?? 0;
+  const ringR = 52;
+  const ringCirc = 2 * Math.PI * ringR;
+  const displayPct = cleaningRam ? ramProgress : ramPct;
 
   return (
     <div className="page-scroll">
       <div className="page" style={{ paddingBottom: 40 }}>
-        {/* En-tête */}
+        {/* En-tête sans boutons superflus */}
         <div className="page-header">
           <div>
             <h1>Performance & Boost PC</h1>
-            <p className="sub">Optimisez la réactivité de Windows, libérez la mémoire vive et configurez vos outils en jeu.</p>
+            <p className="sub">Optimisez la réactivité pendant vos sessions, libérez la mémoire vive et gérez l’énergie Windows.</p>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span className={`chip ${gamingActive ? 'ok' : ''}`}>
-              <span
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: '50%',
-                  background: gamingActive ? 'var(--ok)' : 'var(--muted)',
-                }}
-              />
-              {gamingActive ? (currentGame ? `Boost actif · ${currentGame}` : 'BOOST ACTIF') : 'MODE NORMAL'}
+          {gamingActive && (
+            <span className="chip ok">
+              {currentGame ? `Boost actif · ${currentGame}` : 'Boost actif'}
             </span>
-            {onOpenLibrary && (
-              <button type="button" className="btn btn-primary btn-sm" onClick={onOpenLibrary}>
-                <Gamepad2 size={14} />
-                <span>Bibliothèque Jeux</span>
-                <ArrowRight size={13} />
-              </button>
-            )}
-          </div>
+          )}
         </div>
 
-        {/* Message retour */}
+        {/* Notice */}
         {notice && (
           <div
             style={{
@@ -358,7 +349,7 @@ export default function GamingTab({
           >
             <Sparkles size={16} style={{ color: 'var(--a1)' }} />
             <span style={{ flex: 1, fontSize: 13 }}>
-              Jeu ou application détectée : <b>{detectionProposal.name}</b>. Voulez-vous activer le Boost Performance ?
+              Application détectée : <b>{detectionProposal.name}</b>. Activer le Boost temporaire ?
             </span>
             <button
               type="button"
@@ -370,7 +361,7 @@ export default function GamingTab({
                 flash(`Boost activé pour ${detectionProposal.name}.`, 'success');
               }}
             >
-              Activer le Boost
+              Activer
             </button>
             <button
               type="button"
@@ -385,17 +376,16 @@ export default function GamingTab({
           </div>
         )}
 
-        {/* Bloc principal Boost + Mémoire vive */}
+        {/* Bloc principal : Boost session + Mémoire vive animée */}
         <div className="grid g12" style={{ gap: 16, marginBottom: 18 }}>
-          {/* Mode Boost PC */}
           <div
             className="card card-p-lg card-hero"
             style={{
               padding: 24,
               background: gamingActive
                 ? 'linear-gradient(145deg, rgba(104,184,148,0.12) 0%, var(--surface) 70%)'
-                : 'linear-gradient(145deg, rgba(var(--a1r),0.1) 0%, var(--surface) 70%)',
-              borderColor: gamingActive ? 'rgba(104,184,148,0.4)' : 'rgba(var(--a1r),0.3)',
+                : 'linear-gradient(145deg, rgba(var(--a1r),0.09) 0%, var(--surface) 70%)',
+              borderColor: gamingActive ? 'rgba(104,184,148,0.4)' : 'rgba(var(--a1r),0.28)',
               display: 'flex',
               flexDirection: 'column',
               justifyContent: 'space-between',
@@ -404,19 +394,19 @@ export default function GamingTab({
           >
             <div>
               <span className={`chip ${gamingActive ? 'ok' : ''}`} style={{ marginBottom: 10 }}>
-                <Zap size={11} /> BOOST SYSTEME
+                <Zap size={11} /> BOOST DE SESSION TEMPORAIRE
               </span>
               <h2 style={{ margin: '0 0 8px', fontSize: 20, fontWeight: 800, color: 'var(--fg-1)' }}>
-                {gamingActive ? 'Votre PC est en mode haute réactivité' : 'Accélérez votre PC en un clic'}
+                {gamingActive ? 'Boost de session activé' : 'Boost instantané pour vos jeux'}
               </h2>
-              <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--fg-2)', lineHeight: 1.55 }}>
-                Donne automatiquement la priorité processeur à votre application ou jeu au premier plan et bascule Windows vers un profil plus réactif. Tout redevient normal dès que vous le coupez.
+              <p style={{ margin: '0 0 10px', fontSize: 12.5, color: 'var(--fg-2)', lineHeight: 1.55 }}>
+                Augmente temporairement la priorité CPU de votre jeu actif et ajuste Windows le temps de la partie, puis remet automatiquement votre PC à l’état normal dès la fermeture.
               </p>
 
               {gamingActive && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12, color: 'var(--ok)', fontWeight: 600 }}>
                   <Clock size={14} />
-                  <span>Session active : {fmtDuration(sessionSec)}</span>
+                  <span>Durée : {fmtDuration(sessionSec)}</span>
                   {currentGame && <span>· {currentGame}</span>}
                 </div>
               )}
@@ -430,64 +420,89 @@ export default function GamingTab({
               style={{ alignSelf: 'flex-start', padding: '11px 22px' }}
             >
               <Power size={15} />
-              <span>{gamingActive ? 'Désactiver et restaurer' : 'Activer le Boost Performance'}</span>
+              <span>{gamingActive ? 'Arrêter le Boost' : 'Activer le Boost'}</span>
             </button>
           </div>
 
-          {/* Mémoire vive & Libération rapide */}
+          {/* Mémoire vive avec anneau animé */}
           <div className="card card-p-lg" style={{ padding: 22, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 14 }}>
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
-                  <MemoryStick size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Mémoire vive (RAM)</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                <MemoryStick size={15} style={{ color: 'var(--a1)' }} />
+                <span>Mémoire vive (RAM)</span>
+              </div>
+              <span className={`chip ${ramPct > 85 ? 'bad' : ramPct > 70 ? 'warn' : 'ok'}`}>{ramPct}%</span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
+              <div className={cleaningRam ? 'ring scanning' : 'ring'} style={{ width: 118, height: 118, flexShrink: 0 }}>
+                <svg className="ring-gauge-svg" viewBox="0 0 124 124">
+                  <circle className="bg-c" cx="62" cy="62" r={ringR} strokeWidth="9" />
+                  <circle
+                    className="fg-c"
+                    cx="62"
+                    cy="62"
+                    r={ringR}
+                    strokeWidth="9"
+                    stroke={cleaningRam ? 'var(--a1)' : ramPct > 85 ? 'var(--bad)' : ramPct > 70 ? 'var(--warn)' : 'var(--a1)'}
+                    strokeDasharray={ringCirc}
+                    strokeDashoffset={ringCirc * (1 - Math.min(1, Math.max(0.05, displayPct / 100)))}
+                    style={{ transition: 'stroke-dashoffset 0.25s ease' }}
+                  />
+                </svg>
+                <div className="center">
+                  {cleaningRam ? (
+                    <RotateCw size={22} className="spin" style={{ color: 'var(--a1)' }} />
+                  ) : (
+                    <div>
+                      <div style={{ fontSize: 19, fontWeight: 800, color: 'var(--fg-1)' }}>{ramPct}%</div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)' }}>occupée</div>
+                    </div>
+                  )}
                 </div>
-                <span className={`chip ${ramPct > 85 ? 'bad' : ramPct > 70 ? 'warn' : 'ok'}`}>{ramPct}% utilisée</span>
               </div>
 
-              <div style={{ fontSize: 13, color: 'var(--fg-1)', fontWeight: 600, marginBottom: 8 }}>
-                {ramTotal > 0 ? `${ramUsed.toFixed(1)} Go utilisés sur ${ramTotal.toFixed(1)} Go` : 'Lecture de la mémoire…'}
-              </div>
-
-              <div className="bar" style={{ height: 8, marginBottom: 12 }}>
-                <i
-                  style={{
-                    width: `${Math.min(100, ramPct)}%`,
-                    background: ramPct > 85 ? 'var(--bad)' : ramPct > 70 ? 'var(--warn)' : 'var(--a1)',
-                  }}
-                />
-              </div>
-
-              <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-                Vide les données inactives gardées en mémoire par les programmes ouverts, sans fermer vos fenêtres ni vos fichiers en cours.
-              </p>
-
-              {ramNotice && (
-                <div style={{ marginTop: 10, fontSize: 12, color: 'var(--ok)', fontWeight: 600 }}>
-                  {ramNotice}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--fg-1)', marginBottom: 4 }}>
+                  {ramTotal > 0 ? `${ramUsed.toFixed(1)} Go / ${ramTotal.toFixed(1)} Go` : 'Lecture mémoire…'}
                 </div>
-              )}
+                <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.45 }}>
+                  Libère la mémoire gardée inutilement par les applications en veille.
+                </p>
+                {ramNotice && (
+                  <div style={{ marginTop: 6, fontSize: 12, color: 'var(--ok)', fontWeight: 600 }}>
+                    {ramNotice}
+                  </div>
+                )}
+              </div>
             </div>
 
             <button type="button" className="btn btn-primary" onClick={handleCleanRam} disabled={cleaningRam} style={{ justifyContent: 'center' }}>
-              <Sparkles size={14} />
-              <span>{cleaningRam ? 'Optimisation de la RAM…' : 'Libérer la mémoire maintenant'}</span>
+              {cleaningRam ? (
+                <>
+                  <RotateCw size={14} className="spin" />
+                  <span>Optimisation en cours ({ramProgress}%)…</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles size={14} />
+                  <span>Libérer la mémoire maintenant</span>
+                </>
+              )}
             </button>
           </div>
         </div>
 
-        {/* Profils d'alimentation Windows réels */}
-        <div className="card card-p-lg" style={{ padding: 22, marginBottom: 18 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
-            <div>
-              <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
-                <BatteryCharging size={15} style={{ color: 'var(--a1)' }} />
-                <span>Profil d’alimentation Windows</span>
-              </div>
-              <p className="sub" style={{ marginTop: 4 }}>
-                Choisissez comment votre ordinateur gère sa puissance et sa consommation électrique.
-              </p>
+        {/* Profil d'alimentation Windows global */}
+        <div className="card card-p-lg" style={{ padding: 20, marginBottom: 18 }}>
+          <div style={{ marginBottom: 12 }}>
+            <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+              <BatteryCharging size={15} style={{ color: 'var(--a1)' }} />
+              <span>Alimentation globale de Windows (réglage permanent)</span>
             </div>
+            <p className="sub" style={{ marginTop: 3 }}>
+              Contrairement au Boost temporaire ci-dessus, ce choix définit le mode d’énergie constant de votre PC hors jeu.
+            </p>
           </div>
 
           {powerPlans.length === 0 ? (
@@ -502,118 +517,110 @@ export default function GamingTab({
                   onClick={() => handleSelectPowerPlan(plan)}
                   style={{
                     textAlign: 'left',
-                    padding: 16,
+                    padding: '14px 16px',
                     borderRadius: 'var(--r-md)',
                     border: plan.active ? '1px solid var(--a1)' : '1px solid var(--line)',
                     background: plan.active ? 'rgba(var(--a1r), 0.12)' : 'rgba(255,255,255,0.02)',
                     cursor: switchingPlan ? 'wait' : 'pointer',
                     display: 'flex',
                     flexDirection: 'column',
-                    gap: 6,
+                    gap: 5,
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
                     <b style={{ fontSize: 13.5, color: plan.active ? 'var(--a1)' : 'var(--fg-1)' }}>{plan.name}</b>
                     {plan.active && <span className="chip ok" style={{ fontSize: 10 }}>Actif</span>}
                   </div>
-                  <span style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.45 }}>
-                    {describePowerPlan(plan.name)}
-                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>{describePowerPlan(plan.name)}</span>
                 </button>
               ))}
             </div>
           )}
         </div>
 
-        {/* 3 outils complémentaires : Overlay FPS, Navigateurs discrets, Détection auto */}
+        {/* 3 options rapides avec descriptions courtes */}
         <div className="grid g3" style={{ gap: 14 }}>
-          <div className="card card-p-lg" style={{ padding: 18, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12 }}>
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13.5 }}>
-                  <Eye size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Compteur FPS à l’écran</span>
-                </div>
-                <label className="toggle">
-                  <input
-                    id="hud-toggle"
-                    type="checkbox"
-                    checked={hudEnabled}
-                    onChange={async () => {
-                      const res: any = await api?.hudToggle?.();
-                      if (typeof res?.active === 'boolean') setHudEnabled(res.active);
-                    }}
-                  />
-                  <span className="toggle-track" />
-                  <span className="toggle-thumb" />
-                </label>
+          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
+                <Eye size={15} style={{ color: 'var(--a1)' }} />
+                <span>Compteur FPS</span>
               </div>
-              <p style={{ margin: '0 0 8px', fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-                Affiche vos images par seconde (FPS), processeur et mémoire directement en jeu (raccourci <code>Ctrl+Maj+O</code>).
-              </p>
+              <label className="toggle">
+                <input
+                  id="hud-toggle"
+                  type="checkbox"
+                  checked={hudEnabled}
+                  onChange={async () => {
+                    const res: any = await api?.hudToggle?.();
+                    if (typeof res?.active === 'boolean') setHudEnabled(res.active);
+                  }}
+                />
+                <span className="toggle-track" />
+                <span className="toggle-thumb" />
+              </label>
             </div>
+            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+              Affiche vos FPS en jeu (<code>Ctrl+Maj+O</code>).
+            </p>
             <span style={{ fontSize: 11, fontWeight: 600, color: pmTone === 'ok' ? 'var(--ok)' : pmTone === 'bad' ? 'var(--bad)' : 'var(--a1)' }}>
               {pmLabelText}
             </span>
           </div>
 
-          <div className="card card-p-lg" style={{ padding: 18, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12 }}>
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13.5 }}>
-                  <Cpu size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Alléger les navigateurs</span>
-                </div>
-                <label className="toggle">
-                  <input
-                    id="suspend-bg-toggle"
-                    type="checkbox"
-                    checked={suspendBg}
-                    onChange={(e) => {
-                      setSuspendBg(e.target.checked);
-                      toggleSetting('suspendBg', e.target.checked);
-                    }}
-                  />
-                  <span className="toggle-track" />
-                  <span className="toggle-thumb" />
-                </label>
+          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
+                <Cpu size={15} style={{ color: 'var(--a1)' }} />
+                <span>Navigateurs discrets</span>
               </div>
-              <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-                Réduit l’activité processeur de Chrome, Edge et Firefox pendant vos tâches lourdes, sans fermer vos onglets ouverts.
-              </p>
+              <label className="toggle">
+                <input
+                  id="suspend-bg-toggle"
+                  type="checkbox"
+                  checked={suspendBg}
+                  onChange={(e) => {
+                    setSuspendBg(e.target.checked);
+                    toggleSetting('suspendBg', e.target.checked);
+                  }}
+                />
+                <span className="toggle-track" />
+                <span className="toggle-thumb" />
+              </label>
             </div>
+            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+              Allège Chrome, Edge et Firefox sans fermer vos onglets.
+            </p>
             <span style={{ fontSize: 11, color: suspendBg ? 'var(--warn)' : 'var(--muted)', fontWeight: 600 }}>
-              {suspendBg ? 'Priorité réduite activée' : 'Priorité normale'}
+              {suspendBg ? 'Actif' : 'Normal'}
             </span>
           </div>
 
-          <div className="card card-p-lg" style={{ padding: 18, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12 }}>
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13.5 }}>
-                  <Zap size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Détection des jeux lancés</span>
-                </div>
-                <label className="toggle">
-                  <input
-                    id="autodetect-toggle"
-                    type="checkbox"
-                    checked={autoDetect}
-                    onChange={(e) => {
-                      setAutoDetect(e.target.checked);
-                      toggleSetting('autoDetect', e.target.checked);
-                    }}
-                  />
-                  <span className="toggle-track" />
-                  <span className="toggle-thumb" />
-                </label>
+          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
+                <Zap size={15} style={{ color: 'var(--a1)' }} />
+                <span>Détection des jeux</span>
               </div>
-              <p style={{ margin: 0, fontSize: 12, color: 'var(--muted)', lineHeight: 1.5 }}>
-                Repère quand un jeu démarre et vous propose d’activer le Boost Performance avec votre accord.
-              </p>
+              <label className="toggle">
+                <input
+                  id="autodetect-toggle"
+                  type="checkbox"
+                  checked={autoDetect}
+                  onChange={(e) => {
+                    setAutoDetect(e.target.checked);
+                    toggleSetting('autoDetect', e.target.checked);
+                  }}
+                />
+                <span className="toggle-track" />
+                <span className="toggle-thumb" />
+              </label>
             </div>
+            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+              Propose le Boost dès qu’un jeu démarre.
+            </p>
             <span style={{ fontSize: 11, color: autoDetect ? 'var(--ok)' : 'var(--muted)', fontWeight: 600 }}>
-              {autoDetect ? 'Détection active' : 'Désactivée'}
+              {autoDetect ? 'Activée' : 'Désactivée'}
             </span>
           </div>
         </div>
