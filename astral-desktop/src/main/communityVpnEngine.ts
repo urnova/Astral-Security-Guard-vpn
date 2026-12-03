@@ -1002,6 +1002,7 @@ class CommunityVpnEngine {
           logger.info(`[VPN Mgmt State] [Attempt #${attemptId}] ${ev.stateName} : ${ev.description}`);
 
           switch (ev.stateName) {
+            case 'TCP_CONNECT':
             case 'WAIT':
             case 'CONNECTING':
               this.connectionState = 'connecting';
@@ -1084,6 +1085,13 @@ class CommunityVpnEngine {
           this.activeProcess.stdout?.on('data', async (chunk: Buffer) => {
             if (this.currentAttemptId !== attemptId) return;
             const log = chunk.toString('utf8');
+            for (const line of log.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              if (/Options error|TLS Error|AUTH_FAILED|Exiting due to fatal error|Opening .* adapter|wintun/i.test(trimmed)) {
+                logger.info(`[VPN STDOUT] ${trimmed}`);
+              }
+            }
             if (log.includes('Initialization Sequence Completed') && this.connectionState !== 'connected' && this.connectionState !== 'verifying_tunnel') {
               clearTimeout(connectionTimeout);
               this.connectionState = 'connected';

@@ -213,6 +213,7 @@ export class OpenVpnManagementClient extends EventEmitter {
   private socket: net.Socket | null = null;
   private isConnected = false;
   private isAuthenticated = false;
+  private passwordSent = false;
   private buffer = '';
 
   /**
@@ -372,6 +373,17 @@ export class OpenVpnManagementClient extends EventEmitter {
    * Traitement des lignes renvoyées par le management socket
    */
   private processBuffer(onAuthenticated?: () => void, onError?: (err: Error) => void) {
+    // OpenVPN envoie le prompt "ENTER PASSWORD:" SANS retour à la ligne (\n).
+    // Sans détection avant le split(/\r?\n/), le prompt reste bloqué indéfiniment dans this.buffer
+    // et "hold release" n'est jamais envoyé.
+    if (!this.isAuthenticated && !this.passwordSent && this.buffer.includes('ENTER PASSWORD:')) {
+      this.passwordSent = true;
+      this.buffer = this.buffer.replace(/ENTER PASSWORD:\s*/g, '');
+      if (this.socket) {
+        this.socket.write(`${this.passwordSecret}\n`);
+      }
+    }
+
     const lines = this.buffer.split(/\r?\n/);
     this.buffer = lines.pop() || '';
 
@@ -379,9 +391,10 @@ export class OpenVpnManagementClient extends EventEmitter {
       const line = rawLine.trim();
       if (!line) continue;
 
-      // 1. Demande de mot de passe
+      // 1. Demande de mot de passe (repli si un saut de ligne était présent)
       if (line.startsWith('ENTER PASSWORD:')) {
-        if (this.socket && !this.isAuthenticated) {
+        if (this.socket && !this.isAuthenticated && !this.passwordSent) {
+          this.passwordSent = true;
           this.socket.write(`${this.passwordSecret}\n`);
         }
         continue;
@@ -500,6 +513,8 @@ export class OpenVpnManagementClient extends EventEmitter {
     }
     this.isConnected = false;
     this.isAuthenticated = false;
+    this.passwordSent = false;
+    this.buffer = '';
     this.cleanupPasswordFile();
   }
 

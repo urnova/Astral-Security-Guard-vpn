@@ -10,6 +10,7 @@ import {
   deleteQuarantinedFile,
 } from '../src/main/scanSession.ts';
 import { VpnRoutingEngine } from '../src/main/vpnRouting.ts';
+import { OpenVpnManagementClient } from '../src/main/openvpnManagement.ts';
 import { OpenVpnInstaller, OFFICIAL_WINTUN_PACKAGE } from '../src/main/openvpnInstaller.ts';
 import { buildPresentMonArgs } from '../src/main/presentmonEngine.ts';
 import { classifyVaultFile, shredAndRemoveFile } from '../src/main/vault/vaultManager.ts';
@@ -201,6 +202,44 @@ await runTest('12. SettingsTab moves domain controls cleanly to SecurityTab and 
   assert.ok(!settingsSrc.includes("activeSection === 'downloads'"), 'Scanner settings should live in SecurityTab');
   assert.ok(secSrc.includes("Téléchargements & USB"), 'SecurityTab must include Téléchargements & USB');
   assert.ok(gamSrc.includes("FPS & 1% Low") && gamSrc.includes("CPU / GPU / RAM"), 'GamingTab must host overlay metric toggles');
+});
+
+await runTest('13. OpenVpnManagementClient answers ENTER PASSWORD prompt without trailing newline', async () => {
+  const net = await import('node:net');
+  const receivedCommands = [];
+  let serverSocket = null;
+
+  const srv = net.createServer((sock) => {
+    serverSocket = sock;
+    // OpenVPN sends ENTER PASSWORD: without a trailing newline!
+    sock.write('ENTER PASSWORD:');
+    sock.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      receivedCommands.push(text);
+      if (receivedCommands.length === 1) {
+        sock.write('SUCCESS: password is correct\r\n>HOLD:Waiting for hold release:0\r\n');
+      }
+    });
+  });
+
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  const port = srv.address().port;
+  const client = new OpenVpnManagementClient();
+  client['port'] = port;
+  client['passwordSecret'] = 'test_secret_xyz';
+
+  try {
+    await client.connect(3000);
+    await new Promise((r) => setTimeout(r, 80));
+    const joined = receivedCommands.join('');
+    assert.ok(joined.includes('test_secret_xyz\n'), `Expected secret reply, got: ${JSON.stringify(joined)}`);
+    assert.ok(joined.includes('state on\n'), 'Expected state on command');
+    assert.ok(joined.includes('hold release\n'), 'Expected hold release command');
+  } finally {
+    client.disconnect();
+    if (serverSocket) serverSocket.destroy();
+    srv.close();
+  }
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
