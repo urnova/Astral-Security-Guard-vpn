@@ -54,24 +54,25 @@
   Pop $0
 
   DetailPrint "Nettoyage des privilèges et configurations..."
-  nsExec::Exec 'schtasks /delete /tn "VanguardCore_Elevated" /f'
-  nsExec::Exec 'schtasks /delete /tn "AstralVanguard_Elevated" /f'
-  DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Vanguard Core.exe"
-  DeleteRegValue HKCU "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Vanguard Core.exe"
-  DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Astral Vanguard.exe"
-  DeleteRegValue HKCU "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Astral Vanguard.exe"
   Sleep 300
 
-  DetailPrint "Suppression du moteur VPN intégré..."
-  RMDir /r "$INSTDIR\resources\bin\openvpn"
-  RMDir /r "$APPDATA\Vanguard Core\vpn-engine"
-  RMDir /r "$APPDATA\Astral Vanguard\vpn-engine"
-  RMDir /r "$APPDATA\vanguard-core\vpn-engine"
-  RMDir /r "$APPDATA\astral-vanguard\vpn-engine"
-  RMDir /r "$APPDATA\Vanguard Core\vanguard_installers"
-  RMDir /r "$APPDATA\Astral Vanguard\vanguard_installers"
-
   ${ifNot} ${isUpdated}
+    nsExec::Exec 'schtasks /delete /tn "VanguardCore_Elevated" /f'
+    nsExec::Exec 'schtasks /delete /tn "AstralVanguard_Elevated" /f'
+    DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Vanguard Core.exe"
+    DeleteRegValue HKCU "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Vanguard Core.exe"
+    DeleteRegValue HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Astral Vanguard.exe"
+    DeleteRegValue HKCU "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Astral Vanguard.exe"
+
+    DetailPrint "Suppression du moteur VPN intégré..."
+    RMDir /r "$INSTDIR\resources\bin\openvpn"
+    RMDir /r "$APPDATA\Vanguard Core\vpn-engine"
+    RMDir /r "$APPDATA\Astral Vanguard\vpn-engine"
+    RMDir /r "$APPDATA\vanguard-core\vpn-engine"
+    RMDir /r "$APPDATA\astral-vanguard\vpn-engine"
+    RMDir /r "$APPDATA\Vanguard Core\vanguard_installers"
+    RMDir /r "$APPDATA\Astral Vanguard\vanguard_installers"
+
     IfSilent preserve_userdata
     MessageBox MB_YESNO|MB_ICONQUESTION "Souhaitez-vous conserver vos configurations, historiques et profils utilisateurs Vanguard Core ?" IDYES preserve_userdata
       RMDir /r "$APPDATA\Astral Vanguard"

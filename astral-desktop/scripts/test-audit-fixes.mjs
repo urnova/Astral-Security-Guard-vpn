@@ -242,6 +242,17 @@ await runTest('13. OpenVpnManagementClient answers ENTER PASSWORD prompt without
   }
 });
 
+await runTest('14. installer.nsh preserves vpn-engine on updates and SpeedtestExecutor uses keepAlive 4MB upload', () => {
+  const nsh = fs.readFileSync(path.resolve(import.meta.dirname, '../build/installer.nsh'), 'utf8');
+  const ifNotIdx = nsh.indexOf('${ifNot} ${isUpdated}');
+  const rmVpnIdx = nsh.indexOf('$APPDATA\\vanguard-core\\vpn-engine');
+  assert.ok(ifNotIdx !== -1 && rmVpnIdx > ifNotIdx, 'vpn-engine deletion must stay inside ${ifNot} ${isUpdated}');
+
+  const speedSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/speedtestEngine.ts'), 'utf8');
+  assert.ok(speedSrc.includes('keepAlive: true'), 'Upload speedtest must use Keep-Alive Agent');
+  assert.ok(speedSrc.includes('4 * 1024 * 1024'), 'Upload chunk size must be >= 4 MB to avoid TLS RTT bottlenecks');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

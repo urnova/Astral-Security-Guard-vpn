@@ -76,6 +76,7 @@ export interface SpeedtestExecutionOutcome {
 
 export class SpeedtestExecutor {
   private activeSockets: Set<any> = new Set();
+  private activeAgents: Set<http.Agent | https.Agent> = new Set();
   private activeTimers: Set<any> = new Set();
   private isCancelled = false;
   private isRunning = false;
@@ -89,6 +90,13 @@ export class SpeedtestExecutor {
       } catch {}
     }
     this.activeSockets.clear();
+
+    for (const agent of this.activeAgents) {
+      try {
+        agent.destroy();
+      } catch {}
+    }
+    this.activeAgents.clear();
 
     for (const t of this.activeTimers) {
       try {
@@ -305,7 +313,8 @@ export class SpeedtestExecutor {
       let peakUploadMbps = 0;
       let currentUlMbps = 0;
 
-      const uploadChunk = Buffer.alloc(256 * 1024);
+      // Blocs de 4 Mo + HTTP Keep-Alive pour saturer les liens fibre 1 Gbps+ sans pénalité TLS par requête
+      const uploadChunk = Buffer.alloc(4 * 1024 * 1024, 0x41);
 
       let lastUlSampleTime = ulStartTime;
       let lastUlSampleBytes = 0;
@@ -359,7 +368,13 @@ export class SpeedtestExecutor {
       this.activeTimers.add(probeUpTimeout);
 
       const parsedUp = new URL(uploadEndpoint);
-      const upRequester = (parsedUp.protocol === 'http:' ? http : https) as any;
+      const isHttpsUp = parsedUp.protocol === 'https:';
+      const upRequester = (isHttpsUp ? https : http) as any;
+      const ulAgent = new (isHttpsUp ? https.Agent : http.Agent)({
+        keepAlive: true,
+        maxSockets: 8,
+      });
+      this.activeAgents.add(ulAgent);
 
       const runUlWorker = async () => {
         while (!this.isCancelled && !options.checkCancelled?.() && (performance.now() - ulStartTime) < ulDurationMs) {
@@ -369,7 +384,8 @@ export class SpeedtestExecutor {
                 uploadEndpoint,
                 {
                   method: 'POST',
-                  timeout: 3000,
+                  agent: ulAgent,
+                  timeout: 4000,
                   headers: {
                     'Content-Type': 'application/octet-stream',
                     'Content-Length': uploadChunk.length,
@@ -405,8 +421,7 @@ export class SpeedtestExecutor {
                 this.activeSockets.delete(req);
                 resolve();
               });
-              req.write(uploadChunk);
-              req.end();
+              req.end(uploadChunk);
             } catch {
               resolve();
             }
@@ -414,7 +429,14 @@ export class SpeedtestExecutor {
         }
       };
 
-      const ulWorkers = [runUlWorker(), runUlWorker(), runUlWorker(), runUlWorker()];
+      const ulWorkers = [
+        runUlWorker(),
+        runUlWorker(),
+        runUlWorker(),
+        runUlWorker(),
+        runUlWorker(),
+        runUlWorker(),
+      ];
       await Promise.race([
         Promise.all(ulWorkers),
         new Promise(r => {
@@ -422,6 +444,9 @@ export class SpeedtestExecutor {
           this.activeTimers.add(t);
         }),
       ]);
+
+      try { ulAgent.destroy(); } catch {}
+      this.activeAgents.delete(ulAgent);
 
       clearInterval(ulSampler);
       clearTimeout(probeUpTimeout);
