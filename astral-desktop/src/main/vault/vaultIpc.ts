@@ -14,6 +14,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { VaultManager } from './vaultManager.ts';
 import type { VaultStatusDTO, VaultProgressEvent } from './vaultProtocol.ts';
+import { loadPreferences, savePreferences } from '../profile.ts';
+
+function rememberVaultLocation(vaultRoot: string, isPrimary = false) {
+  try {
+    const normalized = path.resolve(vaultRoot);
+    const prefs = loadPreferences();
+    const list = Array.isArray(prefs.knownVaultPaths) ? prefs.knownVaultPaths : [];
+    const nextList = [normalized, ...list.filter((p) => path.resolve(p).toLowerCase() !== normalized.toLowerCase())].slice(0, 6);
+    const primary = isPrimary || !prefs.primaryVaultPath ? normalized : prefs.primaryVaultPath;
+    savePreferences({ primaryVaultPath: primary, knownVaultPaths: nextList });
+  } catch {}
+}
 
 /** Chemin par défaut proposé pour un nouveau coffre : userData/VanguardVault */
 function defaultVaultCreatePath(): string {
@@ -32,7 +44,7 @@ export function registerVaultIpc(vaultManager: VaultManager): void {
   });
 
   // 1b. Emplacement proposé par défaut pour un nouveau coffre, et ce qu'il contient déjà (lecture seule)
-  ipcMain.handle('vault:get-default-path', async (): Promise<{ path: string; exists: boolean; hasVault: boolean; hasContent: boolean }> => {
+  ipcMain.handle('vault:get-default-path', async (): Promise<{ path: string; exists: boolean; hasVault: boolean; hasContent: boolean; primaryVaultPath?: string; primaryHasVault?: boolean }> => {
     const target = defaultVaultCreatePath();
     let entries: string[] = [];
     let exists = false;
@@ -40,7 +52,42 @@ export function registerVaultIpc(vaultManager: VaultManager): void {
       if (target && fs.existsSync(target)) { exists = true; entries = fs.readdirSync(target); }
     } catch { /* unreadable: treated as non-empty below */ exists = true; entries = ['?']; }
     const hasVault = entries.includes('vault.header');
-    return { path: target, exists, hasVault, hasContent: entries.length > 0 && !hasVault };
+
+    let primaryVaultPath = '';
+    let primaryHasVault = false;
+    try {
+      const prefs = loadPreferences();
+      const savedPrimary = prefs.primaryVaultPath;
+      if (savedPrimary && fs.existsSync(path.join(savedPrimary, 'vault.header'))) {
+        primaryVaultPath = savedPrimary;
+        primaryHasVault = true;
+      } else if (hasVault) {
+        primaryVaultPath = target;
+        primaryHasVault = true;
+      }
+    } catch {}
+
+    return { path: target, exists, hasVault, hasContent: entries.length > 0 && !hasVault, primaryVaultPath, primaryHasVault };
+  });
+
+  ipcMain.handle('vault:get-known-vaults', async (): Promise<Array<{ path: string; isPrimary: boolean }>> => {
+    const out: Array<{ path: string; isPrimary: boolean }> = [];
+    const seen = new Set<string>();
+    const def = defaultVaultCreatePath();
+    const prefs = loadPreferences();
+    const primary = prefs.primaryVaultPath || def;
+    const candidates = [def, ...(prefs.knownVaultPaths || [])].filter(Boolean);
+    for (const dir of candidates) {
+      const key = path.resolve(dir).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        if (fs.existsSync(path.join(dir, 'vault.header'))) {
+          out.push({ path: dir, isPrimary: path.resolve(dir).toLowerCase() === path.resolve(primary).toLowerCase() });
+        }
+      } catch {}
+    }
+    return out;
   });
 
   // 2. Sélection d'un dossier pour création ou ouverture
@@ -98,9 +145,13 @@ export function registerVaultIpc(vaultManager: VaultManager): void {
       throw new Error('Le mot de passe doit comporter au moins 8 caractères.');
     }
 
-    return vaultManager.createVault(params.vaultRoot, params.password, {
+    const res = await vaultManager.createVault(params.vaultRoot, params.password, {
       recoveryKeyRaw: params.withRecoveryKey ? undefined : undefined,
     });
+    const def = defaultVaultCreatePath();
+    const isDefault = Boolean(def && path.resolve(params.vaultRoot).toLowerCase() === path.resolve(def).toLowerCase());
+    rememberVaultLocation(params.vaultRoot, isDefault);
+    return res;
   });
 
   // 6. Ouverture / Déverrouillage d'un coffre
@@ -117,7 +168,7 @@ export function registerVaultIpc(vaultManager: VaultManager): void {
       throw new Error('Mot de passe ou clé de secours obligatoire pour déverrouiller le coffre.');
     }
 
-    return vaultManager.openVault(
+    const res = await vaultManager.openVault(
       params.vaultRoot,
       {
         password: params.password,
@@ -127,6 +178,10 @@ export function registerVaultIpc(vaultManager: VaultManager): void {
         forceBreakStaleLock: params.forceBreakStaleLock,
       }
     );
+    if (res.isOpen) {
+      rememberVaultLocation(params.vaultRoot);
+    }
+    return res;
   });
 
   // 7. Verrouillage du coffre

@@ -17,7 +17,10 @@ import {
 import { loadPreferences, savePreferences } from './profile';
 import { notifyScheduleChanged } from './maintenanceScheduler';
 import { gamingManager } from './gamingManager';
+import { notificationManager } from './notificationManager';
 import os from 'os';
+
+let lastRamPressureAlertAt = 0;
 
 export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: string, body: string, opts?: any) => void) {
   // ── Real Live System Metrics (Differential CPU, Real RAM, StatFS, Real GPU) ──
@@ -26,6 +29,18 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
       const telemetry = await getFullSystemTelemetry();
       const primaryDisk = telemetry.disks.find((d) => d.drive.toUpperCase().startsWith('C')) ||
         telemetry.disks[0] || { usedGB: 0, freeGB: 0 };
+
+      if (telemetry.memory.usedPercent >= 92 && Date.now() - lastRamPressureAlertAt > 10 * 60 * 1000) {
+        lastRamPressureAlertAt = Date.now();
+        notificationManager.emit({
+          category: 'maintenance',
+          severity: 'warning',
+          title: 'Mémoire vive fortement sollicitée',
+          message: `${telemetry.memory.usedPercent} % de RAM utilisée. Un nettoyage rapide ou la fermeture d’applications peut soulager le PC.`,
+          dedupKey: 'perf-high-ram',
+          actionTarget: { tab: 'performance' },
+        });
+      }
 
       return {
         success: true,
@@ -685,5 +700,44 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
   ipcMain.handle('perf:gaming-mode-off', async () => {
     const restoreRes = await gamingManager.restorePreviousState();
     return { success: true, active: false, restored: restoreRes.restored, message: restoreRes.message };
+  });
+
+  ipcMain.handle('perf:get-power-plans', async () => {
+    try {
+      const script = `
+        $lines = powercfg /list
+        $plans = @()
+        foreach ($l in $lines) {
+          if ($l -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\s+\\((.+?)\\)(\\s*\\*)?') {
+            $plans += [PSCustomObject]@{
+              guid = $matches[1].ToLower()
+              name = $matches[2].Trim()
+              active = [bool]$matches[3]
+            }
+          }
+        }
+        $plans | ConvertTo-Json -Compress
+      `;
+      const res = await runPowerShell<any>(script, { asJson: true, timeout: 4000 });
+      const raw = Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []);
+      return { success: true, plans: raw };
+    } catch (e: any) {
+      return { success: false, plans: [], error: e.message };
+    }
+  });
+
+  ipcMain.handle('perf:set-power-plan', async (_, guid: string) => {
+    if (!guid || !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(guid)) {
+      return { success: false, error: 'Identifiant de mode d’alimentation invalide.' };
+    }
+    try {
+      const res = await runPowerShell(`powercfg /setactive ${guid}`, { timeout: 4000 });
+      if (!res.success) {
+        return { success: false, error: res.error || 'Impossible de modifier le mode d’alimentation Windows.' };
+      }
+      return { success: true, guid };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
   });
 }

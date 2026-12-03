@@ -7,19 +7,17 @@ import {
   CheckCircle2,
   RotateCw,
   Search,
-  Layers,
   Database,
   Check,
   Monitor,
   ExternalLink,
   Calendar,
-  ShieldCheck,
-  Sparkles,
+  Clock,
   X,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
-  Lock,
+  Power,
 } from 'lucide-react';
 import { useSystem } from '../../context/SystemContext';
 
@@ -38,22 +36,18 @@ interface HardwareGpu {
 }
 
 interface HardwareInfo {
-  gpuName?: string;
-  gpuDriver?: string;
-  gpuDriverRaw?: string;
-  gpuDriverDate?: string;
-  driverUrl?: string;
+  gpu?: string;
   gpus?: HardwareGpu[];
-  cpuName?: string;
-  cpuCores?: number;
-  cpuThreads?: number;
-  ramGB?: number;
+  driverVersion?: string;
+  gpuUrl?: string;
   motherboard?: string;
   motherboardManufacturer?: string;
-  motherboardProduct?: string;
   biosVersion?: string;
   biosDate?: string;
   biosUrl?: string;
+  cpuName?: string;
+  cpuCores?: number;
+  ramGB?: number;
 }
 
 interface StartupApp {
@@ -61,8 +55,8 @@ interface StartupApp {
   rawName?: string;
   command?: string;
   location?: string;
-  publisher?: string;
-  impact: 'h' | 'm' | 'l' | 'u';
+  publisher: string;
+  impact: string;
   impactLabel?: string;
   enabled: boolean;
 }
@@ -72,7 +66,7 @@ interface CleanItem {
   label: string;
   size: string;
   sizeDisplay?: string;
-  desc?: string;
+  desc: string;
   bytes: number;
   selected: boolean;
   inaccessible?: boolean;
@@ -81,82 +75,93 @@ interface CleanItem {
 
 interface PhysicalDisk {
   diskNumber?: number;
-  model: string;
+  model?: string;
   FriendlyName?: string;
   mediaType: string;
   MediaType?: string;
   busType?: string;
-  partitionStyle?: string;
-  driveLetters?: string;
-  volumeLabel?: string;
-  isSystemDisk?: boolean;
-  health: string;
-  HealthStatus?: string;
-  healthStatusText?: string;
-  status: string;
   sizeGB: number;
   usedGB?: number;
   freeGB?: number;
   usedPercent?: number;
-  volumes?: Array<{
-    drive: string;
-    label: string;
-    fileSystem: string;
-    sizeGB: number;
-    freeGB: number;
-    usedGB: number;
-    usedPct: number;
-    health: string;
-  }>;
+  health: string;
+  status?: string;
+  HealthStatus?: string;
+  healthStatusText?: string;
+  isSystemDisk?: boolean;
+  driveLetters?: string;
+  volumeLabel?: string;
+  partitionStyle?: string;
+  volumes?: Array<{ driveLetter?: string; fileSystem?: string; healthStatus?: string }>;
 }
 
 type Tone = 'ok' | 'warn' | 'bad';
-const TONE_VAR: Record<Tone, string> = { ok: 'var(--ok)', warn: 'var(--warn)', bad: 'var(--bad)' };
-const toneBg = (tone: Tone, pct: number) => `color-mix(in srgb, ${TONE_VAR[tone]} ${pct}%, transparent)`;
+type MaintSubTab = 'nettoyage' | 'automatisation' | 'materiel' | 'demarrage';
 
-/** success / partial result / failure, from a cleanup report. */
-function reportTone(report: any): Tone {
-  if (report?.success && !report?.partial) return 'ok';
-  return (report?.deletedFilesCount > 0 || (report?.categoriesCleaned?.length ?? 0) > 0) ? 'warn' : 'bad';
+const TONE_VAR: Record<Tone, string> = { ok: 'var(--ok)', warn: 'var(--warn)', bad: 'var(--bad)' };
+
+function toneBg(t: Tone, pct: number): string {
+  const rgb = t === 'ok' ? '104, 184, 148' : t === 'warn' ? '214, 173, 104' : '223, 133, 133';
+  return `rgba(${rgb}, ${(pct / 100).toFixed(2)})`;
 }
 
-/** First lettered volume of a physical disk. Never falls back to a default drive. */
+function reportTone(report: any): Tone {
+  if (!report) return 'ok';
+  if (report.success) return 'ok';
+  if (report.deletedFilesCount > 0 || report.partial) return 'warn';
+  return 'bad';
+}
+
 function driveLetterOf(disk: PhysicalDisk): string | null {
-  const first = String(disk.driveLetters || '').split(',')[0].trim();
-  return /^[A-Za-z]:?$/.test(first) ? first[0].toUpperCase() : null;
+  const raw = disk.driveLetters || disk.volumes?.[0]?.driveLetter || '';
+  const m = String(raw).match(/[A-Za-z]/);
+  return m ? `${m[0].toUpperCase()}:` : null;
 }
 
 function Ring({ size, val, label }: { size: number; val: number; label?: React.ReactNode }) {
-  const sw = 9;
-  const r = size / 2 - sw;
-  const c = 2 * Math.PI * r;
-  const offset = c * (1 - Math.min(1, Math.max(0, val)));
+  const clamped = Math.max(0, Math.min(1, val || 0));
+  const r = 42;
+  const circ = 2 * Math.PI * r;
+  const strokeColor = clamped > 0.9 ? 'var(--bad)' : clamped > 0.75 ? 'var(--warn)' : 'var(--a1)';
+
   return (
-    <div className="ring" style={{ width: size, height: size }}>
-      <svg viewBox={`0 0 ${size} ${size}`}>
-        <circle className="bg-c" cx={size / 2} cy={size / 2} r={r} strokeWidth={sw} />
+    <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }}>
+      <svg viewBox="0 0 100 100" style={{ width: '100%', height: '100%', transform: 'rotate(-90deg)' }}>
+        <circle cx="50" cy="50" r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="8" />
         <circle
-          className={`fg-c${val > 0.9 ? ' bad' : val > 0.7 ? ' warn' : ''}`}
-          cx={size / 2}
-          cy={size / 2}
+          cx="50"
+          cy="50"
           r={r}
-          strokeWidth={sw}
-          style={{ stroke: val > 0.9 ? 'var(--bad)' : val > 0.7 ? 'var(--warn)' : 'var(--a1)' }}
-          strokeDasharray={c}
-          strokeDashoffset={offset}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth="8"
+          strokeDasharray={circ}
+          strokeDashoffset={circ * (1 - clamped)}
+          strokeLinecap="round"
+          style={{ transition: 'stroke-dashoffset 0.5s ease' }}
         />
       </svg>
-      <div className="center">{label}</div>
+      <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', textAlign: 'center' }}>
+        {label}
+      </div>
     </div>
   );
 }
 
 export default function PerformanceTab({ gamingActive }: { gamingActive?: boolean }) {
   const { metrics } = useSystem();
+  const [subTab, setSubTab] = useState<MaintSubTab>('nettoyage');
+
   const [cleanItems, setCleanItems] = useState<CleanItem[]>([]);
   const [startupApps, setStartupApps] = useState<StartupApp[]>([]);
   const [physicalDisks, setPhysicalDisks] = useState<PhysicalDisk[]>([]);
-  const [primaryDisk, setPrimaryDisk] = useState<{ total: number; free: number; usedPct: number; model: string; health: string } | null>(null);
+  const [primaryDisk, setPrimaryDisk] = useState<{
+    total: number;
+    free: number;
+    usedPct: number;
+    model: string;
+    health: string;
+  } | null>(null);
 
   const [maintaining, setMaintaining] = useState(false);
   const [cleanProgress, setCleanProgress] = useState(-1);
@@ -175,11 +180,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   const [showMaintLogs, setShowMaintLogs] = useState(false);
   const [lastReport, setLastReport] = useState<any | null>(null);
   const [hardware, setHardware] = useState<HardwareInfo | null>(null);
-
-  // M6 Confirmation Modal before cleanup
   const [showConfirmModal, setShowConfirmModal] = useState(false);
 
-  // M2 Scheduled Maintenance
   const [schedule, setSchedule] = useState({
     enabled: true,
     frequency: 'weekly' as 'daily' | 'weekly' | 'monthly',
@@ -190,7 +192,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   });
   const [nextRunText, setNextRunText] = useState('Calcul en cours…');
 
-  // M3: Live GPU Driver Update States
   const [gpuUpdate, setGpuUpdate] = useState<{
     checking: boolean;
     checked: boolean;
@@ -201,11 +202,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     downloadUrl?: string;
     fileSizeMB?: number;
     error?: string;
-  }>({
-    checking: false,
-    checked: false,
-    updateAvailable: false,
-  });
+  }>({ checking: false, checked: false, updateAvailable: false });
 
   const [gpuDownload, setGpuDownload] = useState<{
     downloading: boolean;
@@ -215,26 +212,21 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     downloaded: boolean;
     filePath?: string;
     error?: string;
-  }>({
-    downloading: false,
-    percent: 0,
-    transferredMB: 0,
-    totalMB: 0,
-    downloaded: false,
-  });
+  }>({ downloading: false, percent: 0, transferredMB: 0, totalMB: 0, downloaded: false });
 
   const [gpuInstalling, setGpuInstalling] = useState(false);
 
-  // Per-Disk Optimization State
   const [showDiskOptModal, setShowDiskOptModal] = useState(false);
   const [selectedDiskForOpt, setSelectedDiskForOpt] = useState<PhysicalDisk | null>(null);
   const [diskJunkScanResult, setDiskJunkScanResult] = useState<any | null>(null);
   const [diskJunkScanning, setDiskJunkScanning] = useState(false);
   const [diskJunkCleaning, setDiskJunkCleaning] = useState(false);
   const [diskJunkNotice, setDiskJunkNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
+
   const diskJunkCleaningRef = useRef(false);
   const maintainingRef = useRef(false);
   const confirmPanelRef = useRef<HTMLDivElement>(null);
+  const maintTerminalRef = useRef<HTMLDivElement>(null);
 
   const cpu = Math.round(metrics?.cpuPercent ?? 0);
   const ram =
@@ -243,8 +235,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       : metrics?.ramTotal && metrics.ramTotal > 0
       ? Math.round((metrics.ramUsed / metrics.ramTotal) * 100)
       : 0;
-
-  const maintTerminalRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (maintTerminalRef.current) {
@@ -264,12 +254,12 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       if (d.message) {
         setCleanMsg(d.message);
         const nowStr = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        setMaintLogs(prev => [...prev.slice(-40), `[${nowStr}] ${d.message}`]);
+        setMaintLogs((prev) => [...prev.slice(-40), `[${nowStr}] ${d.message}`]);
       }
     });
 
     const cleanupGpuProg = api?.on?.('perf:gpu-download-progress', (d: any) => {
-      setGpuDownload(prev => ({
+      setGpuDownload((prev) => ({
         ...prev,
         percent: typeof d.percent === 'number' ? d.percent : prev.percent,
         transferredMB: typeof d.transferredMB === 'number' ? d.transferredMB : prev.transferredMB,
@@ -294,31 +284,33 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   const loadCleanupData = () => {
     if (!api) return;
     setLoadingClean(true);
-    api.getCleanupItems?.().then((items: any[]) => {
-      setLoadingClean(false);
-      if (Array.isArray(items) && items.length > 0) {
-        const mapped: CleanItem[] = items.map(i => ({
-          id: i.id,
-          label: i.label,
-          size: i.sizeDisplay || i.size || '0 Mo',
-          sizeDisplay: i.sizeDisplay || i.size || '0 Mo',
-          desc: i.desc || '',
-          bytes: i.bytes || 0,
-          selected: i.inaccessible ? false : (i.selected !== false),
-          inaccessible: Boolean(i.inaccessible),
-          warning: i.warning,
-        }));
-        setCleanItems(mapped);
-        updateTotal(mapped);
-      } else {
+    api.getCleanupItems?.()
+      .then((items: any[]) => {
+        setLoadingClean(false);
+        if (Array.isArray(items) && items.length > 0) {
+          const mapped: CleanItem[] = items.map((i) => ({
+            id: i.id,
+            label: i.label,
+            size: i.sizeDisplay || i.size || '0 Mo',
+            sizeDisplay: i.sizeDisplay || i.size || '0 Mo',
+            desc: i.desc || '',
+            bytes: i.bytes || 0,
+            selected: i.inaccessible ? false : i.selected !== false,
+            inaccessible: Boolean(i.inaccessible),
+            warning: i.warning,
+          }));
+          setCleanItems(mapped);
+          updateTotal(mapped);
+        } else {
+          setCleanItems([]);
+          setSelectedTotal('0 Mo');
+        }
+      })
+      .catch(() => {
+        setLoadingClean(false);
         setCleanItems([]);
         setSelectedTotal('0 Mo');
-      }
-    }).catch(() => {
-      setLoadingClean(false);
-      setCleanItems([]);
-      setSelectedTotal('0 Mo');
-    });
+      });
   };
 
   const loadStartupData = async () => {
@@ -329,7 +321,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       }
       if (Array.isArray(apps) && apps.length > 0) {
         setStartupApps(
-          apps.map(a => ({
+          apps.map((a) => ({
             name: a.name || a.Name,
             rawName: a.rawName,
             command: a.command || a.Command,
@@ -347,34 +339,38 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   const loadDisksData = () => {
     if (!api) return;
     setLoadingDisks(true);
-    api.getDiskHealth?.().then((res: any) => {
-      setLoadingDisks(false);
-      if (res?.success && Array.isArray(res.disks)) {
-        // L'ordre (Windows, puis lettres croissantes) est fixé côté processus principal.
-        const sorted = [...res.disks];
-        setPhysicalDisks(sorted);
-      }
-    }).catch(() => setLoadingDisks(false));
+    api.getDiskHealth?.()
+      .then((res: any) => {
+        setLoadingDisks(false);
+        if (res?.success && Array.isArray(res.disks)) {
+          setPhysicalDisks([...res.disks]);
+        }
+      })
+      .catch(() => setLoadingDisks(false));
 
-    api.getDiskInfo?.().then((d: any) => {
-      if (d) {
-        setPrimaryDisk({
-          total: d.total,
-          free: d.free,
-          usedPct: d.usedPercent || d.percent || 0,
-          model: d.model || 'Disque Principal (C:)',
-          health: d.health || 'Sain (Contrôleur OK)',
-        });
-      }
-    }).catch(() => {});
+    api.getDiskInfo?.()
+      .then((d: any) => {
+        if (d) {
+          setPrimaryDisk({
+            total: d.total,
+            free: d.free,
+            usedPct: d.usedPercent || d.percent || 0,
+            model: d.model || 'Disque principal (C:)',
+            health: d.health || 'En bonne santé',
+          });
+        }
+      })
+      .catch(() => {});
   };
 
   const loadHardwareData = () => {
-    api?.getHardwareInfo?.().then((res: any) => {
-      if (res?.success && res.hardware) {
-        setHardware(res.hardware);
-      }
-    }).catch(() => {});
+    api?.getHardwareInfo?.()
+      .then((res: any) => {
+        if (res?.success && res.hardware) {
+          setHardware(res.hardware);
+        }
+      })
+      .catch(() => {});
   };
 
   const loadScheduleData = async () => {
@@ -401,7 +397,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const updateTotal = (items: CleanItem[]) => {
-    const bytes = items.filter(i => i.selected && !i.inaccessible).reduce((s, i) => s + i.bytes, 0);
+    const bytes = items.filter((i) => i.selected && !i.inaccessible).reduce((s, i) => s + i.bytes, 0);
     if (bytes === 0) {
       setSelectedTotal('0 Mo');
     } else if (bytes < 1e9) {
@@ -412,7 +408,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const toggleItem = (i: number) => {
-    setCleanItems(prev => {
+    setCleanItems((prev) => {
       const n = prev.map((item, idx) => {
         if (idx === i) {
           if (item.inaccessible) return item;
@@ -426,45 +422,36 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const toggleAllCleanup = (val: boolean) => {
-    setCleanItems(prev => {
-      const n = prev.map(item => (item.inaccessible ? item : { ...item, selected: val }));
+    setCleanItems((prev) => {
+      const n = prev.map((item) => (item.inaccessible ? item : { ...item, selected: val }));
       updateTotal(n);
       return n;
     });
   };
 
-  // M6: Pre-cleanup systematic confirmation gate
   const handleLaunchCleanupClick = () => {
     if (!api || maintaining || maintainingRef.current || diskJunkCleaningRef.current) return;
     if (gamingActive) {
-      setNotice('Maintenance différée : une session de jeu ou haute performance est active.');
+      setNotice('Nettoyage mis en pause pendant votre partie en cours.', 'warn');
       setTimeout(() => setNotice(''), 4000);
       return;
     }
-    const selected = cleanItems.filter(i => i.selected && !i.inaccessible);
+    const selected = cleanItems.filter((i) => i.selected && !i.inaccessible);
     if (selected.length === 0) {
-      setNotice('Veuillez sélectionner au moins une catégorie accessible.');
+      setNotice('Sélectionnez au moins un élément à nettoyer.', 'warn');
       setTimeout(() => setNotice(''), 3000);
       return;
     }
-
-    // Confirmation synthétique systématique avant toute action destructive
     setEmptyBinConfirmed(false);
     setShowConfirmModal(true);
   };
 
-  // M3: GPU Driver Update Handlers
   const handleCheckGpuUpdate = async () => {
-    if (gpuUpdate.checking) return;
-    setGpuUpdate(prev => ({ ...prev, checking: true, error: undefined }));
+    const primaryGpu = hardware?.gpus?.find((g) => g.isPrimary) || hardware?.gpus?.[0];
+    if (!primaryGpu || gpuUpdate.checking) return;
+    setGpuUpdate((prev) => ({ ...prev, checking: true, error: undefined }));
     try {
-      // Pass the primary physical GPU info so the handler can determine the manufacturer and version
-      const primaryGpu = hardware?.gpus?.find((g: any) => !g.isVirtual) || hardware?.gpus?.[0];
-      const res = await api?.checkGpuDriverUpdate?.(primaryGpu || {
-        manufacturer: 'unknown',
-        name: hardware?.gpuName || '',
-        driverVersionDisplay: hardware?.gpuDriver || '',
-      });
+      const res = await api?.checkGpuDriverUpdate?.(primaryGpu);
       if (res?.success) {
         setGpuUpdate({
           checking: false,
@@ -477,25 +464,20 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
           fileSizeMB: res.fileSizeMB,
         });
       } else {
-        setGpuUpdate(prev => ({
-          ...prev,
+        setGpuUpdate({
           checking: false,
           checked: true,
-          error: res?.error || 'Vérification en ligne impossible.',
-        }));
+          updateAvailable: false,
+          error: res?.error || 'Vérification indisponible pour cette carte graphique.',
+        });
       }
     } catch (err: any) {
-      setGpuUpdate(prev => ({
-        ...prev,
-        checking: false,
-        checked: true,
-        error: err.message,
-      }));
+      setGpuUpdate({ checking: false, checked: true, updateAvailable: false, error: err.message });
     }
   };
 
-  const handleDownloadGpuDriver = async () => {
-    if (gpuDownload.downloading) return;
+  const handleDownloadGpuUpdate = async () => {
+    if (!gpuUpdate.downloadUrl || gpuDownload.downloading) return;
     setGpuDownload({
       downloading: true,
       percent: 0,
@@ -509,27 +491,14 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
         version: gpuUpdate.latestVersion || '',
       });
       if (res?.success) {
-        setGpuDownload(prev => ({
-          ...prev,
-          downloading: false,
-          downloaded: true,
-          filePath: res.filePath,
-        }));
-        setNotice('Pilote NVIDIA officiel téléchargé avec succès.');
+        setGpuDownload((prev) => ({ ...prev, downloading: false, downloaded: true, filePath: res.filePath }));
+        setNotice('Pilote NVIDIA téléchargé. Vous pouvez lancer son installation.');
         setTimeout(() => setNotice(''), 5000);
       } else {
-        setGpuDownload(prev => ({
-          ...prev,
-          downloading: false,
-          error: res?.error || 'Échec du téléchargement du pilote.',
-        }));
+        setGpuDownload((prev) => ({ ...prev, downloading: false, error: res?.error || 'Téléchargement impossible.' }));
       }
     } catch (err: any) {
-      setGpuDownload(prev => ({
-        ...prev,
-        downloading: false,
-        error: err.message,
-      }));
+      setGpuDownload((prev) => ({ ...prev, downloading: false, error: err.message }));
     }
   };
 
@@ -537,14 +506,12 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     if (gpuInstalling) return;
     setGpuInstalling(true);
     try {
-      const res = await api?.launchGpuDriverInstaller?.({
-        filePath: gpuDownload.filePath || '',
-      });
+      const res = await api?.launchGpuDriverInstaller?.({ filePath: gpuDownload.filePath || '' });
       if (res?.success) {
-        setNotice('L\'installateur officiel NVIDIA a été lancé. Suivez les instructions à l\'écran.');
+        setNotice("L'installateur NVIDIA s'est ouvert. Suivez les étapes à l'écran.");
         setTimeout(() => setNotice(''), 7000);
       } else {
-        setNotice(res?.error || 'Échec du lancement de l\'installateur.');
+        setNotice(res?.error || "Impossible d'ouvrir l'installateur.");
         setTimeout(() => setNotice(''), 5000);
       }
     } catch (err: any) {
@@ -556,50 +523,51 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const executeCleanup = async () => {
-    // Synchronous guard: two clicks in the same frame must not start two operations.
     if (maintainingRef.current || diskJunkCleaningRef.current) return;
-    // The confirmed list is exactly the executed list. The Recycle Bin needs its own explicit consent.
-    const selectedIds = cleanItems.filter(i => i.selected && !i.inaccessible).map(i => i.id);
+    const selectedIds = cleanItems.filter((i) => i.selected && !i.inaccessible).map((i) => i.id);
     if (selectedIds.length === 0 || (selectedIds.includes('recycleBin') && !emptyBinConfirmed)) return;
+
     maintainingRef.current = true;
     setShowConfirmModal(false);
     setMaintaining(true);
     setCleanProgress(5);
-    setCleanMsg('Initialisation du moteur de maintenance…');
+    setCleanMsg('Préparation du nettoyage…');
     setLastReport(null);
     const nowStr = () => new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    setMaintLogs([`[${nowStr()}] Démarrage de la maintenance système...`]);
+    setMaintLogs([`[${nowStr()}] Démarrage du nettoyage`]);
 
     try {
       const report = await api.runCleanup?.({ items: selectedIds });
       setCleanProgress(100);
       if (report && !report.error && typeof report.deletedFilesCount === 'number') {
-        // A partial report is still a real result: show what was done, what was skipped and why.
         setLastReport(report);
         const freed = report.freedDisplay || '0 Mo';
         const problems: string[] = Array.isArray(report.errors) ? report.errors : [];
         const incomplete = !report.success || report.partial;
-        setCleanMsg(incomplete ? `Maintenance en échec ou partielle — ${freed} comptabilisé(s)` : `Maintenance terminée — ${freed} libéré(s)`);
-        setNotice(`${incomplete ? (reportTone(report) === 'bad' ? 'Maintenance échouée' : 'Maintenance partielle') : 'Maintenance terminée'} : ${report.deletedFilesCount} fichier(s) supprimé(s), ${freed}.`, reportTone(report));
-        setMaintLogs(prev => [
+        setCleanMsg(incomplete ? `Nettoyage partiel — ${freed} libérés` : `Nettoyage terminé — ${freed} libérés`);
+        setNotice(
+          `${incomplete ? (reportTone(report) === 'bad' ? 'Nettoyage bloqué' : 'Nettoyage partiel') : 'Nettoyage terminé'} : ${report.deletedFilesCount} fichier(s) supprimé(s), ${freed}.`,
+          reportTone(report)
+        );
+        setMaintLogs((prev) => [
           ...prev,
-          `[${nowStr()}] [${incomplete ? 'PARTIEL' : 'OK'}] ${report.deletedFilesCount} fichier(s) supprimé(s) (${freed}).`,
-          `[${nowStr()}] Éléments ignorés ou verrouillés : ${report.skippedFilesCount || 0}.`,
-          ...problems.map(p => `[${nowStr()}] [AVERTISSEMENT] ${p}`),
+          `[${nowStr()}] [${incomplete ? 'PARTIEL' : 'OK'}] ${report.deletedFilesCount} fichier(s) nettoyé(s) (${freed}).`,
+          `[${nowStr()}] Éléments ignorés (en cours d'utilisation) : ${report.skippedFilesCount || 0}.`,
+          ...problems.map((p) => `[${nowStr()}] [INFO] ${p}`),
         ]);
         loadCleanupData();
         loadDisksData();
       } else {
-        const message = report?.error || 'La maintenance n’a produit aucun rapport.';
+        const message = report?.error || 'Aucun fichier n’a pu être nettoyé.';
         setCleanMsg(message);
         setLastReport(null);
-        setMaintLogs(prev => [...prev, `[${nowStr()}] [ERREUR] ${message}`]);
-        setNotice(message);
+        setMaintLogs((prev) => [...prev, `[${nowStr()}] [ERREUR] ${message}`]);
+        setNotice(message, 'bad');
       }
     } catch (err: any) {
       setCleanMsg(`Erreur : ${err.message}`);
-      setMaintLogs(prev => [...prev, `[${nowStr()}] [ERREUR] ${err.message}`]);
-      setNotice(`Erreur : ${err.message}`);
+      setMaintLogs((prev) => [...prev, `[${nowStr()}] [ERREUR] ${err.message}`]);
+      setNotice(`Erreur : ${err.message}`, 'bad');
     } finally {
       maintainingRef.current = false;
       setMaintaining(false);
@@ -616,7 +584,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     const letter = driveLetterOf(disk);
     if (!letter) {
       setDiskJunkScanning(false);
-      setDiskJunkNotice({ tone: 'error', text: 'Ce disque n’expose aucune lettre de lecteur : aucune analyse ni nettoyage n’est possible.' });
+      setDiskJunkNotice({ tone: 'error', text: "Ce lecteur n'a pas de lettre attribuée sous Windows." });
       return;
     }
     setDiskJunkScanning(true);
@@ -624,7 +592,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       const res = await api?.scanDiskJunk?.(letter);
       setDiskJunkScanResult(res);
     } catch {
-      setDiskJunkNotice({ tone: 'error', text: 'Erreur lors de l\'analyse du volume.' });
+      setDiskJunkNotice({ tone: 'error', text: "Impossible d'analyser ce disque." });
     } finally {
       setDiskJunkScanning(false);
     }
@@ -640,11 +608,11 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     try {
       const res = await api?.cleanDiskJunk?.(letter, { emptyRecycleBin: diskEmptyBin });
       if (res?.success) {
-        setDiskJunkNotice({ tone: 'ok', text: res.message || 'Nettoyage terminé.' });
+        setDiskJunkNotice({ tone: 'ok', text: res.message || 'Espace disque libéré.' });
       } else if (res?.partial || res?.deletedFilesCount > 0) {
         setDiskJunkNotice({ tone: 'warn', text: `${res.message || 'Nettoyage partiel.'} ${(res.errors || []).join(' ')}`.trim() });
       } else {
-        setDiskJunkNotice({ tone: 'error', text: res?.error || (res?.errors || []).join(' ') || 'Erreur lors du nettoyage du volume.' });
+        setDiskJunkNotice({ tone: 'error', text: res?.error || 'Aucun fichier supprimé sur ce volume.' });
       }
       loadDisksData();
       const rescan = await api?.scanDiskJunk?.(letter);
@@ -659,7 +627,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
 
   const toggleStartup = async (i: number, val: boolean) => {
     const app = startupApps[i];
-    setStartupApps(prev => prev.map((a, idx) => (idx === i ? { ...a, enabled: val } : a)));
+    setStartupApps((prev) => prev.map((a, idx) => (idx === i ? { ...a, enabled: val } : a)));
     try {
       const res = await api?.setStartupApp?.({
         name: app.name,
@@ -669,34 +637,34 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
         enabled: val,
       });
       if (res && !res.success) {
-        // Rétablir la valeur en cas d'erreur (ex: droits HKLM) et avertir l'utilisateur
-        setStartupApps(prev => prev.map((a, idx) => (idx === i ? { ...a, enabled: !val } : a)));
-        setNotice(res.error || 'Impossible de modifier ce programme au démarrage (droits administrateur requis).');
+        setStartupApps((prev) => prev.map((a, idx) => (idx === i ? { ...a, enabled: !val } : a)));
+        setNotice(res.error || 'Modification refusée pour ce programme.', 'bad');
         setTimeout(() => setNotice(''), 5000);
       }
     } catch (err: any) {
-      setStartupApps(prev => prev.map((a, idx) => (idx === i ? { ...a, enabled: !val } : a)));
-      setNotice(`Erreur : ${err.message}`);
+      setStartupApps((prev) => prev.map((a, idx) => (idx === i ? { ...a, enabled: !val } : a)));
+      setNotice(`Erreur : ${err.message}`, 'bad');
       setTimeout(() => setNotice(''), 5000);
     }
   };
 
   const filteredApps = startupApps.filter(
-    a =>
+    (a) =>
       a.name.toLowerCase().includes(startupSearch.toLowerCase()) ||
       (a.publisher && a.publisher.toLowerCase().includes(startupSearch.toLowerCase()))
   );
 
-  const selectedCount = cleanItems.filter(i => i.selected && !i.inaccessible).length;
+  const selectedCount = cleanItems.filter((i) => i.selected && !i.inaccessible).length;
+  const activeStartupCount = startupApps.filter((a) => a.enabled).length;
 
   return (
     <div className="page-scroll">
       <div className="page" style={{ paddingBottom: 40 }}>
-        {/* Header */}
-        <div className="page-header" style={{ marginBottom: 20 }}>
+        {/* En-tête */}
+        <div className="page-header" style={{ marginBottom: 18 }}>
           <div>
             <h1>Maintenance & Matériel</h1>
-            <p className="sub">Nettoyage exact de l'espace disque, santé matérielle S.M.A.R.T. et composants officiels.</p>
+            <p className="sub">Libérez de l’espace disque, automatisez l’entretien et vérifiez la santé de vos composants.</p>
           </div>
           {notice && (
             <div
@@ -704,11 +672,11 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 display: 'flex',
                 alignItems: 'center',
                 gap: 8,
-                background: toneBg(noticeState.tone, 12),
-                border: `1px solid ${toneBg(noticeState.tone, 35)}`,
+                background: toneBg(noticeState.tone, 14),
+                border: `1px solid ${toneBg(noticeState.tone, 38)}`,
                 color: TONE_VAR[noticeState.tone],
-                borderRadius: 8,
-                padding: '6px 14px',
+                borderRadius: 'var(--r-sm)',
+                padding: '7px 14px',
                 fontSize: 12,
                 fontWeight: 600,
               }}
@@ -719,299 +687,607 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
           )}
         </div>
 
-        {/* ── M1: Main Maintenance Hero Grid (Bi-column in spirit of Security) ── */}
-        <div className="grid g12" style={{ marginBottom: 24, gap: 16 }}>
-          {/* Left Column: Gauge & Main Launch Action */}
-          <div
-            className="card card-p-lg card-hero"
-            style={{
-              textAlign: 'center',
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              padding: 24,
-            }}
-          >
-            <div>
-              <div className="lbl" style={{ margin: '0 0 14px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, fontSize: 12.5 }}>
-                <Zap size={15} style={{ color: 'var(--a1)' }} />
-                <span>Statut du Nettoyage</span>
+        {/* Synthèse matérielle rapide */}
+        <div className="grid g3" style={{ gap: 14, marginBottom: 20 }}>
+          {[
+            {
+              label: 'Processeur',
+              val: cpu / 100,
+              display: `${cpu}%`,
+              sub: `${hardware?.cpuCores || metrics?.cpuCores || '—'} cœurs · ${(hardware?.cpuName || 'CPU Windows').split('@')[0].trim()}`,
+            },
+            {
+              label: 'Mémoire vive (RAM)',
+              val: ram / 100,
+              display: `${ram}%`,
+              sub: (() => {
+                const usedGB = metrics?.ramUsed ?? 0;
+                const totalGB = metrics?.ramTotal || hardware?.ramGB || 0;
+                if (totalGB <= 0) return 'Mesure en cours…';
+                return usedGB > 0 ? `${usedGB.toFixed(1)} / ${totalGB.toFixed(1)} Go utilisés` : `${totalGB.toFixed(1)} Go installés`;
+              })(),
+            },
+            {
+              label: 'Disque principal (C:)',
+              val: (primaryDisk?.usedPct || 0) / 100,
+              display: `${Math.round(primaryDisk?.usedPct || 0)}%`,
+              sub: primaryDisk ? `${(primaryDisk.free / 1e9).toFixed(0)} Go disponibles` : 'Lecture du disque…',
+            },
+          ].map(({ label, val, display, sub }) => (
+            <div key={label} className="card card-hov" style={{ display: 'flex', alignItems: 'center', gap: 16, padding: '16px 18px' }}>
+              <Ring size={78} val={val} label={<div className="md" style={{ fontSize: 16 }}>{display}</div>} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="lbl" style={{ margin: '0 0 3px 0', fontSize: 10.5 }}>{label}</div>
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--fg-1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {sub}
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  <span className={`chip ${val > 0.9 ? 'bad' : val > 0.75 ? 'warn' : 'ok'}`} style={{ fontSize: 10 }}>
+                    {val > 0.9 ? 'Charge élevée' : val > 0.75 ? 'Sollicité' : 'Optimal'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Navigation claire par sous-sections */}
+        <div className="card" style={{ padding: 6, marginBottom: 18, display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+          {(
+            [
+              { id: 'nettoyage', label: 'Nettoyage disque', Icon: Zap },
+              { id: 'automatisation', label: 'Automatisation', Icon: Calendar },
+              { id: 'materiel', label: `Matériel & Disques (${physicalDisks.length})`, Icon: HardDrive },
+              { id: 'demarrage', label: `Démarrage Windows (${activeStartupCount})`, Icon: Power },
+            ] as const
+          ).map(({ id, label, Icon }) => {
+            const active = subTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSubTab(id)}
+                className={`btn btn-sm ${active ? 'btn-primary' : 'btn-ghost'}`}
+                style={{ border: active ? undefined : '1px solid transparent' }}
+              >
+                <Icon size={14} />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* ── TAB 1 : NETTOYAGE DISQUE ── */}
+        {subTab === 'nettoyage' && (
+          <div className="grid g12" style={{ gap: 16 }}>
+            <div
+              className="card card-p-lg card-hero"
+              style={{
+                textAlign: 'center',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                padding: 24,
+              }}
+            >
+              <div>
+                <div className="lbl" style={{ margin: '0 0 14px', justifyContent: 'center', fontSize: 12.5 }}>
+                  <Zap size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Espace récupérable</span>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 16 }}>
+                  <div className={maintaining ? 'ring scanning' : 'ring'} style={{ width: 185, height: 185 }}>
+                    <svg className="ring-gauge-svg" viewBox="0 0 200 200">
+                      <circle className="bg-c" cx="100" cy="100" r="85" strokeWidth="11" />
+                      <circle
+                        className="fg-c"
+                        cx="100"
+                        cy="100"
+                        r="85"
+                        strokeWidth="11"
+                        stroke="var(--a1)"
+                        strokeDasharray={2 * Math.PI * 85}
+                        strokeDashoffset={
+                          maintaining
+                            ? 2 * Math.PI * 85 * (1 - Math.max(0.1, cleanProgress / 100))
+                            : lastReport
+                            ? 0
+                            : 2 * Math.PI * 85 * 0.15
+                        }
+                        style={{ transition: 'stroke-dashoffset 0.3s ease' }}
+                      />
+                    </svg>
+                    <div className="center">
+                      {maintaining ? (
+                        <div>
+                          <RotateCw size={30} className="spin" style={{ color: 'var(--a1)', margin: '0 auto 4px' }} />
+                          <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--a1)' }}>{Math.max(5, cleanProgress)}%</div>
+                        </div>
+                      ) : lastReport ? (
+                        <div>
+                          {reportTone(lastReport) === 'ok' ? (
+                            <CheckCircle2 size={34} style={{ color: 'var(--ok)', margin: '0 auto 4px' }} />
+                          ) : (
+                            <AlertTriangle size={34} style={{ color: TONE_VAR[reportTone(lastReport)], margin: '0 auto 4px' }} />
+                          )}
+                          <div style={{ fontSize: 15, fontWeight: 800, color: TONE_VAR[reportTone(lastReport)] }}>{lastReport.freedDisplay}</div>
+                          <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>libérés</div>
+                        </div>
+                      ) : (
+                        <div>
+                          <Zap size={30} style={{ color: 'var(--a1)', margin: '0 auto 6px' }} />
+                          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--fg-1)' }}>{selectedTotal}</div>
+                          <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>à nettoyer</div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 12, color: maintaining ? 'var(--a1)' : 'var(--muted)', fontWeight: 600 }}>
+                  {maintaining ? cleanMsg || 'Nettoyage en cours…' : `${selectedCount} catégorie(s) sélectionnée(s)`}
+                </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 16 }}>
-                <div className={maintaining ? 'ring scanning' : 'ring'} style={{ width: 190, height: 190 }}>
-                  <svg className="ring-gauge-svg" viewBox="0 0 200 200">
-                    <defs>
-                      <linearGradient id="maintGrad" x1="0" y1="0" x2="1" y2="1">
-                        <stop offset="0%" stopColor="var(--a1)" />
-                        <stop offset="100%" stopColor="var(--a1)" />
-                      </linearGradient>
-                    </defs>
-                    <circle className="bg-c" cx="100" cy="100" r="85" strokeWidth="11" />
-                    <circle
-                      className="fg-c"
-                      cx="100"
-                      cy="100"
-                      r="85"
-                      strokeWidth="11"
-                      stroke="url(#maintGrad)"
-                      strokeDasharray={2 * Math.PI * 85}
-                      strokeDashoffset={
-                        maintaining
-                          ? 2 * Math.PI * 85 * (1 - Math.max(0.1, cleanProgress / 100))
-                          : lastReport
-                          ? 0
-                          : 2 * Math.PI * 85 * 0.15
-                      }
-                      style={{ transition: 'stroke-dashoffset 0.3s ease' }}
-                    />
-                  </svg>
-                  <div className="center">
-                    {maintaining ? (
-                      <div>
-                        <RotateCw size={32} className="spin" style={{ color: 'var(--a1)', margin: '0 auto 4px' }} />
-                        <div style={{ fontSize: 24, fontWeight: 800, color: 'var(--a1)' }}>{Math.max(5, cleanProgress)}%</div>
-                      </div>
-                    ) : lastReport ? (
-                      <div>
-                        {reportTone(lastReport) === 'ok'
-                          ? <CheckCircle2 size={36} style={{ color: 'var(--ok)', margin: '0 auto 4px' }} />
-                          : <AlertTriangle size={36} style={{ color: TONE_VAR[reportTone(lastReport)], margin: '0 auto 4px' }} />}
-                        <div style={{ fontSize: 15, fontWeight: 800, color: TONE_VAR[reportTone(lastReport)] }}>{lastReport.freedDisplay}</div>
-                        <div style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>{reportTone(lastReport) === 'ok' ? 'Libéré(s)' : 'Résultat partiel'}</div>
-                      </div>
-                    ) : (
-                      <div>
-                        <Zap size={34} style={{ color: 'var(--a1)', margin: '0 auto 4px' }} />
-                        <div style={{ fontSize: 19, fontWeight: 800, color: 'var(--text)' }}>{selectedTotal}</div>
-                        <div style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>Récupérable(s)</div>
+              <div style={{ width: '100%', marginTop: 18 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleLaunchCleanupClick}
+                  disabled={maintaining || showConfirmModal || selectedCount === 0}
+                  style={{ width: '100%', justifyContent: 'center', padding: '12px 18px' }}
+                >
+                  {maintaining ? (
+                    <>
+                      <span className="spinner spinner-sm" />
+                      <span>Nettoyage en cours…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Zap size={15} />
+                      <span>Nettoyer maintenant ({selectedTotal})</span>
+                    </>
+                  )}
+                </button>
+                <p style={{ fontSize: 11, color: 'var(--muted)', margin: '10px 0 0', lineHeight: 1.45 }}>
+                  Vos documents personnels, photos et jeux ne sont jamais touchés.
+                </p>
+
+                {showConfirmModal && !maintaining && (
+                  <div
+                    ref={confirmPanelRef}
+                    role="alertdialog"
+                    aria-label="Confirmation du nettoyage"
+                    style={{
+                      marginTop: 14,
+                      textAlign: 'left',
+                      borderRadius: 'var(--r-md)',
+                      border: '1px solid rgba(var(--a1r), 0.35)',
+                      background: 'rgba(var(--a1r), 0.06)',
+                      padding: '14px 16px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, color: 'var(--a1)', fontWeight: 700, fontSize: 13 }}>
+                      <CheckCircle2 size={15} />
+                      <span>Confirmer le nettoyage ?</span>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginBottom: 10 }}>
+                      {cleanItems.filter((i) => i.selected && !i.inaccessible).map((item) => (
+                        <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5 }}>
+                          <span style={{ color: 'var(--fg-2)' }}>{item.label}</span>
+                          <b style={{ color: 'var(--a1)', whiteSpace: 'nowrap' }}>{item.sizeDisplay || item.size}</b>
+                        </div>
+                      ))}
+                    </div>
+                    {cleanItems.some((i) => i.selected && i.id === 'recycleBin') && (
+                      <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(223,133,133,0.08)', border: '1px solid rgba(223,133,133,0.3)', color: 'var(--bad)' }}>
+                        <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
+                          <input type="checkbox" checked={emptyBinConfirmed} onChange={(e) => setEmptyBinConfirmed(e.target.checked)} style={{ marginTop: 2 }} />
+                          <span><b>Vider la Corbeille Windows</b> : les fichiers supprimés ne pourront pas être récupérés. Cochez pour confirmer.</span>
+                        </label>
                       </div>
                     )}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ fontSize: 11.5, color: maintaining ? 'var(--a1)' : lastReport ? TONE_VAR[reportTone(lastReport)] : 'var(--muted)', fontWeight: 600, minHeight: 20 }}>
-                {maintaining
-                  ? cleanMsg || 'Purge des fichiers résiduels…'
-                  : lastReport
-                  ? `${{ ok: 'Dernier nettoyage', warn: 'Dernier nettoyage partiel', bad: 'Dernier nettoyage échoué' }[reportTone(lastReport)]} : ${lastReport.freedDisplay} comptabilisés`
-                  : `${selectedCount} catégorie(s) sélectionnée(s)`}
-              </div>
-            </div>
-
-            <div style={{ width: '100%', marginTop: 18 }}>
-              <button
-                type="button"
-                className="btn"
-                onClick={handleLaunchCleanupClick}
-                disabled={maintaining || showConfirmModal || selectedCount === 0}
-                style={{
-                  width: '100%',
-                  padding: '12px 18px',
-                  fontSize: 13,
-                  fontWeight: 700,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 8,
-                }}
-              >
-                {maintaining ? (
-                  <>
-                    <span className="spinner spinner-sm" />
-                    <span>Nettoyage en cours…</span>
-                  </>
-                ) : (
-                  <>
-                    <Zap size={15} />
-                    <span>Lancer la maintenance ({selectedTotal})</span>
-                  </>
-                )}
-              </button>
-
-              <p style={{ fontSize: 10.5, color: 'var(--muted)', margin: '10px 0 0', lineHeight: 1.4 }}>
-                Purge ciblée et sécurisée : vos fichiers personnels, documents et configurations de jeux restent intacts.
-              </p>
-
-              {/* Confirmation intégrée, juste sous l'action qui l'a ouverte */}
-              {showConfirmModal && !maintaining && (
-                <div
-                  ref={confirmPanelRef}
-                  role="alertdialog"
-                  aria-label="Confirmation du nettoyage"
-                  style={{
-                    marginTop: 14,
-                    textAlign: 'left',
-                    borderRadius: 10,
-                    border: '1px solid rgba(234, 179, 8, 0.3)',
-                    background: 'rgba(234, 179, 8, 0.05)',
-                    padding: '14px 16px',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, color: '#facc15', fontWeight: 700, fontSize: 13 }}>
-                    <AlertTriangle size={16} />
-                    <span>Confirmer le nettoyage ?</span>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginBottom: 10 }}>
-                    {cleanItems.filter(i => i.selected && !i.inaccessible).map(item => (
-                      <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5 }}>
-                        <span style={{ color: 'var(--text)', minWidth: 0 }}>{item.label}</span>
-                        <b style={{ color: 'var(--a1)', whiteSpace: 'nowrap' }}>{item.sizeDisplay || item.size}</b>
+                    {cleanItems.some((i) => i.selected && i.id === 'dxCache') && (
+                      <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(var(--a1r), 0.08)', border: '1px solid rgba(var(--a1r), 0.25)', color: 'var(--fg-2)' }}>
+                        <b>Cache graphique DirectX :</b> le premier lancement de certains jeux après nettoyage peut prendre quelques secondes de plus.
                       </div>
-                    ))}
-                  </div>
-                  {cleanItems.some(i => i.selected && i.id === 'recycleBin') && (
-                    <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.25)', color: '#fca5a5' }}>
-                      <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={emptyBinConfirmed} onChange={e => setEmptyBinConfirmed(e.target.checked)} style={{ marginTop: 2 }} />
-                        <span><b>Vider la Corbeille Windows</b> : tout son contenu sera supprimé définitivement et ne pourra pas être récupéré. Cochez pour confirmer.</span>
-                      </label>
+                    )}
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowConfirmModal(false)} style={{ flex: 1, justifyContent: 'center' }}>
+                        Annuler
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={executeCleanup}
+                        disabled={maintaining || (cleanItems.some((i) => i.selected && !i.inaccessible && i.id === 'recycleBin') && !emptyBinConfirmed)}
+                        style={{ flex: 2, justifyContent: 'center' }}
+                      >
+                        Confirmer ({selectedTotal})
+                      </button>
                     </div>
-                  )}
-                  {cleanItems.some(i => i.selected && i.id === 'dxCache') && (
-                    <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(var(--a1r), 0.08)', border: '1px solid rgba(var(--a1r), 0.25)', color: '#7dd3fc' }}>
-                      <b>Shaders DirectX :</b> le premier lancement de certains jeux peut être plus lent.
-                    </div>
-                  )}
-                  <p style={{ margin: '0 0 10px', fontSize: 10.5, color: 'var(--muted)', lineHeight: 1.4 }}>
-                    Les liens symboliques ne sont pas suivis. Les fichiers utilisés par un programme sont ignorés et comptés dans le rapport.
-                  </p>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="button" className="btn-ghost" onClick={() => setShowConfirmModal(false)} style={{ flex: 1, padding: '8px 12px', fontSize: 12 }}>
-                      Annuler
-                    </button>
-                    <button type="button" className="btn" onClick={executeCleanup} disabled={maintaining || (cleanItems.some(i => i.selected && !i.inaccessible && i.id === 'recycleBin') && !emptyBinConfirmed)} style={{ flex: 2, padding: '8px 12px', fontSize: 12, fontWeight: 700 }}>
-                      Confirmer ({selectedTotal})
-                    </button>
                   </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Right Column: Category Checklist & Real-Time Progress / Honest Report */}
-          <div
-            className="card card-p-lg"
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'space-between',
-              padding: 22,
-            }}
-          >
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
-                <div>
-                  <b style={{ fontSize: 13.5, color: 'var(--text)' }}>Catégories de stockage ciblées</b>
-                  <p style={{ margin: '2px 0 0', fontSize: 11, color: 'var(--muted)' }}>
-                    Volumes calculés sur le système hôte, sans estimations arbitraires.
-                  </p>
-                </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => toggleAllCleanup(true)}
-                    disabled={maintaining}
-                    style={{ fontSize: 10.5, padding: '3px 8px', borderRadius: 4 }}
-                  >
-                    Tout cocher
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => toggleAllCleanup(false)}
-                    disabled={maintaining}
-                    style={{ fontSize: 10.5, padding: '3px 8px', borderRadius: 4 }}
-                  >
-                    Tout décocher
-                  </button>
-                </div>
+                )}
               </div>
+            </div>
 
-              {/* Checklist */}
-              {loadingClean ? (
-                <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
-                  <span className="spinner spinner-sm" style={{ marginRight: 8 }} />
-                  Analyse des répertoires système en cours…
+            <div className="card card-p-lg" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: 22 }}>
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                  <div>
+                    <div className="lbl" style={{ margin: 0, fontSize: 13 }}>Éléments à nettoyer</div>
+                    <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Cochez ce que vous souhaitez supprimer pour gagner de la place</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllCleanup(true)} disabled={loadingClean || maintaining}>
+                      Tout cocher
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllCleanup(false)} disabled={loadingClean || maintaining}>
+                      Tout décocher
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={loadCleanupData} disabled={loadingClean || maintaining}>
+                      Actualiser
+                    </button>
+                  </div>
                 </div>
-              ) : cleanItems.length === 0 ? (
-                <div style={{ padding: '20px 0', textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
-                  Aucune catégorie de nettoyage détectée.
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 290, overflowY: 'auto' }} className="custom-scroll">
-                  {cleanItems.map((item, idx) => {
-                    const isLocked = item.inaccessible;
-                    return (
+
+                {loadingClean ? (
+                  <div className="state-loading">
+                    <span className="spinner" /> Analyse de l’espace récupérable…
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {cleanItems.map((item, i) => (
                       <div
                         key={item.id}
-                        onClick={() => !isLocked && !maintaining && toggleItem(idx)}
+                        onClick={() => toggleItem(i)}
                         style={{
-                          padding: '8px 12px',
-                          borderRadius: 7,
-                          background: item.selected ? 'rgba(var(--a1r), 0.05)' : 'rgba(255,255,255,0.015)',
-                          border: item.selected ? '1px solid rgba(var(--a1r), 0.28)' : '1px solid rgba(255,255,255,0.04)',
-                          cursor: isLocked || maintaining ? 'not-allowed' : 'pointer',
+                          padding: '11px 14px',
+                          borderRadius: 'var(--r-sm)',
+                          border: item.selected ? '1px solid rgba(var(--a1r), 0.38)' : '1px solid var(--line)',
+                          background: item.selected ? 'rgba(var(--a1r), 0.07)' : 'rgba(255,255,255,0.02)',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          gap: 10,
-                          opacity: isLocked ? 0.65 : 1,
-                          transition: 'all 0.15s ease',
+                          gap: 12,
+                          cursor: item.inaccessible ? 'not-allowed' : 'pointer',
+                          opacity: item.inaccessible ? 0.5 : 1,
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                           <div
                             style={{
-                              width: 17,
-                              height: 17,
-                              borderRadius: 4,
+                              width: 18,
+                              height: 18,
+                              borderRadius: 5,
+                              border: item.selected ? '1px solid var(--a1)' : '1px solid var(--line)',
                               background: item.selected ? 'var(--a1)' : 'transparent',
-                              border: `1.5px solid ${item.selected ? 'var(--a1)' : 'rgba(255,255,255,0.25)'}`,
+                              color: '#0b0f17',
                               display: 'grid',
                               placeItems: 'center',
-                              color: 'var(--bg)',
                               flexShrink: 0,
                             }}
                           >
                             {item.selected && <Check size={12} strokeWidth={3} />}
-                            {isLocked && <Lock size={10} style={{ color: 'var(--muted)' }} />}
                           </div>
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              <b style={{ fontSize: 12, color: item.selected ? '#fff' : 'var(--text)' }}>{item.label}</b>
-                              {isLocked && (
-                                <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(234, 179, 8, 0.15)', color: '#facc15', border: '1px solid rgba(234, 179, 8, 0.3)' }}>
-                                  Admin requis
-                                </span>
-                              )}
-                              {item.warning && !isLocked && (
-                                <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(var(--a1r), 0.12)', color: '#7dd3fc' }}>
-                                  Optionnel
-                                </span>
-                              )}
-                            </div>
-                            {item.desc && (
-                              <p style={{ margin: '2px 0 0', fontSize: 10.5, color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                {item.desc}
-                              </p>
-                            )}
+                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--fg-1)' }}>{item.label}</div>
+                            <div style={{ fontSize: 11, color: 'var(--muted)' }}>{item.desc}</div>
                           </div>
                         </div>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 700,
-                            color: isLocked ? 'var(--muted)' : item.selected ? 'var(--a1)' : 'var(--muted)',
-                            whiteSpace: 'nowrap',
-                            flexShrink: 0,
-                          }}
-                        >
+                        <span className="chip" style={{ flexShrink: 0, color: item.selected ? 'var(--a1)' : 'var(--muted)' }}>
                           {item.sizeDisplay || item.size}
                         </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ marginTop: 14 }}>
+                {maintaining && (
+                  <div style={{ background: 'rgba(0,0,0,0.22)', border: '1px solid var(--line)', borderRadius: 8, padding: 12, marginBottom: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
+                      <span style={{ color: 'var(--a1)', fontWeight: 600 }}>{cleanMsg || 'Nettoyage en cours…'}</span>
+                      <span style={{ fontWeight: 700 }}>{cleanProgress}%</span>
+                    </div>
+                    <div className="bar" style={{ height: 6 }}>
+                      <i style={{ width: `${Math.max(5, cleanProgress)}%`, background: 'var(--a1)' }} />
+                    </div>
+                  </div>
+                )}
+
+                {lastReport && (() => {
+                  const tone = reportTone(lastReport);
+                  const accent = TONE_VAR[tone];
+                  return (
+                    <div
+                      role="status"
+                      style={{
+                        background: toneBg(tone, 8),
+                        border: `1px solid ${toneBg(tone, 34)}`,
+                        borderRadius: 8,
+                        padding: 12,
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, fontSize: 12 }}>
+                        <b style={{ color: accent }}>
+                          {tone === 'ok' ? 'Nettoyage réussi' : tone === 'warn' ? 'Nettoyage partiel' : 'Nettoyage bloqué'} — {lastReport.freedDisplay} libérés
+                        </b>
+                        <span style={{ color: 'var(--muted)' }}>
+                          {lastReport.deletedFilesCount} fichier(s) supprimé(s) · {lastReport.skippedFilesCount || 0} ignoré(s)
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {maintLogs.length > 0 && (
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => setShowMaintLogs(!showMaintLogs)}
+                    >
+                      <span>{showMaintLogs ? 'Masquer les détails' : `Voir les détails (${maintLogs.length})`}</span>
+                      {showMaintLogs ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                    {showMaintLogs && (
+                      <div
+                        className="custom-scroll"
+                        ref={maintTerminalRef}
+                        style={{
+                          marginTop: 8,
+                          maxHeight: 110,
+                          overflowY: 'auto',
+                          background: 'var(--bg)',
+                          border: '1px solid var(--line)',
+                          borderRadius: 6,
+                          padding: '8px 12px',
+                          fontSize: 11,
+                          fontFamily: 'ui-monospace, monospace',
+                          color: 'var(--muted)',
+                        }}
+                      >
+                        {maintLogs.map((log, idx) => (
+                          <div key={idx} style={{ color: log.includes('[OK]') ? 'var(--ok)' : log.includes('[ERREUR]') ? 'var(--bad)' : 'var(--muted)' }}>
+                            {log}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ── TAB 2 : AUTOMATISATION (alignée sur Planification Sécurité) ── */}
+        {subTab === 'automatisation' && (
+          <div className="card card-p-lg" style={{ padding: 22 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 18 }}>
+              <div>
+                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                  <Calendar size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Nettoyage automatique</span>
+                </div>
+                <p className="sub" style={{ marginTop: 4 }}>
+                  Vanguard nettoie les fichiers temporaires automatiquement pour garder votre PC rapide et léger sans y penser.
+                </p>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span className={`chip ${schedule.enabled ? 'ok' : ''}`}>
+                  {schedule.enabled ? 'Activée' : 'Désactivée'}
+                </span>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={schedule.enabled}
+                    onChange={(e) => handleUpdateSchedule({ enabled: e.target.checked })}
+                  />
+                  <span className="toggle-track" />
+                  <span className="toggle-thumb" />
+                </label>
+              </div>
+            </div>
+
+            <div className="list" style={{ opacity: schedule.enabled ? 1 : 0.55 }}>
+              <div className="row" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+                <div className="rt">
+                  <b>Fréquence du nettoyage</b>
+                  <small>Une fois par semaine suffit largement pour la plupart des PC.</small>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {(
+                    [
+                      ['daily', 'Tous les jours'],
+                      ['weekly', 'Toutes les semaines (Recommandé)'],
+                      ['monthly', 'Tous les mois'],
+                    ] as const
+                  ).map(([freqKey, label]) => (
+                    <button
+                      key={freqKey}
+                      type="button"
+                      disabled={!schedule.enabled}
+                      onClick={() => handleUpdateSchedule({ frequency: freqKey })}
+                      className={`btn btn-xs ${schedule.frequency === freqKey ? 'btn-primary' : 'btn-ghost'}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="row" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+                <div className="rt">
+                  <b>Jour et heure d’exécution</b>
+                  <small>Choisissez un moment où vous n’utilisez pas votre ordinateur (ou en pause).</small>
+                </div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                  {schedule.frequency === 'weekly' && (
+                    <select
+                      className="input"
+                      value={schedule.dayOfWeek}
+                      disabled={!schedule.enabled}
+                      onChange={(e) => handleUpdateSchedule({ dayOfWeek: parseInt(e.target.value, 10) })}
+                      style={{ width: 135, height: 34 }}
+                    >
+                      <option value={1}>Lundi</option>
+                      <option value={2}>Mardi</option>
+                      <option value={3}>Mercredi</option>
+                      <option value={4}>Jeudi</option>
+                      <option value={5}>Vendredi</option>
+                      <option value={6}>Samedi</option>
+                      <option value={0}>Dimanche</option>
+                    </select>
+                  )}
+                  <input
+                    className="input"
+                    type="time"
+                    value={schedule.time}
+                    disabled={!schedule.enabled}
+                    onChange={(e) => handleUpdateSchedule({ time: e.target.value })}
+                    style={{ width: 115, height: 34 }}
+                  />
+                </div>
+              </div>
+
+              <div className="row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                <div className="rt">
+                  <b>Vider aussi la Corbeille lors du passage automatique</b>
+                  <small>Laissez désactivé si vous souhaitez pouvoir récupérer vos fichiers supprimés.</small>
+                </div>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    disabled={!schedule.enabled}
+                    checked={Boolean(schedule.cleanRecycleBin)}
+                    onChange={(e) => handleUpdateSchedule({ cleanRecycleBin: e.target.checked })}
+                  />
+                  <span className="toggle-track" />
+                  <span className="toggle-thumb" />
+                </label>
+              </div>
+            </div>
+
+            <div
+              style={{
+                marginTop: 16,
+                padding: '12px 16px',
+                borderRadius: 'var(--r-sm)',
+                background: 'rgba(var(--a1r), 0.08)',
+                border: '1px solid rgba(var(--a1r), 0.25)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--fg-1)' }}>
+                <Clock size={15} style={{ color: 'var(--a1)' }} />
+                Prochain nettoyage programmé : <b style={{ color: 'var(--a1)' }}>{nextRunText}</b>
+              </span>
+              <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                Reporté automatiquement si un jeu est en cours.
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* ── TAB 3 : MATÉRIEL & DISQUES ── */}
+        {subTab === 'materiel' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            {/* Disques physiques */}
+            <div className="card card-p-lg" style={{ padding: 22 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                  <Database size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Vos disques et SSD ({physicalDisks.length})</span>
+                </div>
+                <button className="btn btn-ghost btn-xs" onClick={loadDisksData} disabled={loadingDisks}>
+                  <RotateCw size={12} className={loadingDisks ? 'spin' : ''} /> Actualiser
+                </button>
+              </div>
+
+              {loadingDisks ? (
+                <div className="state-loading">
+                  <span className="spinner" /> Lecture de l’état des disques…
+                </div>
+              ) : physicalDisks.length === 0 ? (
+                <div className="state-empty">Aucun disque détecté.</div>
+              ) : (
+                <div className="grid g3" style={{ gap: 14 }}>
+                  {physicalDisks.map((d, idx) => {
+                    const diskNum = d.diskNumber ?? idx;
+                    const isHdd = d.mediaType.includes('HDD') || Boolean(d.MediaType?.toLowerCase().includes('hdd'));
+                    const sizeLabel = d.sizeGB >= 900 ? `${(d.sizeGB / 1000).toFixed(1)} To` : `${d.sizeGB} Go`;
+                    const isHealthy = d.health?.includes('Sain') || d.status === 'OK' || d.HealthStatus?.includes('Sain') || d.healthStatusText?.includes('Sain');
+                    const statusText = d.healthStatusText || d.HealthStatus || (isHealthy ? 'En bonne santé' : 'À vérifier');
+                    const isBootDrive = Boolean(d.isSystemDisk);
+                    const letter = driveLetterOf(d);
+
+                    return (
+                      <div
+                        key={diskNum}
+                        style={{
+                          background: 'rgba(255,255,255,0.02)',
+                          border: isBootDrive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid var(--line)',
+                          borderRadius: 'var(--r-md)',
+                          padding: 16,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: 12,
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--a1)' }}>
+                              {letter ? `Disque ${letter}` : `Disque ${diskNum}`}
+                              {isBootDrive ? ' · Système Windows' : ''}
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)' }}>{sizeLabel}</span>
+                          </div>
+
+                          <b style={{ fontSize: 13, color: 'var(--fg-1)', display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {d.model || d.FriendlyName || 'Stockage'}
+                          </b>
+
+                          <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                            <span className="chip" style={{ fontSize: 10 }}>{d.mediaType || (isHdd ? 'Disque dur (HDD)' : 'SSD rapide')}</span>
+                            <span className={`chip ${isHealthy ? 'ok' : 'warn'}`} style={{ fontSize: 10 }}>
+                              {statusText}
+                            </span>
+                          </div>
+
+                          {d.usedGB !== undefined && d.sizeGB > 0 && (
+                            <div style={{ marginTop: 12 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
+                                <span>{d.usedGB} Go utilisés</span>
+                                <span>{d.freeGB} Go libres</span>
+                              </div>
+                              <div className="bar" style={{ height: 5 }}>
+                                <i
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, d.usedPercent || 0))}%`,
+                                    background: (d.usedPercent || 0) > 90 ? 'var(--bad)' : (d.usedPercent || 0) > 75 ? 'var(--warn)' : 'var(--a1)',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {letter && (
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => openDiskOptimizer(d)} style={{ justifyContent: 'center' }}>
+                            <Trash2 size={13} /> Nettoyer ce disque
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -1019,1022 +1295,190 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               )}
             </div>
 
-            {/* Execution status & Post-cleanup Honest Breakdown */}
-            <div style={{ marginTop: 14 }}>
-              {maintaining && (
-                <div style={{ background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 8, padding: 12, marginBottom: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, fontSize: 11.5 }}>
-                    <span style={{ color: 'var(--a1)', fontWeight: 600 }}>{cleanMsg || 'Purge en cours…'}</span>
-                    <span className="mono" style={{ fontWeight: 700, color: 'var(--text)' }}>{cleanProgress}%</span>
-                  </div>
-                  <div className="bar" style={{ height: 5 }}>
-                    <i style={{ width: `${Math.max(5, cleanProgress)}%`, background: 'linear-gradient(90deg, var(--a1), var(--a1))' }} />
-                  </div>
-                </div>
-              )}
+            {/* Cartes graphiques & Carte mère */}
+            <div className="card card-p-lg" style={{ padding: 22 }}>
+              <div className="lbl" style={{ marginBottom: 14, fontSize: 13 }}>
+                <Monitor size={15} style={{ color: 'var(--a1)' }} />
+                <span>Carte graphique & Carte mère</span>
+              </div>
 
-              {lastReport && (() => {
-                const tone = reportTone(lastReport);
-                const incomplete = tone !== 'ok';
-                const accent = TONE_VAR[tone];
-                const errors: string[] = Array.isArray(lastReport.errors) ? lastReport.errors : [];
-                return (
+              <div className="grid g2" style={{ gap: 16 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {(hardware?.gpus || []).map((gpu, idx) => {
+                    const isNvidia = gpu.manufacturer === 'nvidia' || gpu.name?.toLowerCase().includes('nvidia') || gpu.name?.toLowerCase().includes('geforce');
+                    const isVirtual = gpu.isVirtual || gpu.name?.toLowerCase().includes('virtual');
+                    return (
+                      <div
+                        key={gpu.id || idx}
+                        style={{
+                          background: 'rgba(255,255,255,0.02)',
+                          border: gpu.isPrimary ? '1px solid rgba(var(--a1r), 0.35)' : '1px solid var(--line)',
+                          borderRadius: 'var(--r-md)',
+                          padding: 16,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                            {gpu.isPrimary ? 'Carte graphique principale' : isVirtual ? 'Affichage virtuel' : 'Carte graphique secondaire'}
+                          </span>
+                          <span className="chip" style={{ fontSize: 10 }}>
+                            Pilote v{gpu.driverVersionDisplay || '—'}
+                          </span>
+                        </div>
+                        <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>{gpu.name}</b>
+
+                        {gpu.isPrimary && isNvidia && !isVirtual && (
+                          <div style={{ padding: 10, borderRadius: 8, background: 'rgba(var(--a1r), 0.06)', border: '1px solid rgba(var(--a1r), 0.2)' }}>
+                            {!gpuUpdate.checked ? (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                <span style={{ fontSize: 12, color: 'var(--fg-2)' }}>Vérifier les mises à jour NVIDIA</span>
+                                <button type="button" className="btn btn-primary btn-xs" onClick={handleCheckGpuUpdate} disabled={gpuUpdate.checking}>
+                                  {gpuUpdate.checking ? 'Vérification…' : 'Vérifier'}
+                                </button>
+                              </div>
+                            ) : gpuUpdate.updateAvailable ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                                  <b style={{ color: 'var(--warn)' }}>Mise à jour disponible : v{gpuUpdate.latestVersion}</b>
+                                  {gpuUpdate.fileSizeMB && <span style={{ color: 'var(--muted)' }}>{gpuUpdate.fileSizeMB} Mo</span>}
+                                </div>
+                                {gpuDownload.downloaded ? (
+                                  <button type="button" className="btn btn-success btn-sm" onClick={handleLaunchGpuInstaller} disabled={gpuInstalling}>
+                                    {gpuInstalling ? 'Ouverture…' : 'Installer le nouveau pilote'}
+                                  </button>
+                                ) : gpuDownload.downloading ? (
+                                  <div className="bar" style={{ height: 6 }}>
+                                    <i style={{ width: `${gpuDownload.percent}%`, background: 'var(--a1)' }} />
+                                  </div>
+                                ) : (
+                                  <button type="button" className="btn btn-primary btn-sm" onClick={handleDownloadGpuUpdate}>
+                                    Télécharger la mise à jour
+                                  </button>
+                                )}
+                              </div>
+                            ) : gpuUpdate.error ? (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--bad)' }}>
+                                <span>{gpuUpdate.error}</span>
+                                <button type="button" className="btn btn-ghost btn-xs" onClick={handleCheckGpuUpdate}>Réessayer</button>
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: 'var(--ok)' }}>
+                                <span>Votre pilote graphique est à jour.</span>
+                                <button type="button" className="btn btn-ghost btn-xs" onClick={handleCheckGpuUpdate}>Revérifier</button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {gpu.driverUrl && !isVirtual && (
+                          <button type="button" className="btn btn-ghost btn-xs" onClick={() => api?.openExternal?.(gpu.driverUrl)} style={{ alignSelf: 'flex-start' }}>
+                            Site officiel du constructeur <ExternalLink size={11} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
                 <div
-                  role="status"
                   style={{
-                    background: toneBg(tone, 7),
-                    border: `1px solid ${toneBg(tone, 35)}`,
-                    borderRadius: 8,
-                    padding: 12,
-                    marginBottom: 10,
+                    background: 'rgba(255,255,255,0.02)',
+                    border: '1px solid var(--line)',
+                    borderRadius: 'var(--r-md)',
+                    padding: 16,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: 12,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: accent, fontWeight: 700, marginBottom: 8 }}>
-                    {incomplete ? <AlertTriangle size={14} /> : <CheckCircle2 size={14} />}
-                    <span>{tone === 'bad' ? 'Nettoyage échoué — aucun fichier supprimé :' : incomplete ? 'Nettoyage partiel — rapport du dernier passage :' : 'Rapport exact du dernier nettoyage :'}</span>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8, fontSize: 11 }}>
-                    <div>
-                      <span style={{ color: 'var(--muted)' }}>Fichiers supprimés : </span>
-                      <b style={{ color: 'var(--text)' }}>{lastReport.deletedFilesCount}</b>
-                    </div>
-                    <div>
-                      <span style={{ color: 'var(--muted)' }}>Volume libéré : </span>
-                      <b style={{ color: accent }}>{lastReport.freedDisplay}</b>
-                    </div>
-                    <div>
-                      <span style={{ color: 'var(--muted)' }}>Ignorés / verrouillés : </span>
-                      <span style={{ color: 'var(--text)' }}>{lastReport.skippedFilesCount || 0}</span>
-                    </div>
-                    <div>
-                      <span style={{ color: 'var(--muted)' }}>Variation d’espace libre mesurée : </span>
-                      <b style={{ color: 'var(--a1)' }}>{((lastReport.observedFreeDeltaBytes || 0) / (1024 * 1024)).toFixed(1)} Mo</b>
-                    </div>
-                  </div>
-                  {errors.length > 0 && (
-                    <ul style={{ margin: '8px 0 0', paddingLeft: 16, fontSize: 10.5, color: accent, lineHeight: 1.5 }}>
-                      {errors.map((message, idx) => <li key={idx}>{message}</li>)}
-                    </ul>
-                  )}
-                </div>
-                );
-              })()}
-
-              {/* Collapsible Technical Logs */}
-              {maintLogs.length > 0 && (
-                <div>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => setShowMaintLogs(!showMaintLogs)}
-                    style={{ fontSize: 10.5, padding: '4px 8px', borderRadius: 5, display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--muted)' }}
-                  >
-                    <span>{showMaintLogs ? 'Masquer le journal technique' : `Afficher le journal technique (${maintLogs.length} lignes)`}</span>
-                    {showMaintLogs ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                  </button>
-
-                  {showMaintLogs && (
-                    <div
-                      className="custom-scroll"
-                      ref={maintTerminalRef}
-                      style={{
-                        marginTop: 8,
-                        maxHeight: 110,
-                        overflowY: 'auto',
-                        background: '#070a10',
-                        border: '1px solid rgba(255,255,255,0.06)',
-                        borderRadius: 6,
-                        padding: '8px 12px',
-                        fontSize: 10.5,
-                        fontFamily: 'monospace',
-                        color: '#94a3b8',
-                      }}
-                    >
-                      {maintLogs.map((log, idx) => (
-                        <div key={idx} style={{ color: log.includes('[OK]') ? '#4ade80' : log.includes('ERREUR') ? '#f87171' : '#94a3b8', lineHeight: 1.45 }}>
-                          {log}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* ── M2: Scheduled Maintenance Card (Harmonized on Security Tab) ── */}
-        <div
-          className="card card-p-lg"
-          style={{
-            marginBottom: 24,
-            padding: 18,
-            background: 'rgba(255,255,255,0.015)',
-            border: '1px solid var(--border)',
-            borderRadius: 10,
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <Calendar size={16} style={{ color: 'var(--a1)' }} />
-              <div>
-                <b style={{ fontSize: 13, color: 'var(--text)' }}>Maintenance Programmée & Automatique</b>
-                <span style={{ fontSize: 11, color: 'var(--muted)', marginLeft: 8 }}>Exécution silencieuse et autonome</span>
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span style={{ fontSize: 11, color: schedule.enabled ? '#68b894' : 'var(--muted)', fontWeight: 600 }}>
-                {schedule.enabled ? 'Planification active' : 'Planification désactivée'}
-              </span>
-              <label className="toggle">
-                <input
-                  type="checkbox"
-                  checked={schedule.enabled}
-                  onChange={e => handleUpdateSchedule({ enabled: e.target.checked })}
-                />
-                <span className="toggle-track" />
-                <span className="toggle-thumb" />
-              </label>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              {(['daily', 'weekly', 'monthly'] as const).map(freqKey => {
-                const label = freqKey === 'daily' ? 'Quotidienne' : freqKey === 'weekly' ? 'Hebdomadaire' : 'Mensuelle';
-                const isActive = schedule.frequency === freqKey;
-                return (
-                  <button
-                    key={freqKey}
-                    type="button"
-                    onClick={() => handleUpdateSchedule({ frequency: freqKey })}
-                    disabled={!schedule.enabled}
-                    style={{
-                      padding: '5px 12px',
-                      borderRadius: 6,
-                      fontSize: 11,
-                      fontWeight: isActive ? 700 : 500,
-                      background: isActive ? 'rgba(var(--a1r), 0.15)' : 'rgba(255,255,255,0.03)',
-                      border: isActive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid rgba(255,255,255,0.06)',
-                      color: isActive ? 'var(--a1)' : 'var(--muted)',
-                      cursor: schedule.enabled ? 'pointer' : 'not-allowed',
-                      transition: 'all 0.15s ease',
-                    }}
-                  >
-                    {label} {freqKey === 'weekly' && <span style={{ fontSize: 9.5, opacity: 0.8 }}>(Recommandé)</span>}
-                  </button>
-                );
-              })}
-
-              {/* Time Picker */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 6 }}>
-                <span style={{ fontSize: 11, color: 'var(--muted)' }}>Heure :</span>
-                <input
-                  type="time"
-                  value={schedule.time}
-                  disabled={!schedule.enabled}
-                  onChange={e => handleUpdateSchedule({ time: e.target.value })}
-                  style={{
-                    background: 'rgba(255,255,255,0.04)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    padding: '3px 8px',
-                    color: 'var(--text)',
-                    fontSize: 11.5,
-                    fontFamily: 'monospace',
-                    outline: 'none',
-                    cursor: schedule.enabled ? 'pointer' : 'not-allowed',
-                  }}
-                />
-              </div>
-
-              {/* Day of Week for weekly */}
-              {schedule.frequency === 'weekly' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>Jour :</span>
-                  <select
-                    value={schedule.dayOfWeek}
-                    disabled={!schedule.enabled}
-                    onChange={e => handleUpdateSchedule({ dayOfWeek: parseInt(e.target.value, 10) })}
-                    style={{
-                      background: 'var(--bg)',
-                      border: '1px solid var(--border)',
-                      borderRadius: 6,
-                      padding: '4px 8px',
-                      color: 'var(--text)',
-                      fontSize: 11,
-                      outline: 'none',
-                    }}
-                  >
-                    <option value={1}>Lundi</option>
-                    <option value={2}>Mardi</option>
-                    <option value={3}>Mercredi</option>
-                    <option value={4}>Jeudi</option>
-                    <option value={5}>Vendredi</option>
-                    <option value={6}>Samedi</option>
-                    <option value={0}>Dimanche</option>
-                  </select>
-                </div>
-              )}
-            </div>
-
-            {/* Next run text badge */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--a1)' }}>
-              <span style={{ color: 'var(--muted)' }}>Échéance :</span>
-              <span className="mono" style={{ fontWeight: 600 }}>{nextRunText}</span>
-            </div>
-          </div>
-
-          <div
-            style={{
-              marginTop: 12,
-              padding: '8px 12px',
-              borderRadius: 6,
-              background: 'rgba(255,255,255,0.02)',
-              border: '1px solid rgba(255,255,255,0.05)',
-              fontSize: 10.5,
-              color: 'var(--muted)',
-              lineHeight: 1.45,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-            }}
-          >
-            <ShieldCheck size={14} style={{ color: '#4ade80', flexShrink: 0 }} />
-            <span>
-              <b>Exécution en arrière-plan :</b> Vanguard Core doit être actif dans la zone de notification (systray) pour exécuter la tâche à l'heure prévue. Si le PC était éteint, un rattrapage automatique sera proposé dès la prochaine ouverture de session.
-            </span>
-          </div>
-        </div>
-
-        {/* ── Resource Rings Row (CPU, RAM, System Disk C:) ── */}
-        <div className="grid g3" style={{ gap: 16 }}>
-          {[
-            {
-              label: 'Processeur (CPU)',
-              val: cpu / 100,
-              display: `${cpu}%`,
-              sub: `${hardware?.cpuCores || metrics?.cpuCores || '—'} cœurs · ${(hardware?.cpuName || 'Processeur hôte').split('@')[0].trim()}`,
-            },
-            {
-              label: 'Mémoire vive (RAM)',
-              val: ram / 100,
-              display: `${ram}%`,
-              sub: (() => {
-                // La télémétrie fournit déjà des Go : même unité pour l'utilisé et le total.
-                const usedGB = metrics?.ramUsed ?? 0;
-                const totalGB = metrics?.ramTotal || hardware?.ramGB || 0;
-                if (totalGB <= 0) return 'Non disponible';
-                return usedGB > 0 ? `${usedGB.toFixed(1)} / ${totalGB.toFixed(1)} Go` : `— / ${totalGB.toFixed(1)} Go`;
-              })(),
-            },
-            {
-              label: 'Stockage système',
-              val: (primaryDisk?.usedPct || 0) / 100,
-              display: `${Math.round(primaryDisk?.usedPct || 0)}%`,
-              sub: primaryDisk ? `${(primaryDisk.free / 1e9).toFixed(0)} Go libres` : 'Lecture en cours…',
-            },
-          ].map(({ label, val, display, sub }) => (
-            <div key={label} className="card card-hov" style={{ display: 'flex', alignItems: 'center', gap: 20, padding: 20 }}>
-              <Ring size={100} val={val} label={<div className="md" style={{ fontSize: 19 }}>{display}</div>} />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="lbl" style={{ margin: '0 0 4px 0', fontSize: 11 }}>{label}</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {sub}
-                </div>
-                <div style={{ marginTop: 8 }}>
-                  {val > 0.9 ? (
-                    <span className="chip warn" style={{ fontSize: 10 }}>Presque saturé</span>
-                  ) : val > 0.75 ? (
-                    <span className="chip warn" style={{ fontSize: 10 }}>Sollicité</span>
-                  ) : (
-                    <span className="chip" style={{ fontSize: 10, borderColor: 'rgba(104,184,148,0.3)', color: '#68b894' }}>Nominal</span>
-                  )}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* ── M3 & M4: Hardware Center & Official Drivers (Multi-GPU + Motherboard & Embedded Flash Guide) ── */}
-        <div className="card card-p-lg mt" style={{ marginTop: 24, padding: 22 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
-            <div className="lbl" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-              <Monitor size={15} style={{ color: 'var(--a1)' }} />
-              Composants Matériels & Pilotes Constructeurs
-            </div>
-            <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-              Détection matérielle via Windows Driver Framework & WMI
-            </span>
-          </div>
-
-          <div className="grid g2" style={{ gap: 16 }}>
-            {/* M3: GPUs (Multi-GPU Support, no hardcoded single GPU) */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {(hardware?.gpus && hardware.gpus.length > 0 ? hardware.gpus : []).map((gpu: any, gIdx: number) => {
-                const isNvidia = gpu.manufacturer === 'nvidia' || gpu.name?.toLowerCase().includes('geforce') || gpu.name?.toLowerCase().includes('nvidia');
-                const isAmd = gpu.manufacturer === 'amd' || gpu.name?.toLowerCase().includes('radeon') || gpu.name?.toLowerCase().includes('amd');
-                const isIntel = gpu.manufacturer === 'intel' || gpu.name?.toLowerCase().includes('intel');
-                const isVirtual = gpu.isVirtual || gpu.name?.toLowerCase().includes('virtual');
-
-                const portalLabel = isNvidia
-                  ? 'Portail Pilotes GeForce'
-                  : isAmd
-                  ? 'Portail Pilotes AMD'
-                  : isIntel
-                  ? 'Support Pilotes Intel'
-                  : 'Site Constructeur';
-
-                return (
-                  <div
-                    key={gpu.id || gIdx}
-                    style={{
-                      background: 'rgba(255,255,255,0.02)',
-                      border: gpu.isPrimary ? '1px solid rgba(var(--a1r), 0.35)' : '1px solid var(--border)',
-                      borderRadius: 10,
-                      padding: 16,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                    }}
-                  >
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                        <span style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                          {gpu.isPrimary ? 'Carte graphique principale' : isVirtual ? 'Adaptateur virtuel (affichage déporté)' : 'Carte graphique secondaire'}
-                        </span>
-                        {gpu.isPrimary && (
-                          <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(var(--a1r), 0.15)', color: 'var(--a1)', fontWeight: 700 }}>
-                            Principale
-                          </span>
-                        )}
-                        {isVirtual && (
-                          <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(255, 255, 255, 0.08)', color: 'var(--muted)', fontWeight: 700 }}>
-                            Périphérique Virtuel
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={gpu.name}>
-                        {gpu.name}
-                      </div>
-
-                      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 8, fontSize: 11 }}>
-                        <div>
-                          <span style={{ color: 'var(--muted)' }}>Pilote installé : </span>
-                          <b style={{ color: 'var(--a1)' }}>v{gpu.driverVersionDisplay || '—'}</b>
-                        </div>
-                        {gpu.driverVersionRaw && (
-                          <div>
-                            <span style={{ color: 'var(--muted)' }}>WDDM : </span>
-                            <span className="mono" style={{ color: 'var(--text)' }}>{gpu.driverVersionRaw}</span>
-                          </div>
-                        )}
-                        {gpu.driverDate && (
-                          <div>
-                            <span style={{ color: 'var(--muted)' }}>Date : </span>
-                            <span style={{ color: 'var(--text)' }}>{gpu.driverDate}</span>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* M3: Live NVIDIA Driver Update Flow */}
-                      {gpu.isPrimary && isNvidia && !isVirtual && (
-                        <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 8, background: 'rgba(var(--a1r), 0.04)', border: '1px solid rgba(var(--a1r), 0.18)' }}>
-                          {!gpuUpdate.checked ? (
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span style={{ fontSize: 11, color: 'var(--muted)' }}>Vérification officielle NVIDIA :</span>
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={handleCheckGpuUpdate}
-                                disabled={gpuUpdate.checking}
-                                style={{ fontSize: 11, padding: '4px 12px', borderRadius: 6, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                              >
-                                {gpuUpdate.checking ? (
-                                  <>
-                                    <span className="spinner spinner-sm" />
-                                    <span>Interrogation NVIDIA…</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <RotateCw size={12} />
-                                    <span>Rechercher une mise à jour</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          ) : gpuUpdate.updateAvailable ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--a1)' }}>
-                                  Mise à jour officielle disponible : v{gpuUpdate.latestVersion}
-                                </span>
-                                <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
-                                  {gpuUpdate.releaseDate} · {gpuUpdate.fileSizeMB} Mo
-                                </span>
-                              </div>
-
-                              {!gpuDownload.downloaded && !gpuDownload.downloading && (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  onClick={handleDownloadGpuDriver}
-                                  style={{ fontSize: 11.5, padding: '6px 14px', borderRadius: 6, fontWeight: 700, width: '100%' }}
-                                >
-                                  Télécharger le pilote officiel ({gpuUpdate.fileSizeMB} Mo)
-                                </button>
-                              )}
-
-                              {gpuDownload.downloading && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text)' }}>
-                                    <span>Téléchargement officiel en cours…</span>
-                                    <b>{gpuDownload.percent}% ({gpuDownload.transferredMB} / {gpuDownload.totalMB} Mo)</b>
-                                  </div>
-                                  <div className="bar" style={{ height: 6 }}>
-                                    <i style={{ width: `${Math.max(3, gpuDownload.percent)}%`, background: 'var(--a1)' }} />
-                                  </div>
-                                </div>
-                              )}
-
-                              {gpuDownload.downloaded && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    onClick={handleLaunchGpuInstaller}
-                                    disabled={gpuInstalling}
-                                    style={{ fontSize: 11.5, padding: '6px 14px', borderRadius: 6, fontWeight: 700, width: '100%', background: '#10b981', borderColor: '#059669' }}
-                                  >
-                                    {gpuInstalling ? 'Lancement de l\'installateur…' : 'Lancer l\'installation (UAC)'}
-                                  </button>
-                                  <small style={{ fontSize: 10, color: 'var(--muted)', textAlign: 'center' }}>
-                                    L'installateur officiel NVIDIA s'ouvrira avec demande de consentement Windows (UAC). Zéro installation forcée.
-                                  </small>
-                                </div>
-                              )}
-                            </div>
-                          ) : gpuUpdate.error ? (
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span style={{ fontSize: 11, color: '#f87171' }}>{gpuUpdate.error}</span>
-                              <button type="button" className="btn-ghost" onClick={handleCheckGpuUpdate} style={{ fontSize: 10.5, padding: '3px 8px' }}>
-                                Réessayer
-                              </button>
-                            </div>
-                          ) : (
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#68b894' }}>
-                              <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                <CheckCircle2 size={13} />
-                                Pilote officiel NVIDIA à jour (v{gpuUpdate.currentVersion || gpu.driverVersionDisplay})
-                              </span>
-                              <button type="button" className="btn-ghost" onClick={handleCheckGpuUpdate} style={{ fontSize: 10, padding: '2px 7px' }}>
-                                Revérifier
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: 10, marginTop: 4 }}>
-                      <span style={{ fontSize: 10.5, color: isVirtual ? 'var(--muted)' : '#4ade80', display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <CheckCircle2 size={12} />
-                        {isVirtual ? 'Mise à jour non applicable aux adaptateurs virtuels' : 'Pilote constructeur WHQL'}
-                      </span>
-                      {gpu.driverUrl && !isVirtual && (
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          onClick={() => api?.openExternal?.(gpu.driverUrl)}
-                          style={{ fontSize: 10.5, padding: '4px 10px', borderRadius: 6, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                        >
-                          <span>{portalLabel}</span>
-                          <ExternalLink size={11} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-              <div style={{ fontSize: 10, color: 'var(--muted)', padding: '4px 8px', fontStyle: 'italic' }}>
-                * Vérification automatisée active pour les cartes NVIDIA GeForce (API officielle). Pour les GPU AMD Radeon et Intel Arc, redirection directe vers les portails constructeurs officiels sans fausse automatisation.
-              </div>
-            </div>
-
-            {/* M4: Motherboard & BIOS with Embedded Safety Flash Guide */}
-            <div
-              style={{
-                background: 'rgba(255,255,255,0.02)',
-                border: '1px solid var(--border)',
-                borderRadius: 10,
-                padding: 16,
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: 12,
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                  <span style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 700, textTransform: 'uppercase' }}>
-                    Carte Mère & BIOS UEFI
-                  </span>
-                  <span style={{ fontSize: 9.5, padding: '1px 6px', borderRadius: 4, background: 'rgba(104,184,148,0.15)', color: '#68b894', fontWeight: 700 }}>
-                    Firmware
-                  </span>
-                </div>
-                <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--text)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={hardware?.motherboard}>
-                  {hardware?.motherboard || 'Carte mère non détectée'}
-                </div>
-
-                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 8, fontSize: 11 }}>
                   <div>
-                    <span style={{ color: 'var(--muted)' }}>Version BIOS : </span>
-                    <b style={{ color: 'var(--a1)' }}>{hardware?.biosVersion ? `v${hardware.biosVersion}` : '—'}</b>
-                  </div>
-                  {hardware?.biosDate && (
-                    <div>
-                      <span style={{ color: 'var(--muted)' }}>Date du BIOS : </span>
-                      <span style={{ color: 'var(--text)' }}>{hardware.biosDate}</span>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <span style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                        Carte mère & BIOS
+                      </span>
+                      {hardware?.biosVersion && <span className="chip">BIOS v{hardware.biosVersion}</span>}
                     </div>
+                    <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>{hardware?.motherboard || 'Carte mère non détectée'}</b>
+                    {hardware?.biosDate && (
+                      <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>Date du BIOS : {hardware.biosDate}</div>
+                    )}
+                  </div>
+
+                  {hardware?.biosUrl && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => api?.openExternal?.(hardware.biosUrl)} style={{ alignSelf: 'flex-start' }}>
+                      Support du fabricant <ExternalLink size={11} />
+                    </button>
                   )}
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
 
-                {/* Statut vérification constructeur */}
-                <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--line)', fontSize: 10.5, color: 'var(--muted)' }}>
-                  <b>Statut vérification en ligne :</b> Consultation manuelle requise via le site support du fabricant.
+        {/* ── TAB 4 : DÉMARRAGE WINDOWS ── */}
+        {subTab === 'demarrage' && (
+          <div className="card card-p-lg" style={{ padding: 22 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
+              <div>
+                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                  <Power size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Programmes lancés au démarrage de Windows</span>
                 </div>
-
-                {/* Embedded flash safety guide — uniquement si carte mère ASUS détectée */}
-                {(hardware?.motherboardManufacturer?.toLowerCase().includes('asus') || hardware?.motherboard?.toLowerCase().includes('asus')) && (
-                  <details
-                    style={{
-                      marginTop: 10,
-                      borderRadius: 8,
-                      background: 'rgba(234, 179, 8, 0.04)',
-                      border: '1px solid rgba(234, 179, 8, 0.2)',
-                      fontSize: 11,
-                      color: '#fef08a',
-                      lineHeight: 1.5,
-                      overflow: 'hidden',
-                    }}
-                  >
-                    <summary style={{
-                      padding: '7px 12px',
-                      cursor: 'pointer',
-                      fontWeight: 700,
-                      color: '#facc15',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      listStyle: 'none',
-                      userSelect: 'none',
-                    }}>
-                      <AlertTriangle size={12} />
-                      <span>Procédure de mise à jour BIOS (cliquer pour afficher)</span>
-                    </summary>
-                    <ul style={{ margin: 0, paddingLeft: 20, paddingBottom: 10, paddingTop: 4 }}>
-                      <li>Téléchargez le fichier firmware officiel (.CAP) depuis la page support ASUS ROG ci-dessous.</li>
-                      <li>Copiez le fichier à la racine d'une clé USB formatée en <b>FAT32</b>.</li>
-                      <li>Effectuez la mise à jour hors Windows via l'outil <b>ASUS EZ Flash 3</b> (BIOS &gt; Outils).</li>
-                      <li><b>Ne coupez jamais l'alimentation</b> durant la procédure d'écriture du firmware.</li>
-                    </ul>
-                  </details>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 10 }}>
-                <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
-                  {hardware?.motherboardManufacturer || 'Constructeur non détecté'}
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  Désactivez les logiciels inutiles à l’allumage pour démarrer plus vite.
                 </span>
-                {hardware?.biosUrl && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => api?.openExternal?.(hardware.biosUrl)}
-                    style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                  >
-                    <span>Page support constructeur</span>
-                    <ExternalLink size={11} />
-                  </button>
-                )}
+              </div>
+
+              <div style={{ position: 'relative' }}>
+                <Search size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+                <input
+                  className="input"
+                  type="text"
+                  placeholder="Filtrer un programme…"
+                  value={startupSearch}
+                  onChange={(e) => setStartupSearch(e.target.value)}
+                  style={{ paddingLeft: 30, width: 210, height: 34 }}
+                />
               </div>
             </div>
-          </div>
-        </div>
 
-        {/* ── M5: Physical Disks & S.M.A.R.T. Section (Ordered 0..N, Boot C: Badge, 3 distinct data points) ── */}
-        <div className="card card-p-lg mt" style={{ marginTop: 24, padding: 22 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
-            <div className="lbl" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-              <Database size={15} style={{ color: 'var(--a1)' }} />
-              Disques Physiques & Santé S.M.A.R.T.
-              <span className="chip" style={{ fontSize: 11, padding: '2px 8px' }}>
-                {physicalDisks.length} disque{physicalDisks.length > 1 ? 's' : ''} physique{physicalDisks.length > 1 ? 's' : ''}
-              </span>
-            </div>
-            <span style={{ fontSize: 11, color: 'var(--muted)' }}>Interrogation matérielle des contrôleurs de stockage</span>
-          </div>
-
-
-          {/* Note numérotation Windows — compacte */}
-          <div style={{ marginBottom: 12, fontSize: 10.5, color: 'var(--muted)' }}>
-            <span
-              title="L'index Windows (Get-Disk) est attribué dynamiquement lors de l'énumération au démarrage et ne correspond pas nécessairement à un numéro de port physique de la carte mère."
-              style={{ cursor: 'help', borderBottom: '1px dashed rgba(255,255,255,0.2)', paddingBottom: 1 }}
-            >
-              ⓘ Index disque Windows — ordre d'énumération système
-            </span>
-          </div>
-
-          {loadingDisks ? (
-            <div style={{ padding: 24, textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
-              <span className="spinner spinner-sm" style={{ marginRight: 8 }} />
-              Interrogation des contrôleurs physiques…
-            </div>
-          ) : physicalDisks.length === 0 ? (
-            <div style={{ padding: 20, textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
-              Aucun disque physique détecté.
-            </div>
-          ) : (
-            <div className="grid g3" style={{ gap: 14 }}>
-              {physicalDisks.map((d, idx) => {
-                const diskNum = d.diskNumber ?? idx;
-                const isHdd = d.mediaType.includes('HDD') || (d.MediaType && d.MediaType.toLowerCase().includes('hdd'));
-                const isUsb = d.mediaType.includes('USB') || d.busType === 'USB';
-                const sizeLabel = d.sizeGB >= 900 ? `${(d.sizeGB / 1000).toFixed(0)} To` : `${d.sizeGB} Go`;
-                const isHealthy = d.health?.includes('Sain') || d.status === 'OK' || d.HealthStatus?.includes('Sain') || d.healthStatusText?.includes('Sain');
-                const statusText = d.healthStatusText || d.HealthStatus || (isHealthy ? 'Sain (Contrôleur OK)' : 'Attention requise');
-                const isBootDrive = Boolean(d.isSystemDisk);
-
-                return (
-                  <div
-                    key={diskNum}
-                    style={{
-                      background: 'rgba(255, 255, 255, 0.025)',
-                      border: isBootDrive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid var(--border)',
-                      borderRadius: 10,
-                      padding: '16px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                      transition: 'border-color 0.2s',
-                    }}
-                  >
-                    <div>
-                      {/* Top Header */}
-                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
-                        <div
-                          style={{
-                            width: 36,
-                            height: 36,
-                            borderRadius: 8,
-                            background: isBootDrive
-                              ? 'rgba(var(--a1r), 0.16)'
-                              : isHdd
-                              ? 'rgba(167, 139, 250, 0.12)'
-                              : 'rgba(var(--a1r), 0.12)',
-                            border: `1px solid ${
-                              isBootDrive
-                                ? 'rgba(var(--a1r), 0.45)'
-                                : isHdd
-                                ? 'rgba(167, 139, 250, 0.3)'
-                                : 'rgba(var(--a1r), 0.3)'
-                            }`,
-                            display: 'grid',
-                            placeItems: 'center',
-                            color: isBootDrive ? 'var(--a1)' : isHdd ? '#a78bfa' : 'var(--a1)',
-                            flexShrink: 0,
-                          }}
-                        >
-                          <HardDrive size={18} />
-                        </div>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                            <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--a1)' }}>
-                              {isBootDrive && d.driveLetters
-                                ? `Windows (${d.driveLetters})`
-                                : d.driveLetters
-                                ? `${d.driveLetters}`
-                                : `Disque ${diskNum}`}
-                            </span>
-                            <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--text)' }}>
-                              {sizeLabel}
-                            </span>
-                          </div>
-                          {/* Modèle en ligne secondaire — identifiant Windows en tooltip */}
-                          <b
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: 600,
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              color: 'var(--text)',
-                              display: 'block',
-                              marginTop: 2,
-                            }}
-                            title={d.model || d.FriendlyName}
-                          >
-                            {d.model || d.FriendlyName || 'Disque physique'}
-                          </b>
-
-                          {/* Letter badges & Boot flag */}
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' }}>
-                            {isBootDrive && (
-                              <span
-                                style={{
-                                  fontSize: 9.5,
-                                  fontWeight: 700,
-                                  padding: '1px 7px',
-                                  borderRadius: 4,
-                                  background: 'rgba(var(--a1r), 0.2)',
-                                  color: 'var(--a1)',
-                                  border: '1px solid rgba(var(--a1r), 0.45)',
-                                }}
-                              >
-                                [Système / Démarrage]
-                              </span>
-                            )}
-                            {d.driveLetters ? (
-                              <span
-                                style={{
-                                  fontSize: 10,
-                                  fontWeight: 600,
-                                  padding: '1px 6px',
-                                  borderRadius: 4,
-                                  background: 'rgba(255, 255, 255, 0.06)',
-                                  color: 'var(--text)',
-                                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                                }}
-                              >
-                                Lecteur {d.driveLetters}
-                              </span>
-                            ) : null}
-                            {d.volumeLabel ? (
-                              <span style={{ fontSize: 10, color: 'var(--a1)', fontWeight: 600 }}>
-                                "{d.volumeLabel}"
-                              </span>
-                            ) : null}
-                            <span
-                              style={{
-                                fontSize: 9.5,
-                                fontWeight: 600,
-                                padding: '1px 6px',
-                                borderRadius: 4,
-                                background: isHdd ? 'rgba(167, 139, 250, 0.15)' : 'rgba(var(--a1r), 0.12)',
-                                color: isHdd ? '#c4b5fd' : '#7dd3fc',
-                              }}
-                            >
-                              {d.mediaType || (isHdd ? 'HDD S-ATA' : 'SSD NVMe / SATA')}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Point 1: Capacité & Utilisation */}
-                      {d.usedGB !== undefined && d.sizeGB > 0 ? (
-                        <div style={{ marginTop: 12 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>
-                            <span>{d.usedGB} Go occupés ({d.usedPercent || 0}%)</span>
-                            <span>{d.freeGB} Go libres</span>
-                          </div>
-                          <div className="bar" style={{ height: 4 }}>
-                            <i
-                              style={{
-                                width: `${Math.min(100, Math.max(2, d.usedPercent || 0))}%`,
-                                background: (d.usedPercent || 0) > 90 ? 'var(--bad)' : (d.usedPercent || 0) > 75 ? 'var(--warn)' : 'var(--a1)',
-                              }}
-                            />
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {/* Point 2: Système de fichiers & Point 3: Santé Contrôleur */}
-                      <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--muted)' }}>
-                          <span>Système de fichiers :</span>
-                          <span style={{ color: 'var(--text)', fontWeight: 600 }}>
-                            {d.volumes?.[0]?.fileSystem || 'NTFS'} (Table {d.partitionStyle || 'GPT'})
-                          </span>
-                        </div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span style={{ color: 'var(--muted)' }}>Santé Contrôleur / S.M.A.R.T. :</span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: isHealthy ? '#68b894' : '#f59e0b', fontWeight: 600 }} title="Statut rapporté par Windows Storage Management (compteurs détaillés restreints sans élévation administrateur)">
-                            <span
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: '50%',
-                                background: isHealthy ? '#68b894' : '#f59e0b',
-                                boxShadow: isHealthy ? '0 0 6px rgba(104,184,148,0.6)' : 'none',
-                              }}
-                            />
-                            {statusText}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid rgba(255,255,255,0.05)', display: 'flex', justifyContent: 'flex-end' }}>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        onClick={() => openDiskOptimizer(d)}
-                        style={{
-                          fontSize: 11,
-                          padding: '4px 10px',
-                          borderRadius: 6,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 6,
-                          color: 'var(--a1)',
-                          borderColor: 'rgba(var(--a1r), 0.25)',
-                          background: 'rgba(var(--a1r), 0.06)',
-                          cursor: 'pointer',
-                        }}
-                      >
-                        <Sparkles size={12} style={{ color: 'var(--a1)' }} />
-                        <span>Optimiser le lecteur</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* ── M7: Startup Programs (Full Width Card, Duplicate Modals Deleted) ── */}
-        <div className="card card-p-lg mt" style={{ marginTop: 24, padding: 22 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
-            <div className="lbl" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
-              <Cpu size={15} style={{ color: 'var(--a1)' }} />
-              Programmes au démarrage de Windows
-              <span className="chip" style={{ fontSize: 10.5, padding: '1px 7px' }}>
-                {startupApps.length} identifié{startupApps.length > 1 ? 's' : ''}
-              </span>
-            </div>
-
-            {/* Filter Search */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                background: 'rgba(255,255,255,0.04)',
-                border: '1px solid var(--border)',
-                borderRadius: 7,
-                padding: '6px 12px',
-                minWidth: 260,
-              }}
-            >
-              <Search size={13} style={{ color: 'var(--muted)' }} />
-              <input
-                type="text"
-                placeholder="Filtrer (Steam, Discord, LGHUB...)"
-                value={startupSearch}
-                onChange={e => setStartupSearch(e.target.value)}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  outline: 'none',
-                  color: 'var(--text)',
-                  fontSize: 11.5,
-                  width: '100%',
-                }}
-              />
-            </div>
-          </div>
-
-          <div
-            className="list custom-scroll"
-            style={{
-              maxHeight: 360,
-              overflowY: 'auto',
-              paddingRight: 4,
-            }}
-          >
             {filteredApps.length === 0 ? (
-              <div style={{ padding: 24, textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
-                Aucun programme correspondant trouvé.
-              </div>
+              <div className="state-empty">Aucun programme au démarrage trouvé.</div>
             ) : (
-              filteredApps.map((app, i) => {
-                const origIdx = startupApps.findIndex(a => a.name === app.name);
-                const isHigh = app.impact === 'h';
-                const isLow = app.impact === 'l';
-                const isMedium = app.impact === 'm';
-                const isUnknown = app.impact === 'u' || (!isHigh && !isLow && !isMedium);
-
-                return (
-                  <div
-                    className="row"
-                    key={app.name + i}
-                    style={{
-                      padding: '10px 14px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                      background: 'rgba(255,255,255,0.015)',
-                      border: '1px solid rgba(255,255,255,0.04)',
-                      borderRadius: 8,
-                      marginBottom: 6,
-                      transition: 'background 0.15s ease',
-                    }}
-                  >
-                    <div className="rt" style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <b
-                          style={{
-                            fontSize: 12.5,
-                            color: 'var(--text)',
-                            whiteSpace: 'nowrap',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {app.name}
-                        </b>
-                        <span style={{ fontSize: 10, color: 'var(--muted)', background: 'rgba(255,255,255,0.04)', padding: '1px 5px', borderRadius: 4 }}>
-                          {app.location || 'HKCU'}
-                        </span>
+              <div className="list">
+                {filteredApps.map((app, i) => {
+                  const origIdx = startupApps.findIndex((a) => a.name === app.name);
+                  const isHigh = app.impact === 'h';
+                  const isLow = app.impact === 'l';
+                  return (
+                    <div className="row" key={app.name + i} style={{ alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                      <div className="rt" style={{ minWidth: 0, flex: 1 }}>
+                        <b>{app.name}</b>
+                        <small>{app.publisher}</small>
                       </div>
-                      <small style={{ fontSize: 10.5, color: 'var(--muted)', display: 'block', marginTop: 2 }}>
-                        {app.publisher}
-                      </small>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span className={`chip ${isHigh ? 'bad' : isLow ? 'ok' : 'warn'}`} style={{ fontSize: 10 }}>
+                          Impact {isHigh ? 'élevé' : isLow ? 'faible' : 'moyen'}
+                        </span>
+                        <label className="toggle">
+                          <input type="checkbox" checked={app.enabled} onChange={(e) => toggleStartup(origIdx, e.target.checked)} />
+                          <span className="toggle-track" />
+                          <span className="toggle-thumb" />
+                        </label>
+                      </div>
                     </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
-                      <span
-                        style={{
-                          fontSize: 9.5,
-                          fontWeight: 700,
-                          padding: '2px 7px',
-                          borderRadius: 4,
-                          background: isHigh
-                            ? 'rgba(239, 68, 68, 0.15)'
-                            : isLow
-                            ? 'rgba(104, 184, 148, 0.15)'
-                            : isMedium
-                            ? 'rgba(245, 158, 11, 0.15)'
-                            : 'rgba(255, 255, 255, 0.08)',
-                          color: isHigh ? '#f87171' : isLow ? '#68b894' : isMedium ? '#fbbf24' : 'var(--muted)',
-                          border: `1px solid ${
-                            isHigh
-                              ? 'rgba(239, 68, 68, 0.3)'
-                              : isLow
-                              ? 'rgba(104, 184, 148, 0.3)'
-                              : isMedium
-                              ? 'rgba(245, 158, 11, 0.3)'
-                              : 'rgba(255, 255, 255, 0.14)'
-                          }`,
-                        }}
-                      >
-                        {app.impactLabel || (isHigh ? 'ÉLEVÉ' : isLow ? 'FAIBLE' : isMedium ? 'MOYEN' : 'NON DÉTERMINÉ')}
-                      </span>
-
-                      <label className="toggle" style={{ flexShrink: 0 }}>
-                        <input
-                          type="checkbox"
-                          checked={app.enabled}
-                          onChange={e => toggleStartup(origIdx, e.target.checked)}
-                        />
-                        <span className="toggle-track" />
-                        <span className="toggle-thumb" />
-                      </label>
-                    </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </div>
             )}
           </div>
+        )}
 
-          <div
-            style={{
-              marginTop: 14,
-              padding: '8px 12px',
-              background: 'rgba(255,255,255,0.02)',
-              borderRadius: 6,
-              border: '1px solid rgba(255,255,255,0.05)',
-              fontSize: 10.5,
-              color: 'var(--muted)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <Layers size={13} style={{ color: 'var(--a1)' }} />
-            <span>
-              Les programmes désactivés sont mémorisés dans la configuration locale : vous pouvez les réactiver à tout moment sans perte de commande.
-            </span>
-          </div>
-        </div>
-
-        {/* ── Per-Disk Junk Optimizer Modal ── */}
+        {/* Modal nettoyage disque individuel */}
         {showDiskOptModal && selectedDiskForOpt && (
           <div
             style={{
@@ -2042,198 +1486,74 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               inset: 0,
               zIndex: 10000,
               background: 'rgba(0, 0, 0, 0.75)',
-              backdropFilter: 'blur(10px)',
+              backdropFilter: 'blur(8px)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
               padding: 20,
-              animation: 'fadeIn .2s var(--ease) both',
             }}
           >
-            <div
-              style={{
-                width: '100%',
-                maxWidth: 660,
-                background: 'var(--bg)',
-                border: '1px solid var(--border)',
-                borderRadius: 14,
-                boxShadow: '0 24px 64px rgba(0,0,0,0.85), 0 0 0 1px rgba(255,255,255,0.06)',
-                overflow: 'hidden',
-                display: 'flex',
-                flexDirection: 'column',
-              }}
-            >
-              <div
-                style={{
-                  padding: '16px 20px',
-                  borderBottom: '1px solid rgba(255,255,255,0.06)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  background: 'rgba(255,255,255,0.02)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div
-                    style={{
-                      width: 32,
-                      height: 32,
-                      borderRadius: 8,
-                      background: 'rgba(var(--a1r), 0.15)',
-                      border: '1px solid rgba(var(--a1r), 0.35)',
-                      display: 'grid',
-                      placeItems: 'center',
-                      color: 'var(--a1)',
-                    }}
-                  >
-                    <HardDrive size={16} />
-                  </div>
-                  <div>
-                    <h3 style={{ margin: 0, fontSize: 14.5, fontWeight: 700, color: 'var(--text)' }}>
-                      Optimisation · Lecteur {selectedDiskForOpt.driveLetters || 'Disque'} ({selectedDiskForOpt.model || 'Disque physique'})
-                    </h3>
-                    <p style={{ margin: '2px 0 0', fontSize: 11, color: 'var(--muted)' }}>
-                      Détection des résidus et fichiers temporaires sur ce volume
-                    </p>
-                  </div>
+            <div className="card" style={{ width: '100%', maxWidth: 600, background: 'var(--surface)', overflow: 'hidden' }}>
+              <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: 'var(--fg-1)' }}>
+                    Nettoyage du lecteur {selectedDiskForOpt.driveLetters || 'Disque'}
+                  </h3>
+                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>{selectedDiskForOpt.model || 'Disque local'}</span>
                 </div>
-                <button
-                  onClick={() => setShowDiskOptModal(false)}
-                  style={{ background: 'none', border: 'none', color: 'var(--muted)', cursor: 'pointer', padding: 4 }}
-                >
-                  <X size={17} />
+                <button onClick={() => setShowDiskOptModal(false)} className="btn btn-ghost btn-xs">
+                  <X size={16} />
                 </button>
               </div>
 
               <div style={{ padding: 20 }}>
                 {diskJunkScanning ? (
-                  <div style={{ textAlign: 'center', padding: '30px 0' }}>
-                    <span className="spinner spinner-sm" style={{ marginRight: 8 }} />
-                    <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>Analyse des caches du lecteur {selectedDiskForOpt.driveLetters}...</span>
+                  <div className="state-loading">
+                    <span className="spinner" /> Analyse du lecteur {selectedDiskForOpt.driveLetters}…
                   </div>
                 ) : (
-                  <div>
-                    {/* Recommendation Box */}
-                    <div
-                      style={{
-                        padding: '12px 14px',
-                        borderRadius: 8,
-                        background: 'rgba(var(--a1r), 0.08)',
-                        border: '1px solid rgba(var(--a1r), 0.25)',
-                        fontSize: 12,
-                        color: '#cbd5e1',
-                        lineHeight: 1.5,
-                        marginBottom: 16,
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: 10,
-                      }}
-                    >
-                      <Search size={16} style={{ color: 'var(--a1)', flexShrink: 0, marginTop: 2 }} />
-                      <div>
-                        {diskJunkScanResult?.errorMessage ? (
-                          <span style={{ color: '#f87171' }}>
-                            Analyse indisponible : {diskJunkScanResult.errorMessage}
-                          </span>
-                        ) : (
-                          diskJunkScanResult?.summary || 'Analyse terminée. Vous pouvez purger les caches résiduels en toute sécurité.'
-                        )}
-                      </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--fg-2)' }}>
+                      {diskJunkScanResult?.errorMessage
+                        ? `Analyse indisponible : ${diskJunkScanResult.errorMessage}`
+                        : diskJunkScanResult?.summary || 'Fichiers temporaires détectés sur ce lecteur.'}
                     </div>
 
-                    {/* Breakdown List */}
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
+                    <div className="list">
                       {(diskJunkScanResult?.categories || []).map((cat: any) => (
-                        <div
-                          key={cat.id}
-                          style={{
-                            padding: '10px 14px',
-                            borderRadius: 8,
-                            background: 'rgba(255,255,255,0.02)',
-                            border: '1px solid rgba(255,255,255,0.06)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                          }}
-                        >
-                          <div>
-                            <b style={{ fontSize: 12, color: 'var(--text)' }}>{cat.label}</b>
-                            <p style={{ margin: '2px 0 0', fontSize: 10.5, color: 'var(--muted)' }}>{cat.desc}</p>
+                        <div className="row" key={cat.id} style={{ justifyContent: 'space-between' }}>
+                          <div className="rt">
+                            <b>{cat.label}</b>
+                            <small>{cat.desc}</small>
                           </div>
-                          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--a1)' }}>{cat.sizeDisplay}</span>
+                          <span className="chip">{cat.sizeDisplay}</span>
                         </div>
                       ))}
                     </div>
 
-                    {diskJunkNotice && (() => {
-                      const tone = diskJunkNotice.tone === 'ok'
-                        ? { bg: 'rgba(34, 197, 94, 0.1)', border: 'rgba(34, 197, 94, 0.3)', color: '#4ade80' }
-                        : diskJunkNotice.tone === 'warn'
-                        ? { bg: 'rgba(234, 179, 8, 0.1)', border: 'rgba(234, 179, 8, 0.3)', color: '#facc15' }
-                        : { bg: 'rgba(239, 68, 68, 0.1)', border: 'rgba(239, 68, 68, 0.3)', color: '#f87171' };
-                      return (
-                        <div
-                          role="status"
-                          style={{
-                            padding: '10px 14px',
-                            borderRadius: 8,
-                            background: tone.bg,
-                            border: `1px solid ${tone.border}`,
-                            fontSize: 12,
-                            color: tone.color,
-                            marginBottom: 16,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 8,
-                          }}
-                        >
-                          {diskJunkNotice.tone === 'ok' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-                          <span>{diskJunkNotice.text}</span>
-                        </div>
-                      );
-                    })()}
+                    {diskJunkNotice && (
+                      <div style={{ padding: '10px 12px', borderRadius: 8, fontSize: 12, background: toneBg(diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone, 12), color: TONE_VAR[diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone] }}>
+                        {diskJunkNotice.text}
+                      </div>
+                    )}
 
-                    <p style={{ margin: '0 0 14px', fontSize: 10.5, color: 'var(--muted)', lineHeight: 1.5 }}>
-                      Seuls les caches connus de ce lecteur sont nettoyés ; vos jeux, téléchargements et dossiers personnels ne sont jamais touchés.
-                    </p>
-                    <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', margin: '0 0 14px', fontSize: 11.5, color: 'var(--text)', cursor: 'pointer' }}>
-                      <input type="checkbox" checked={diskEmptyBin} onChange={e => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} style={{ marginTop: 2 }} />
-                      <span><b>Vider aussi la Corbeille de ce lecteur</b> (suppression définitive, irrécupérable). Non coché : la Corbeille n’est pas touchée.</span>
+                    <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--fg-2)', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={diskEmptyBin} onChange={(e) => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} />
+                      <span>Vider aussi la Corbeille de ce disque (suppression définitive)</span>
                     </label>
 
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        borderTop: '1px solid rgba(255,255,255,0.06)',
-                        paddingTop: 14,
-                      }}
-                    >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 14 }}>
                       <div>
-                        <div style={{ fontSize: 11, color: 'var(--muted)' }}>Espace récupérable sur ce lecteur :</div>
-                        <div style={{ fontSize: 17, fontWeight: 800, color: diskJunkScanResult?.errorMessage ? '#f87171' : 'var(--a1)' }}>
-                          {diskJunkScanResult?.errorMessage
-                            ? '— Indisponible'
-                            : (diskJunkScanResult?.totalFormatted || '0 Mo')}
-                        </div>
+                        <span style={{ fontSize: 11, color: 'var(--muted)', display: 'block' }}>Espace récupérable</span>
+                        <b style={{ fontSize: 16, color: 'var(--a1)' }}>{diskJunkScanResult?.totalFormatted || '0 Mo'}</b>
                       </div>
                       <button
-                        className="btn"
+                        className="btn btn-primary"
                         onClick={cleanDiskJunk}
                         disabled={diskJunkCleaning || maintaining || !diskJunkScanResult?.totalMB || !!diskJunkScanResult?.errorMessage}
-                        style={{ padding: '10px 20px', fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}
                       >
-                        {diskJunkCleaning ? (
-                          <>
-                            <span className="spinner spinner-sm" /> Nettoyage en cours…
-                          </>
-                        ) : (
-                          <>
-                            <Trash2 size={14} />
-                            <span>Nettoyer et optimiser ({diskJunkScanResult?.totalFormatted || '0 Mo'})</span>
-                          </>
-                        )}
+                        <Trash2 size={14} />
+                        <span>{diskJunkCleaning ? 'Nettoyage…' : `Nettoyer (${diskJunkScanResult?.totalFormatted || '0 Mo'})`}</span>
                       </button>
                     </div>
                   </div>

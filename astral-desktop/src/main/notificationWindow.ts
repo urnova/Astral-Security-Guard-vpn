@@ -200,16 +200,16 @@ export function showAvastStyleDownloadScan({
     : '';
 
   const statusTitle =
-    isScanning ? 'Analyse du téléchargement en cours…' :
-    isThreat ? 'Menace bloquée dans le téléchargement' :
-    isSuspect ? 'Fichier téléchargé suspect' :
-    'Aucune menace détectée';
+    isScanning ? 'Vérification du fichier…' :
+    isThreat ? 'Fichier dangereux bloqué' :
+    isSuspect ? 'Fichier à vérifier' :
+    'Fichier sain';
 
   const statusDesc =
-    isScanning ? 'Vérification heuristique et intégrité des données...' :
-    isThreat ? `Composant malveillant neutralisé : ${threatName || 'Malware'}` :
-    isSuspect ? `${threatName || 'Anomalie de signature détectée'}` :
-    'Aucune charge hostile détectée par Windows Defender.';
+    isScanning ? 'Vanguard vérifie ce téléchargement avant son ouverture.' :
+    isThreat ? `Menace détectée : ${threatName || 'fichier malveillant'}` :
+    isSuspect ? `${threatName || 'Éditeur non vérifié ou comportement inhabituel'}` :
+    'Aucun danger détecté dans ce téléchargement.';
 
   const logoUrl = getLogoDataUrl();
 
@@ -420,7 +420,7 @@ export function showAvastStyleDownloadScan({
             <div class="brand">
               <span class="icon-box">${iconSvg}</span>
               ${logoUrl ? `<img src="${logoUrl}" class="logo-img" alt="" />` : ''}
-              <span>${isScanning ? 'SCANNER TÉLÉCHARGEMENT' : 'SENTINELLE TÉLÉCHARGEMENT'}</span>
+              <span>${isScanning ? 'VÉRIFICATION EN COURS' : 'TÉLÉCHARGEMENT PROTÉGÉ'}</span>
             </div>
             <div class="title">${escapeHtml(statusTitle)}</div>
             <div class="file-name">${escapeHtml(fileName)}</div>
@@ -430,7 +430,7 @@ export function showAvastStyleDownloadScan({
           ${!isMini ? `
           <div class="footer">
             <span>Vanguard Core v${app.getVersion() || "0.1.0"}</span>
-            <span>Moteur heuristique autonome</span>
+            <span>Protection téléchargements</span>
           </div>
           ` : ''}
         </div>

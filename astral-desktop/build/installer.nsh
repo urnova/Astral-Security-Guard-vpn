@@ -62,6 +62,15 @@
   DeleteRegValue HKCU "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Astral Vanguard.exe"
   Sleep 300
 
+  DetailPrint "Suppression du moteur VPN intégré..."
+  RMDir /r "$INSTDIR\resources\bin\openvpn"
+  RMDir /r "$APPDATA\Vanguard Core\vpn-engine"
+  RMDir /r "$APPDATA\Astral Vanguard\vpn-engine"
+  RMDir /r "$APPDATA\vanguard-core\vpn-engine"
+  RMDir /r "$APPDATA\astral-vanguard\vpn-engine"
+  RMDir /r "$APPDATA\Vanguard Core\vanguard_installers"
+  RMDir /r "$APPDATA\Astral Vanguard\vanguard_installers"
+
   ${ifNot} ${isUpdated}
     IfSilent preserve_userdata
     MessageBox MB_YESNO|MB_ICONQUESTION "Souhaitez-vous conserver vos configurations, historiques et profils utilisateurs Vanguard Core ?" IDYES preserve_userdata

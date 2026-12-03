@@ -42,6 +42,8 @@ export interface UserPreferences {
   autoUpdateEnabled: boolean; // automatic background download and quiet installation
   adminElevationEnabled: boolean; // user has acknowledged admin requirement
   aiBriefConsent?: 'granted' | 'declined' | 'unprompted'; // explicit consent for OVHcloud AI Endpoints
+  primaryVaultPath?: string;
+  knownVaultPaths?: string[];
   shields?: Record<string, boolean>;
   network?: {
     antiBufferbloat?: boolean;
@@ -101,6 +103,8 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   autoUpdateEnabled: true,
   adminElevationEnabled: true,
   aiBriefConsent: 'unprompted',
+  primaryVaultPath: '',
+  knownVaultPaths: [],
   shields: {
     realtime: true,
     behavioral: true,
@@ -171,6 +175,8 @@ export function loadPreferences(): UserPreferences {
           autoUpdateEnabled: typeof parsed.autoUpdateEnabled === 'boolean' ? parsed.autoUpdateEnabled : true,
           adminElevationEnabled: typeof parsed.adminElevationEnabled === 'boolean' ? parsed.adminElevationEnabled : true,
           aiBriefConsent: ['granted', 'declined', 'unprompted'].includes(parsed.aiBriefConsent) ? parsed.aiBriefConsent : 'unprompted',
+          primaryVaultPath: typeof parsed.primaryVaultPath === 'string' ? parsed.primaryVaultPath : '',
+          knownVaultPaths: Array.isArray(parsed.knownVaultPaths) ? parsed.knownVaultPaths.filter((p: any) => typeof p === 'string') : [],
           shields: typeof parsed.shields === 'object' && parsed.shields !== null
             ? { ...DEFAULT_PREFERENCES.shields, ...parsed.shields }
             : DEFAULT_PREFERENCES.shields,

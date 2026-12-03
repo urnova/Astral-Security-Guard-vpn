@@ -4,6 +4,7 @@ import SecurityTab from './components/tabs/SecurityTab';
 import PerformanceTab from './components/tabs/PerformanceTab';
 import NetworkTab from './components/tabs/NetworkTab';
 import GamingTab from './components/tabs/GamingTab';
+import GameLibraryTab from './components/tabs/GameLibraryTab';
 import VpnTab from './components/tabs/VpnTab';
 import VaultTab from './components/tabs/VaultTab';
 import SettingsTab from './components/tabs/SettingsTab';
@@ -197,6 +198,15 @@ export default function App() {
                   gamingActive={gamingModeActive}
                   currentGame={currentGame}
                   onGamingToggle={setGaming}
+                  onOpenLibrary={() => setActiveTab('games')}
+                />
+              </div>
+
+              <div className="tab-pane" style={{ height: '100%', display: activeTab === 'games' ? 'block' : 'none' }}>
+                <GameLibraryTab
+                  gamingActive={gamingModeActive}
+                  currentGame={currentGame}
+                  onOpenPerformance={() => setActiveTab('gaming')}
                 />
               </div>
 

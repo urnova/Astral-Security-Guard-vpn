@@ -90,7 +90,8 @@ export default function VaultTab() {
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
-  const [defaultVault, setDefaultVault] = useState<{ path: string; exists: boolean; hasVault: boolean; hasContent: boolean } | null>(null);
+  const [defaultVault, setDefaultVault] = useState<{ path: string; exists: boolean; hasVault: boolean; hasContent: boolean; primaryVaultPath?: string; primaryHasVault?: boolean } | null>(null);
+  const [knownVaults, setKnownVaults] = useState<Array<{ path: string; isPrimary: boolean }>>([]);
   const [showOpenForm, setShowOpenForm] = useState(false);
   const [confirmPlain, setConfirmPlain] = useState(false);
 
@@ -103,6 +104,20 @@ export default function VaultTab() {
         if (s.isOpen && s.vaultRoot) {
           setSelectedVaultPath(s.vaultRoot);
         }
+      }
+      if (api?.vault?.getDefaultPath) {
+        const def = await api.vault.getDefaultPath();
+        if (def) {
+          setDefaultVault(def);
+          const autoPath = def.primaryHasVault ? def.primaryVaultPath : def.hasVault ? def.path : '';
+          if (autoPath) {
+            setSelectedVaultPath((prev) => prev || autoPath);
+          }
+        }
+      }
+      if (api?.vault?.getKnownVaults) {
+        const list = await api.vault.getKnownVaults();
+        if (Array.isArray(list)) setKnownVaults(list);
       }
     } catch (e: any) {
       setError(e.message);
@@ -608,7 +623,7 @@ export default function VaultTab() {
                   readOnly
                   value={createPath}
                   placeholder="Sélectionnez un dossier vide..."
-                  style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+                  style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--text)' }}
                 />
                 <button className="btn btn-sm" onClick={() => handleSelectFolder('CREATE')}>
                   Parcourir...
@@ -627,7 +642,7 @@ export default function VaultTab() {
                   value={createPassword}
                   onChange={e => setCreatePassword(e.target.value)}
                   placeholder="Mot de passe robuste..."
-                  style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+                  style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--text)' }}
                 />
                 <button className="btn btn-ghost btn-icon" onClick={() => setShowPassword(p => !p)} title="Afficher/masquer">
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -638,12 +653,12 @@ export default function VaultTab() {
                 value={createConfirm}
                 onChange={e => setCreateConfirm(e.target.value)}
                 placeholder="Confirmer le mot de passe..."
-                style={{ width: '100%', padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+                style={{ width: '100%', padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--text)' }}
               />
             </div>
 
             {/* 3. Option Récupération */}
-            <div style={{ padding: 14, borderRadius: 6, background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)' }}>
+            <div style={{ padding: 14, borderRadius: 6, background: 'rgba(255,255,255,0.02)', border: '1px solid var(--line)' }}>
               <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -695,12 +710,12 @@ export default function VaultTab() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <KeyRound size={22} style={{ color: 'var(--warn)' }} />
               <div>
-                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Votre Clé de Secours Crockford</h3>
-                <span style={{ fontSize: 12, color: 'var(--dim)' }}>56 caractères Base32 avec détection d'erreurs CRC-32</span>
+                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>Votre clé de secours d’urgence</h3>
+                <span style={{ fontSize: 12, color: 'var(--dim)' }}>Permet de déverrouiller votre coffre si vous oubliez votre mot de passe</span>
               </div>
             </div>
 
-            <div style={{ padding: 14, borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--border)', textAlign: 'center' }}>
+            <div style={{ padding: 14, borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--line)', textAlign: 'center' }}>
               <code style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: 14, letterSpacing: '0.08em', color: 'var(--a1)', wordBreak: 'break-all' }}>
                 {createdRecoveryKey}
               </code>
@@ -717,7 +732,7 @@ export default function VaultTab() {
               </button>
             </div>
 
-            <div style={{ padding: 10, borderRadius: 6, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border)' }}>
+            <div style={{ padding: 10, borderRadius: 6, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--line)' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -752,7 +767,7 @@ export default function VaultTab() {
     return (
       <div className="tab-container" style={{ maxWidth: 680, margin: '40px auto', padding: '0 16px' }}>
         <div style={{ textAlign: 'center', marginBottom: 28 }}>
-          <div style={{ display: 'inline-flex', padding: 14, borderRadius: 16, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border)', marginBottom: 14 }}>
+          <div style={{ display: 'inline-flex', padding: 14, borderRadius: 16, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--line)', marginBottom: 14 }}>
             <FolderLock size={36} style={{ color: 'var(--a1)' }} />
           </div>
           <h1 style={{ fontFamily: 'Space Grotesk, sans-serif', fontSize: 24, fontWeight: 700, margin: '0 0 6px' }}>
@@ -787,41 +802,64 @@ export default function VaultTab() {
         <div className="card card-p" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {!selectedVaultPath && !showOpenForm && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <button className="btn btn-success" style={{ padding: '14px 18px', fontSize: 14, fontWeight: 700 }} onClick={startCreate}>
-                <Plus size={16} style={{ marginRight: 8 }} /> Créer mon coffre
+              <button className="btn btn-success" style={{ padding: '14px 18px', fontSize: 14, fontWeight: 700, justifyContent: 'center' }} onClick={startCreate}>
+                <Plus size={16} style={{ marginRight: 8 }} /> Créer mon coffre Vanguard
               </button>
-              <p style={{ margin: 0, fontSize: 11.5, color: 'var(--dim)', textAlign: 'center' }}>
-                Un emplacement local vous est proposé automatiquement ; vous pourrez en choisir un autre.
+              <p style={{ margin: 0, fontSize: 12, color: 'var(--dim)', textAlign: 'center' }}>
+                Votre coffre principal est créé automatiquement dans les fichiers sécurisés de Vanguard et retrouvé après chaque mise à jour.
               </p>
-              <button className="btn btn-ghost btn-sm" onClick={() => setShowOpenForm(true)}>
-                <FolderLock size={14} style={{ marginRight: 6 }} /> Ouvrir un coffre existant
-              </button>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'center', marginTop: 4 }}>
+                <button className="btn btn-ghost btn-sm" onClick={() => setShowOpenForm(true)}>
+                  <FolderLock size={14} style={{ marginRight: 6 }} /> Ouvrir un autre coffre (dossier / clé USB)
+                </button>
+                <button className="btn btn-ghost btn-sm" onClick={handleImportArchive}>
+                  <HardDrive size={14} style={{ marginRight: 6 }} /> Importer une sauvegarde (.vgv)
+                </button>
+              </div>
             </div>
           )}
           {(selectedVaultPath || showOpenForm) && (
           <>
           {/* Sélection du dossier */}
           <div>
-            <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 6 }}>
-              Dossier du coffre-fort
-            </label>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                {defaultVault?.primaryVaultPath && selectedVaultPath === defaultVault.primaryVaultPath
+                  ? 'Mon coffre principal Vanguard'
+                  : 'Coffre sélectionné'}
+              </label>
+              {knownVaults.length > 1 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {knownVaults.map((kv) => (
+                    <button
+                      key={kv.path}
+                      type="button"
+                      className={`btn btn-xs ${selectedVaultPath === kv.path ? 'btn-primary' : 'btn-ghost'}`}
+                      onClick={() => { setSelectedVaultPath(kv.path); setError(null); }}
+                    >
+                      {kv.isPrimary ? 'Coffre Vanguard' : kv.path.split(/[\\/]/).pop() || 'Coffre'}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <input
                 type="text"
                 readOnly
                 value={selectedVaultPath}
-                placeholder="Sélectionnez un dossier de coffre existant..."
-                style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+                placeholder="Choisissez un coffre local ou sur clé USB..."
+                style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--fg-1)' }}
               />
-              <button className="btn btn-sm" onClick={() => handleSelectFolder('UNLOCK')}>
-                Parcourir...
+              <button className="btn btn-sm" onClick={() => handleSelectFolder('UNLOCK')} title="Ouvrir un coffre depuis un autre dossier ou une clé USB">
+                Autre dossier / USB
               </button>
               <button
                 className="btn btn-ghost btn-sm"
                 onClick={handleImportArchive}
-                title="Décompresser et restaurer un coffre depuis une archive portable .vgv"
+                title="Restaurer un coffre depuis un fichier .vgv"
               >
-                <HardDrive size={13} style={{ marginRight: 6 }} /> Importer .vgv...
+                <HardDrive size={13} style={{ marginRight: 6 }} /> Importer .vgv
               </button>
             </div>
           </div>
@@ -829,13 +867,13 @@ export default function VaultTab() {
           {selectedVaultPath && (
             <>
               {/* Choix mode de déverrouillage */}
-              <div style={{ display: 'flex', gap: 12, borderBottom: '1px solid var(--border)', paddingBottom: 10 }}>
+              <div style={{ display: 'flex', gap: 12, borderBottom: '1px solid var(--line)', paddingBottom: 10 }}>
                 <button
                   className="btn btn-ghost btn-sm"
                   style={{ fontWeight: !useRecoveryUnlock ? 700 : 400, color: !useRecoveryUnlock ? 'var(--a1)' : 'var(--dim)' }}
                   onClick={() => setUseRecoveryUnlock(false)}
                 >
-                  <Lock size={13} style={{ marginRight: 6 }} /> Mot de passe
+                  <Lock size={13} style={{ marginRight: 6 }} /> Mot de passe du coffre
                 </button>
                 <button
                   className="btn btn-ghost btn-sm"
@@ -849,16 +887,16 @@ export default function VaultTab() {
               {!useRecoveryUnlock ? (
                 <div>
                   <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 6 }}>
-                    Mot de passe
+                    Mot de passe de ce coffre
                   </label>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <input
                       type={showPassword ? 'text' : 'password'}
                       value={unlockPassword}
                       onChange={e => setUnlockPassword(e.target.value)}
-                      placeholder="Mot de passe d'accès..."
+                      placeholder="Entrez le mot de passe propre à ce coffre..."
                       onKeyDown={e => e.key === 'Enter' && handleUnlock(false)}
-                      style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+                      style={{ flex: 1, padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--fg-1)' }}
                     />
                     <button className="btn btn-ghost btn-icon" onClick={() => setShowPassword(p => !p)}>
                       {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -868,7 +906,7 @@ export default function VaultTab() {
               ) : (
                 <div>
                   <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 6 }}>
-                    Clé de secours Crockford (14 groupes de 4 caractères)
+                    Clé de secours de ce coffre
                   </label>
                   <input
                     type="text"
@@ -876,7 +914,7 @@ export default function VaultTab() {
                     onChange={e => setUnlockRecoveryKey(e.target.value)}
                     placeholder="XXXX-XXXX-XXXX-XXXX-..."
                     onKeyDown={e => e.key === 'Enter' && handleUnlock(false)}
-                    style={{ width: '100%', fontFamily: 'JetBrains Mono, monospace', padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+                    style={{ width: '100%', fontFamily: 'JetBrains Mono, monospace', padding: '8px 12px', fontSize: 13, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--fg-1)' }}
                   />
                 </div>
               )}
@@ -888,16 +926,16 @@ export default function VaultTab() {
                   onClick={() => handleUnlock(false)}
                 >
                   {unlocking ? <RefreshCw size={14} className="spin" style={{ marginRight: 6 }} /> : <Unlock size={14} style={{ marginRight: 6 }} />}
-                  {unlocking ? 'Déverrouillage...' : 'Déverrouiller le coffre'}
+                  {unlocking ? 'Ouverture...' : 'Déverrouiller ce coffre'}
                 </button>
               </div>
             </>
           )}
 
-          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14, marginTop: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: 12, color: 'var(--dim)' }}>Vous n'avez pas encore de coffre ?</span>
+          <div style={{ borderTop: '1px solid var(--line)', paddingTop: 14, marginTop: 4, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: 12, color: 'var(--dim)' }}>Besoin d’un autre coffre indépendant ?</span>
             <button className="btn btn-ghost btn-sm" onClick={startCreate}>
-              <Plus size={14} style={{ marginRight: 6 }} /> Créer mon coffre
+              <Plus size={14} style={{ marginRight: 6 }} /> Créer un nouveau coffre
             </button>
           </div>
           </>
@@ -1046,7 +1084,7 @@ export default function VaultTab() {
           <select
             defaultValue="15"
             onChange={e => api?.vault?.setAutoLockDelay?.({ minutes: parseInt(e.target.value, 10) })}
-            style={{ marginTop: 4, width: '100%', padding: '4px 6px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }}
+            style={{ marginTop: 4, width: '100%', padding: '4px 6px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 4, color: 'var(--text)' }}
           >
             <option value="5">Après 5 min</option>
             <option value="15">Après 15 min</option>
@@ -1083,7 +1121,7 @@ export default function VaultTab() {
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder="Rechercher un fichier ou hash..."
-              style={{ width: '100%', padding: '6px 10px 6px 30px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 6, color: 'var(--text)' }}
+              style={{ width: '100%', padding: '6px 10px 6px 30px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 6, color: 'var(--text)' }}
             />
           </div>
         </div>
@@ -1141,7 +1179,7 @@ export default function VaultTab() {
 
       {/* Formulaire de changement de mot de passe inline */}
       {viewMode === 'CHANGE_PASSWORD' && (
-        <div className="card card-p" style={{ background: 'var(--surface)', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="card card-p" style={{ background: 'var(--surface)', border: '1px solid var(--line)', display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: 13, fontWeight: 700 }}>Changer le mot de passe d'accès au coffre</span>
             <button className="btn btn-ghost btn-xs" onClick={() => setViewMode('DEFAULT')}><X size={12} /></button>
@@ -1152,14 +1190,14 @@ export default function VaultTab() {
               value={newPassword}
               onChange={e => setNewPassword(e.target.value)}
               placeholder="Nouveau mot de passe (8+ car.)..."
-              style={{ flex: 1, padding: '6px 10px', fontSize: 12, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }}
+              style={{ flex: 1, padding: '6px 10px', fontSize: 12, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 4, color: 'var(--text)' }}
             />
             <input
               type="password"
               value={confirmNewPassword}
               onChange={e => setConfirmNewPassword(e.target.value)}
               placeholder="Confirmer nouveau mot de passe..."
-              style={{ flex: 1, padding: '6px 10px', fontSize: 12, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 4, color: 'var(--text)' }}
+              style={{ flex: 1, padding: '6px 10px', fontSize: 12, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 4, color: 'var(--text)' }}
             />
             <button className="btn btn-success btn-sm" disabled={changingPass || newPassword.length < 8} onClick={handleChangePassword}>
               Enregistrer
@@ -1172,7 +1210,7 @@ export default function VaultTab() {
       <div className="card" style={{ overflow: 'hidden' }}>
         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
           <thead>
-            <tr style={{ borderBottom: '1px solid var(--border)', background: 'rgba(255,255,255,0.02)', textAlign: 'left', color: 'var(--dim)' }}>
+            <tr style={{ borderBottom: '1px solid var(--line)', background: 'rgba(255,255,255,0.02)', textAlign: 'left', color: 'var(--dim)' }}>
               <th style={{ padding: '10px 14px', fontWeight: 600 }}>Nom du fichier virtuel</th>
               <th style={{ padding: '10px 14px', fontWeight: 600, width: 100 }}>Taille</th>
               <th style={{ padding: '10px 14px', fontWeight: 600, width: 140 }}>Empreinte SHA-256</th>

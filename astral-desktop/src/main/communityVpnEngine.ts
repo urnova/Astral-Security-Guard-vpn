@@ -22,6 +22,8 @@ import dns from 'node:dns';
 import * as electron from 'electron';
 const app = (electron as any)?.app || (electron as any)?.default?.app;
 import { logger } from './logger.ts';
+import { isAdmin } from './adminHelper.ts';
+import { openVpnInstaller } from './openvpnInstaller.ts';
 import { runPowerShell } from './psHelper.ts';
 import { StrictOvpnParser } from './ovpnParser.ts';
 import { VpnRoutingEngine, type RouteEntry, type RoutingEvaluation, type RoutePatternType } from './vpnRouting.ts';
@@ -235,6 +237,11 @@ class CommunityVpnEngine {
   public findOpenVpnBinary(): string | null {
     if (this.customFindBinary) {
       return this.customFindBinary();
+    }
+
+    const managed = openVpnInstaller.findManagedVanguardBinary();
+    if (managed.binaryPath && fs.existsSync(managed.binaryPath)) {
+      return managed.binaryPath;
     }
 
     const currentDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
@@ -861,9 +868,9 @@ class CommunityVpnEngine {
             logger.warn(`[VPN] Erreur d'exécution du processus OpenVPN: ${procErr.message}`);
             await this.cleanupResources();
             this.connectionState = 'error';
-            this.statusMessage = `Erreur d'exécution OpenVPN : ${procErr.message}`;
+            this.statusMessage = `Erreur de connexion VPN : ${procErr.message}`;
             if (onStateChange) onStateChange(this.getStatus());
-            safeResolve({ success: false, message: `Erreur d'exécution OpenVPN : ${procErr.message}` });
+            safeResolve({ success: false, message: `Erreur de connexion VPN : ${procErr.message}` });
           });
 
           this.activeProcess.on('exit', async (code) => {
@@ -877,6 +884,45 @@ class CommunityVpnEngine {
             }
             await this.cleanupResources();
           });
+        } else if (openVpnInstaller.isManagedVanguardBinary(openVpnBin) && !this.customInteractiveClient) {
+          // Moteur intégré Vanguard Core (exécution autonome sans service externe)
+          if (process.platform === 'win32' && !isAdmin(true)) {
+            clearTimeout(connectionTimeout);
+            await this.cleanupResources();
+            this.connectionState = 'error';
+            const adminMsg = 'Droits administrateur requis pour activer le tunnel VPN. Relancez Vanguard Core en administrateur.';
+            this.statusMessage = adminMsg;
+            if (onStateChange) onStateChange(this.getStatus());
+            return safeResolve({ success: false, message: adminMsg });
+          }
+
+          const hasStdinPayload = Boolean(mgmtPrep.stdinPayload);
+          const args = ['--config', this.activeTempConfigPath!, '--windows-driver', 'wintun', ...mgmtPrep.args, '--verb', '3'];
+          this.activeProcess = cp.spawn(openVpnBin, args, {
+            cwd: path.dirname(openVpnBin),
+            windowsHide: true,
+            stdio: [hasStdinPayload ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+          });
+
+          if (hasStdinPayload && this.activeProcess.stdin) {
+            try {
+              this.activeProcess.stdin.write(mgmtPrep.stdinPayload);
+              this.activeProcess.stdin.end();
+            } catch {}
+          }
+
+          this.activeProcess.on('error', async (procErr: Error) => {
+            if (this.currentAttemptId !== attemptId) return;
+            clearTimeout(connectionTimeout);
+            logger.warn(`[VPN] Erreur du moteur interne : ${procErr.message}`);
+            await this.cleanupResources();
+            this.connectionState = 'error';
+            this.statusMessage = `Erreur moteur VPN : ${procErr.message}`;
+            if (onStateChange) onStateChange(this.getStatus());
+            safeResolve({ success: false, message: `Erreur moteur VPN : ${procErr.message}` });
+          });
+
+          logger.info(`[VPN Vanguard] Moteur interne démarré (${openVpnBin})`);
         } else {
           // Parcours officiel via le Service Interactif OpenVPN (iservice)
           const interactiveClient = this.customInteractiveClient || openvpnInteractiveClient;
@@ -1008,7 +1054,7 @@ class CommunityVpnEngine {
 
               safeResolve({
                 success: true,
-                message: `Connecté au relais communautaire [${server.country}]. Sortie vérifiée.`,
+                message: `Connecté au serveur [${server.country}]. Connexion vérifiée.`,
               });
               break;
             case 'RECONNECTING':
@@ -1042,9 +1088,9 @@ class CommunityVpnEngine {
               clearTimeout(connectionTimeout);
               this.connectionState = 'connected';
               this.connectedSince = Date.now();
-              this.statusMessage = `Connecté au relais communautaire [${server.country}].`;
+              this.statusMessage = `Connecté au serveur [${server.country}].`;
               if (onStateChange) onStateChange(this.getStatus());
-              safeResolve({ success: true, message: `Connecté au relais communautaire [${server.country}].` });
+              safeResolve({ success: true, message: `Connecté au serveur [${server.country}].` });
             }
           });
 

@@ -22,12 +22,12 @@ interface ScheduledScan {
 }
 
 const SHIELDS: Shield_[] = [
-  { key: 'rt',   label: 'Bouclier de fichiers temps réel',  desc: 'Contrôle chaque fichier exécuté ou ouvert',  icon: <Shield size={16} /> },
-  { key: 'dl',   label: 'Sentinelle téléchargements',       desc: 'Analyse et bloque les archives douteuses',   icon: <Search size={16} /> },
-  { key: 'mem',  label: 'Heuristique mémoire vive',         desc: 'Surveille injections et processus suspects', icon: <Bug size={16} /> },
-  { key: 'fw',   label: 'Pare-feu Windows Avancé',          desc: 'Filtrage des flux domaine, privé et public', icon: <Globe size={16} /> },
-  { key: 'ds',   label: 'Protection anti-ransomware',       desc: 'Verrouillage des dossiers sensibles',        icon: <Lock size={16} /> },
-  { key: 'tele', label: 'Filtre de réputation web & DNS',   desc: 'Interception des domaines malveillants',      icon: <Zap size={16} /> },
+  { key: 'rt',  label: 'Antivirus en temps réel',       desc: 'Vérifie automatiquement chaque fichier et application que vous ouvrez', icon: <Shield size={16} /> },
+  { key: 'dl',  label: 'Contrôle des téléchargements',  desc: 'Analyse vos nouveaux téléchargements et clés USB avant ouverture',    icon: <Search size={16} /> },
+  { key: 'pua', label: 'Blocage logiciels indésirables',desc: 'Bloque les programmes publicitaires, adwares et installeurs douteux',   icon: <Bug size={16} /> },
+  { key: 'fw',  label: 'Pare-feu Windows',              desc: 'Filtre les connexions réseau entrantes et sortantes non autorisées',    icon: <Globe size={16} /> },
+  { key: 'ds',  label: 'Protection anti-ransomware',    desc: 'Empêche les applis inconnues de modifier vos dossiers personnels',       icon: <Lock size={16} /> },
+  { key: 'net', label: 'Protection liens & sites web',  desc: 'Bloque l’accès aux adresses malveillantes connues via Defender',        icon: <Zap size={16} /> },
 ];
 
 function Toggle({ checked, onChange, disabled = false }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
@@ -41,7 +41,7 @@ function Toggle({ checked, onChange, disabled = false }: { checked: boolean; onC
 }
 
 export default function SecurityTab() {
-  const [shields, setShields]         = useState<Record<string, boolean>>({ rt: true, dl: true, mem: true, fw: true, ds: true, tele: true });
+  const [shields, setShields]         = useState<Record<string, boolean>>({ rt: true, dl: true, pua: true, fw: true, ds: false, net: true });
   const [scanning, setScanning]       = useState(false);
   const [scanPhase, setScanPhase]     = useState('');
   const [scanDone, setScanDone]       = useState<string | null>(null);
@@ -102,10 +102,18 @@ export default function SecurityTab() {
       if (s) {
         setShields(prev => ({
           ...prev,
-          rt: Boolean(s.RealTimeProtectionEnabled ?? s.realTimeProtection ?? prev.rt),
-          fw: Boolean(s.FirewallEnabled ?? prev.fw),
-          ds: Boolean(s.controlledFolderAccess ?? prev.ds),
+          rt:  Boolean(s.RealTimeProtectionEnabled ?? s.realTimeProtection ?? prev.rt),
+          fw:  Boolean(s.FirewallEnabled ?? prev.fw),
+          ds:  Boolean(s.ControlledFolderAccessEnabled ?? s.controlledFolderAccess ?? prev.ds),
+          pua: Boolean(s.PUAProtectionEnabled ?? prev.pua),
+          net: Boolean(s.NetworkProtectionEnabled ?? prev.net),
         }));
+      }
+    }).catch(() => {});
+
+    api.getScannerConfig?.().then((res: any) => {
+      if (res?.config && typeof res.config.enabled === 'boolean') {
+        setShields(prev => ({ ...prev, dl: res.config.enabled }));
       }
     }).catch(() => {});
 
@@ -347,7 +355,17 @@ export default function SecurityTab() {
       api?.saveUserProfile?.({ shields: updated }).catch(() => {});
       return updated;
     });
-    if (key === 'rt' || key === 'fw' || key === 'ds') {
+    if (key === 'dl') {
+      try {
+        await api?.saveScannerConfig?.({ enabled: val });
+        setNotice(val ? 'Contrôle des téléchargements activé.' : 'Contrôle des téléchargements suspendu.');
+        setTimeout(() => setNotice(''), 3000);
+      } catch (err: any) {
+        setNotice(err?.message || 'Erreur lors de la mise à jour du scanner.');
+      }
+      return;
+    }
+    if (key === 'rt' || key === 'fw' || key === 'ds' || key === 'pua' || key === 'net') {
       try {
         const res = await api?.setDefenderOption?.({ option: key, value: val });
         if (res && res.success === false) {
@@ -356,7 +374,7 @@ export default function SecurityTab() {
             api?.saveUserProfile?.({ shields: reverted }).catch(() => {});
             return reverted;
           });
-          setNotice(res.error || 'Modification refusée par Windows Defender.');
+          setNotice(res.error || 'Modification bloquée par la sécurité Windows (Tamper Protection ou droits requis).');
           setTimeout(() => setNotice(''), 4500);
         }
       } catch (err: any) {
@@ -415,7 +433,7 @@ export default function SecurityTab() {
         <div className="page-header">
           <div>
             <h1>Sécurité</h1>
-            <p className="sub">Protection multi-moteur unifiée : Astral Heuristique, Microsoft Defender et intégrité système.</p>
+            <p className="sub">Analysez votre ordinateur, gérez les modules de protection Windows et contrôlez vos fichiers isolés.</p>
           </div>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             {notice && (
@@ -563,7 +581,7 @@ export default function SecurityTab() {
                 </button>
               ) : (
                 <button className="btn" style={{ padding: '13px 32px' }} onClick={startScan}>
-                  <Play size={16} /> Lancer l'analyse multi-moteur
+                  <Play size={16} /> Lancer l'analyse
                 </button>
               )}
             </div>
@@ -575,10 +593,10 @@ export default function SecurityTab() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                 <div className="lbl" style={{ margin: 0 }}>
                   {remediating
-                    ? 'Journal de remédiation & éradication'
+                    ? 'Nettoyage en cours'
                     : scanning
-                    ? 'Journal d\'analyse multi-moteurs en direct'
-                    : 'Statut de protection & surveillance'}
+                    ? 'Analyse en cours'
+                    : 'État de votre protection'}
                 </div>
                 {(scanning || remediating) && (
                   <span style={{ fontSize: 11, color: remediating ? '#ef4444' : 'var(--a1)', fontWeight: 600 }}>
@@ -686,26 +704,26 @@ export default function SecurityTab() {
                       <div>• Durée d'analyse : <strong style={{ color: 'var(--text)' }}>{duration > 0 ? `${duration} s` : '—'}</strong></div>
                     </div>
                     <div style={{ textAlign: 'left', fontSize: 11, color: 'var(--dim)' }}>
-                      <div>• Surveillance résidente : <strong style={{ color: 'var(--ok)' }}>Active</strong></div>
-                      <div>• Moteur Defender : <strong style={{ color: 'var(--ok)' }}>Conforme</strong></div>
+                      <div>• Antivirus Windows : <strong style={{ color: shields.rt ? 'var(--ok)' : 'var(--warn)' }}>{shields.rt ? 'Actif' : 'À vérifier'}</strong></div>
+                      <div>• Pare-feu : <strong style={{ color: shields.fw ? 'var(--ok)' : 'var(--warn)' }}>{shields.fw ? 'Actif' : 'Désactivé'}</strong></div>
                     </div>
                   </div>
                 </div>
               ) : (
                 <div style={{ padding: '24px 18px', background: 'rgba(255,255,255,0.015)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', textAlign: 'center', margin: '10px 0' }}>
-                  <ShieldCheck size={38} style={{ color: '#4ade80', margin: '0 auto 10px' }} />
-                  <b style={{ fontSize: 13, color: 'var(--text)', display: 'block' }}>Système prêt pour une analyse de sécurité</b>
-                  <p style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 4, maxWidth: 380, margin: '6px auto 0', lineHeight: 1.55 }}>
-                    Vanguard Core coordonne le moteur heuristique local, Microsoft Defender et l'analyse d'intégrité pour contrôler vos fichiers et la mémoire vive.
+                  <ShieldCheck size={38} style={{ color: 'var(--ok)', margin: '0 auto 10px' }} />
+                  <b style={{ fontSize: 13, color: 'var(--text)', display: 'block' }}>Votre PC est prêt pour une vérification</b>
+                  <p style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 4, maxWidth: 400, margin: '6px auto 0', lineHeight: 1.55 }}>
+                    Choisissez une analyse rapide (zones sensibles Windows), approfondie (tous vos disques) ou personnalisée sur un dossier précis.
                   </p>
-                  <div style={{ display: 'flex', justifyContent: 'center', gap: 16, marginTop: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'center', gap: 20, marginTop: 14 }}>
                     <div style={{ textAlign: 'left', fontSize: 11, color: 'var(--dim)' }}>
-                      <div>• Surveillance résidente : <strong style={{ color: 'var(--ok)' }}>Active</strong></div>
-                      <div>• Base YARA-X : <strong style={{ color: 'var(--ok)' }}>Compilée</strong></div>
+                      <div>• Antivirus Windows : <strong style={{ color: shields.rt ? 'var(--ok)' : 'var(--warn)' }}>{shields.rt ? 'Actif' : 'Désactivé'}</strong></div>
+                      <div>• Téléchargements : <strong style={{ color: shields.dl ? 'var(--ok)' : 'var(--muted)' }}>{shields.dl ? 'Surveillés' : 'En pause'}</strong></div>
                     </div>
                     <div style={{ textAlign: 'left', fontSize: 11, color: 'var(--dim)' }}>
-                      <div>• Pare-feu système : <strong style={{ color: 'var(--ok)' }}>Filtrage actif</strong></div>
-                      <div>• Moteur Defender : <strong style={{ color: 'var(--ok)' }}>Synchronisé</strong></div>
+                      <div>• Pare-feu Windows : <strong style={{ color: shields.fw ? 'var(--ok)' : 'var(--warn)' }}>{shields.fw ? 'Actif' : 'Désactivé'}</strong></div>
+                      <div>• Quarantaine : <strong style={{ color: 'var(--text)' }}>{quarantineItems.length} fichier{quarantineItems.length > 1 ? 's' : ''}</strong></div>
                     </div>
                   </div>
                 </div>

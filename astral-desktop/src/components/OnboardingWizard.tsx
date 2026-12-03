@@ -311,8 +311,8 @@ export default function OnboardingWizard({
               >
                 <Shield size={20} style={{ color: 'var(--a1)', flexShrink: 0, marginTop: 2 }} />
                 <div>
-                  <strong style={{ color: 'var(--text)', display: 'block', marginBottom: 2 }}>Garantie de souveraineté locale</strong>
-                  Aucun identifiant, aucune clé de chiffrement et aucune télémétrie comportementale ne sont transmis à des serveurs tiers. L'intégralité du traitement s'exécute en local.
+                  <strong style={{ color: 'var(--text)', display: 'block', marginBottom: 2 }}>Confidentialité totale sur votre PC</strong>
+                  Vos fichiers, mots de passe et données personnelles restent strictement sur votre ordinateur. Aucune donnée sensible n’est envoyée sans votre accord.
                 </div>
               </div>
             </div>
@@ -469,38 +469,38 @@ export default function OnboardingWizard({
                   <span style={{ fontSize: 13, fontWeight: 600 }}>Vanguard Vault (Coffre-fort local)</span>
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--muted)', margin: 0, lineHeight: 1.5 }}>
-                  Chiffrement de niveau bancaire (Argon2id + XChaCha20-Poly1305). <strong>Important :</strong> le kit de récupération d'urgence (phrase Crockford) doit être conservé sur support papier ou clé hors-ligne, jamais dans le coffre lui-même. La création d'un coffre se fait à votre rythme depuis l'onglet dédié.
+                  Protège vos documents personnels par mot de passe sur votre appareil. Chaque coffre dispose de son propre mot de passe et d’une clé d’urgence à conserver en lieu sûr (hors du coffre).
                 </p>
               </div>
 
-              {/* Brief IA Quotidien */}
+              {/* Brief du jour */}
               <div style={{ padding: 12, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                     <Bot size={16} style={{ color: 'var(--a1)' }} />
-                    <span style={{ fontSize: 13, fontWeight: 600 }}>Brief IA Quotidien</span>
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>Brief quotidien intelligent</span>
                   </div>
                   <button
                     type="button"
                     className={`btn btn-xs ${aiBriefConsent === 'granted' ? 'btn-primary' : 'btn-ghost'}`}
                     onClick={() => setAiBriefConsent(prev => prev === 'granted' ? 'declined' : 'granted')}
                   >
-                    {aiBriefConsent === 'granted' ? 'Cloud Souverain Actif' : 'Mode Local Déterministe'}
+                    {aiBriefConsent === 'granted' ? 'Résumé amélioré activé' : 'Résumé 100 % local'}
                   </button>
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--muted)', margin: 0, lineHeight: 1.5 }}>
-                  Synthèse quotidienne de votre sécurité. Par défaut, l'analyse fonctionne en mode 100% déterministe local. L'activation du modèle souverain (OVHcloud AI Endpoints) requiert votre accord explicite ci-dessus.
+                  Affiche chaque jour l’état de votre PC en langage clair. Vous pouvez choisir le mode local ou activer le résumé intelligent en ligne ci-dessus.
                 </p>
               </div>
 
-              {/* VPN Communautaire */}
+              {/* VPN */}
               <div style={{ padding: 12, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
                   <Globe size={16} style={{ color: 'var(--a1)' }} />
-                  <span style={{ fontSize: 13, fontWeight: 600 }}>VPN Communautaire (v0.1.6 pré-release)</span>
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>VPN & Confidentialité intégrés</span>
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--muted)', margin: 0, lineHeight: 1.5 }}>
-                  Tunneling chiffré basé sur OpenVPN et l'adaptateur virtuel Wintun. En pré-release v0.1.6, l'accès requiert la présence d'OpenVPN et dépend de la disponibilité des serveurs communautaires sans garantie de contournement DPI.
+                  Chiffre votre connexion et change votre adresse IP en un clic grâce au moteur VPN intégré directement dans Vanguard Core.
                 </p>
               </div>
             </div>
@@ -533,9 +533,9 @@ export default function OnboardingWizard({
                 <Cpu size={18} style={{ color: 'var(--a1)', flexShrink: 0, marginTop: 2 }} />
                 <div>
                   <strong style={{ color: 'var(--text)', display: 'block', marginBottom: 2 }}>
-                    Exécution en mode utilisateur standard (asInvoker)
+                    Autorisations Windows à la demande
                   </strong>
-                  Vanguard Core démarre sans élévation de privilèges permanente et ne modifie aucun service Windows. Les opérations sensibles (configuration DNS, adaptateurs réseau, exclusions antivirus) sollicitent l'accord UAC ponctuellement à la demande via un helper sécurisé sur catalogue fermé.
+                  Vanguard ne demande une confirmation administrateur que lorsque c’est indispensable (réseau, exclusions de protection, VPN).
                 </div>
               </div>
 
@@ -556,8 +556,8 @@ export default function OnboardingWizard({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Réduire dans la zone de notification (Systray)</div>
-                    <div className="setting-desc">La fermeture de la fenêtre masque l'interface tout en conservant la sentinelle active</div>
+                    <div className="setting-title">Réduire dans la zone de notification Windows</div>
+                    <div className="setting-desc">Garder la protection active en arrière-plan lorsque vous fermez la fenêtre</div>
                   </div>
                   <div
                     className={`sw ${minimizeToTray ? 'on' : ''}`}
@@ -570,8 +570,8 @@ export default function OnboardingWizard({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <div className="setting-title">Overlay Gaming & Mesures in-game</div>
-                    <div className="setting-desc">Permet d'afficher les compteurs FPS et latence en jeu via <span className="kbd">Ctrl</span>+<span className="kbd">Shift</span>+<span className="kbd">O</span> (désactivé par défaut)</div>
+                    <div className="setting-title">Compteur FPS en jeu</div>
+                    <div className="setting-desc">Affiche vos FPS et l’activité PC à l’écran via <span className="kbd">Ctrl</span>+<span className="kbd">Maj</span>+<span className="kbd">O</span></div>
                   </div>
                   <div
                     className={`sw ${hudEnabled ? 'on' : ''}`}

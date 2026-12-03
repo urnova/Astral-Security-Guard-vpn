@@ -1,16 +1,17 @@
 import { useEffect, useRef } from 'react';
 import {
-  Home, Shield, Wrench, Gauge, Wifi, Lock, Settings, ChevronRight, FolderLock
+  Home, Shield, Wrench, Gauge, Wifi, Lock, Settings, ChevronRight, FolderLock, Gamepad2
 } from 'lucide-react';
 
 const NAV = [
-  { id: 'dashboard',   label: "Vue d'ensemble", Icon: Home },
-  { id: 'security',    label: 'Sécurité',       Icon: Shield },
-  { id: 'performance', label: 'Maintenance',    Icon: Wrench },
-  { id: 'gaming',      label: 'Performance',    Icon: Gauge },
-  { id: 'network',     label: 'Réseau',         Icon: Wifi },
-  { id: 'vpn',         label: 'VPN',            Icon: Lock },
-  { id: 'vault',       label: 'Vault',          Icon: FolderLock },
+  { id: 'dashboard',   label: "Vue d'ensemble",    Icon: Home },
+  { id: 'security',    label: 'Sécurité',          Icon: Shield },
+  { id: 'performance', label: 'Maintenance',       Icon: Wrench },
+  { id: 'gaming',      label: 'Performance',       Icon: Gauge },
+  { id: 'games',       label: 'Bibliothèque Jeux', Icon: Gamepad2 },
+  { id: 'network',     label: 'Réseau',            Icon: Wifi },
+  { id: 'vpn',         label: 'VPN',               Icon: Lock },
+  { id: 'vault',       label: 'Vault',             Icon: FolderLock },
 ];
 
 interface Props {
@@ -30,7 +31,6 @@ export default function Sidebar({
   const pillRef = useRef<HTMLDivElement>(null);
   const navRef  = useRef<HTMLDivElement>(null);
 
-  // Animate pill to active item
   useEffect(() => {
     if (!navRef.current || !pillRef.current) return;
     const buttons = navRef.current.querySelectorAll('button[data-id]');
@@ -56,7 +56,6 @@ export default function Sidebar({
       <div className="sidebar-label">Navigation</div>
 
       <div className="sidebar-nav" ref={navRef}>
-        {/* Animated pill */}
         <div className="sidebar-pill" ref={pillRef} style={{ opacity: 0 }} />
 
         {NAV.map(({ id, label, Icon }) => (
@@ -80,7 +79,6 @@ export default function Sidebar({
 
       <div style={{ flex: 1 }} />
 
-      {/* User footer */}
       <div
         className={`sidebar-user${activeTab === 'settings' ? ' active' : ''}`}
         onClick={() => (onSettings ? onSettings() : onTabChange('settings'))}

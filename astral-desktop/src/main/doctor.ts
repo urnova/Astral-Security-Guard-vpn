@@ -5,6 +5,7 @@ import { createRollbackSnapshot } from './rollback';
 import { detectThirdPartyVpn } from './vpn';
 import { executePrivilegedAction } from './privilegedHelper';
 import { measureNativePing, measureProbeSeries } from './nativePing';
+import { notificationManager } from './notificationManager';
 
 export type SystemMode = 'gaming' | 'office' | 'shield' | 'eco';
 
@@ -264,6 +265,8 @@ function setupWatchdog(win: BrowserWindow) {
 
   if (!watchdogEnabled) return;
 
+  let lastNetAlertAt = 0;
+
   const measurePing = async () => {
     try {
       // Éviter tout trafic réseau en arrière-plan lorsque Vanguard est réduit dans la zone de notification
@@ -271,6 +274,30 @@ function setupWatchdog(win: BrowserWindow) {
       const ping = await measureNativePing('1.1.1.1', 443, 1500);
       if (ping > 0 && !win.isDestroyed()) {
         win.webContents.send('doctor:ping-update', { ping });
+      }
+      const now = Date.now();
+      if (now - lastNetAlertAt > 5 * 60 * 1000) {
+        if (ping < 0) {
+          lastNetAlertAt = now;
+          notificationManager.emit({
+            category: 'network',
+            severity: 'warning',
+            title: 'Connexion Internet interrompue',
+            message: 'Le test réseau ne répond plus. Vérifiez votre box, le Wi-Fi ou votre VPN.',
+            dedupKey: 'network-watchdog-unreachable',
+            actionTarget: { tab: 'network' },
+          });
+        } else if (ping >= watchdogThresholdMs) {
+          lastNetAlertAt = now;
+          notificationManager.emit({
+            category: 'network',
+            severity: 'warning',
+            title: 'Connexion ralentie détectée',
+            message: `La latence actuelle atteint ${ping} ms. Un test DNS ou une vérification réseau peut aider.`,
+            dedupKey: 'network-watchdog-high-ping',
+            actionTarget: { tab: 'network' },
+          });
+        }
       }
     } catch {}
   };

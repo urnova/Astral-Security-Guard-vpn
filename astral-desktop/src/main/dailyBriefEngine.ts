@@ -212,61 +212,61 @@ export class DailyBriefEngine {
     // Construction déterministe des observations multi-dimensions
     // Protection
     let protStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
-    let protDetail = 'Antivirus et protection temps réel opérationnels.';
+    let protDetail = 'Protection Windows active.';
     if (threatsCount > 0) {
       protStatus = 'alert';
-      protDetail = `${threatsCount} élément(s) suspect(s) détecté(s) nécessitant votre attention.`;
+      protDetail = `${threatsCount} élément${threatsCount > 1 ? 's' : ''} suspect${threatsCount > 1 ? 's' : ''} détecté${threatsCount > 1 ? 's' : ''}.`;
     } else if (antivirusActive === false || realtimeActive === false) {
       protStatus = 'warning';
-      protDetail = 'Protection résidente ou temps réel désactivée.';
+      protDetail = 'La protection en temps réel est coupée.';
     } else if (antivirusActive === null) {
       protStatus = 'unknown';
-      protDetail = 'État de la protection Defender non disponible.';
+      protDetail = 'Statut Windows Defender indisponible.';
     }
 
     // Stockage
     let storStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
-    let storDetail = `Espace disque disponible : ${diskFreeGB} Go libres (${diskUsedPercent}% utilisé).`;
+    let storDetail = `${diskFreeGB} Go libres sur C: (${diskUsedPercent}% utilisé).`;
     if (diskUsedPercent >= 92 || diskFreeGB < 15) {
       storStatus = 'alert';
-      storDetail = `Espace critique sur le lecteur C: (${diskFreeGB} Go restants, ${diskUsedPercent}% saturé).`;
+      storDetail = `Disque C: saturé (${diskFreeGB} Go libres, ${diskUsedPercent}%).`;
     } else if (diskUsedPercent >= 80 || diskFreeGB < 30) {
       storStatus = 'warning';
-      storDetail = `Stockage C: modérément chargé (${diskFreeGB} Go restants, ${diskUsedPercent}%).`;
+      storDetail = `Espace disque réduit sur C: (${diskFreeGB} Go restants).`;
     }
 
     // Charge
     let workStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
-    let workDetail = `Mémoire vive stable (${ramUsedGB} / ${ramTotalGB} Go, ${ramPercent}%).`;
+    let workDetail = `Mémoire stable : ${ramUsedGB} Go utilisés sur ${ramTotalGB} Go (${ramPercent}%).`;
     if (ramPercent >= 90) {
       workStatus = 'warning';
-      workDetail = `Consommation mémoire élevée (${ramPercent}%, ${ramUsedGB} / ${ramTotalGB} Go utilisés).`;
+      workDetail = `Mémoire très sollicitée (${ramPercent}%, ${ramUsedGB} / ${ramTotalGB} Go).`;
     }
 
     // Réseau
     let netStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
     let netDetail = networkLatencyMs !== null
-      ? `Latence vers DNS Cloudflare : ${networkLatencyMs} ms.`
-      : 'Connectivité réseau opérationnelle.';
+      ? `Connexion réactive (${networkLatencyMs} ms).`
+      : 'Connexion active.';
 
     const observations: BriefObservations = {
-      protection: { status: protStatus, label: 'Protection', detail: protDetail },
-      storage:    { status: storStatus, label: 'Stockage', detail: storDetail },
-      workload:   { status: workStatus, label: 'Charge système', detail: workDetail },
-      network:    { status: netStatus, label: 'Réseau', detail: netDetail },
+      protection: { status: protStatus, label: 'Sécurité', detail: protDetail },
+      storage:    { status: storStatus, label: 'Disque C:', detail: storDetail },
+      workload:   { status: workStatus, label: 'Mémoire RAM', detail: workDetail },
+      network:    { status: netStatus, label: 'Connexion', detail: netDetail },
     };
 
     // Actions contextuelles décidées par le code
     const actions: ContextualAction[] = [];
     if (protStatus === 'alert' || protStatus === 'warning') {
-      actions.push({ id: 'security-remediate', label: 'Examiner la sécurité', tabTarget: 'security' });
+      actions.push({ id: 'security-remediate', label: 'Ouvrir la sécurité', tabTarget: 'security' });
     }
     if (storStatus === 'alert' || storStatus === 'warning') {
-      actions.push({ id: 'disk-cleanup', label: 'Libérer de l\'espace disque', tabTarget: 'performance' });
+      actions.push({ id: 'disk-cleanup', label: 'Nettoyer le disque', tabTarget: 'performance' });
     }
     if (actions.length === 0) {
-      actions.push({ id: 'security-scan', label: 'Lancer une analyse', tabTarget: 'security' });
-      actions.push({ id: 'maintenance-center', label: 'Centre de maintenance', tabTarget: 'performance' });
+      actions.push({ id: 'security-scan', label: 'Analyser le PC', tabTarget: 'security' });
+      actions.push({ id: 'maintenance-center', label: 'Optimiser & nettoyer', tabTarget: 'performance' });
     }
 
     return { telemetry, observations, actions };
@@ -279,16 +279,17 @@ export class DailyBriefEngine {
     const hasThreats = obs.protection.status === 'alert';
     const isDefenderDown = obs.protection.status === 'warning';
     const isDiskFull = obs.storage.status === 'alert';
+    const isRamHigh = obs.workload.status === 'warning';
 
-    let headline = 'Système sous surveillance active';
+    let headline = 'Tout est en ordre sur votre PC';
     if (hasThreats) {
-      headline = 'Alerte sécurité : Action requise sur des éléments suspects';
+      headline = 'Menace détectée — action recommandée';
     } else if (isDefenderDown) {
-      headline = 'Attention : Protection résidente à vérifier';
+      headline = 'Votre protection antivirus est désactivée';
     } else if (isDiskFull) {
-      headline = 'Stockage système : Espace disque C: presque saturé';
-    } else if (obs.protection.status === 'ok' && obs.storage.status === 'ok') {
-      headline = 'Système opérationnel : Aucune anomalie détectée';
+      headline = 'Votre disque principal manque d’espace';
+    } else if (isRamHigh) {
+      headline = 'Votre mémoire vive est fortement sollicitée';
     }
 
     const parts: string[] = [];
@@ -304,12 +305,12 @@ export class DailyBriefEngine {
    * Exécution de l'appel HTTP distant sécurisé vers OVHcloud AI Endpoints
    */
   private async executeOvhRequest(payload: SafeBriefPayload): Promise<{ content: string; rateLimitRemaining?: number; retryAfter?: number }> {
-    const prompt = `Tu es l'assistant de sécurité Vanguard. Rédige un bref résumé factuel en français (3 à 4 phrases maximum, style direct, sobre et rassurant) pour l'utilisateur sur l'état de son PC, à partir de ces indicateurs stricts :
-- Protection antivirus : ${payload.antivirusActive ? 'Active' : 'Inconnue/Arrêtée'}, Menaces actives : ${payload.threatsCount}
-- Disque C: ${payload.diskUsedPercent}% utilisé (${payload.diskFreeGB} Go libres sur ${payload.diskTotalGB} Go)
-- Mémoire vive : ${payload.ramPercent}% (${payload.ramUsedGB} Go sur ${payload.ramTotalGB} Go)
-- Système en cours d'exécution depuis : ${payload.osUptimeHours}h
-Ne cite aucun nom de modèle ni de formule mathématique. Si une alerte existe sur le disque ou la protection, mets-la en avant.`;
+    const prompt = `Rédige un point court et naturel en français (2 phrases simples, sans jargon technique, ton humain et clair, comme pour un particulier) sur l'état actuel du PC à partir de ces données :
+- Protection antivirus : ${payload.antivirusActive ? 'Active' : 'Arrêtée'}, Menaces détectées : ${payload.threatsCount}
+- Disque C: : ${payload.diskUsedPercent}% utilisé (${payload.diskFreeGB} Go libres sur ${payload.diskTotalGB} Go)
+- Mémoire vive (RAM) : ${payload.ramPercent}% (${payload.ramUsedGB} Go sur ${payload.ramTotalGB} Go)
+- Allumé depuis : ${payload.osUptimeHours}h
+Pas de liste, pas de formule robotique. Signale simplement ce qui va bien ou ce qu'il faut vérifier.`;
 
     const requestBody = JSON.stringify({
       model: 'Mistral-Nemo-Instruct-2407',

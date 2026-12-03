@@ -545,18 +545,21 @@ export default function SettingsTab({
       items.push({ name: 'Connectivité WAN & Latence', status: 'Non mesuré', ok: false });
     }
 
-    // 5. Service Interactif OpenVPN
+    // 5. Moteur VPN intégré Vanguard
     try {
       const vpnInfo = await api.vpnGetInstallerInfo?.();
-      const svcRunning = vpnInfo?.components?.serviceRunning;
-      const svcInstalled = vpnInfo?.components?.serviceInstalled;
+      const ready = Boolean(
+        vpnInfo?.installed ||
+        vpnInfo?.components?.portableEngineInstalled ||
+        vpnInfo?.components?.serviceRunning
+      );
       items.push({
-        name: 'Service Interactif OpenVPN',
-        status: svcRunning ? 'Service actif (démarré)' : svcInstalled ? 'Installé mais arrêté' : 'Non installé sur l\'hôte',
-        ok: Boolean(svcRunning),
+        name: 'Moteur VPN Vanguard',
+        status: ready ? 'Installé et prêt' : 'Non installé (à activer depuis l’onglet VPN)',
+        ok: ready,
       });
     } catch {
-      items.push({ name: 'Service Interactif OpenVPN', status: 'Non vérifié', ok: false });
+      items.push({ name: 'Moteur VPN Vanguard', status: 'Non vérifié', ok: false });
     }
 
     // 6. Sentinelle de Téléchargements
@@ -944,7 +947,7 @@ export default function SettingsTab({
                   <div className="setting-info">
                     <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>Mode de synthèse du Brief</div>
                     <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.5 }}>
-                      Choisissez entre l'interprétation par le modèle de langage distant ou la synthèse déterministe locale 100% hors-ligne.
+                      Choisissez entre le résumé intelligent en ligne ou l'analyse 100 % locale hors-ligne.
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
@@ -954,10 +957,10 @@ export default function SettingsTab({
                       onClick={async () => {
                         await api?.setAiConsent?.('granted');
                         setAiConsent('granted');
-                        showToast('Brief IA activé via OVHcloud AI Endpoints');
+                        showToast('Brief intelligent en ligne activé');
                       }}
                     >
-                      Brief IA (OVHcloud)
+                      Brief intelligent
                     </button>
                     <button
                       className={`btn btn-sm ${aiConsent === 'declined' ? 'btn-primary' : 'btn-ghost'}`}
@@ -965,10 +968,10 @@ export default function SettingsTab({
                       onClick={async () => {
                         await api?.setAiConsent?.('declined');
                         setAiConsent('declined');
-                        showToast('Synthèse locale déterministe activée (Hors-ligne)');
+                        showToast('Analyse locale hors-ligne activée');
                       }}
                     >
-                      Synthèse locale hors-ligne
+                      Analyse locale hors-ligne
                     </button>
                   </div>
                 </div>
@@ -1395,19 +1398,7 @@ export default function SettingsTab({
                     </div>
                   </div>
                   <div style={{ flexShrink: 0 }}>
-                    <span className="badge badge-neutral">Non altéré par Vanguard</span>
-                  </div>
-                </div>
-
-                <div className="setting-row" style={{ alignItems: 'flex-start', padding: '14px 0' }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ fontSize: 13.5, fontWeight: 600 }}>Algorithme anti-bufferbloat</div>
-                    <div className="setting-desc" style={{ marginTop: 4, lineHeight: 1.4 }}>
-                      La régulation active des files d'attente réseau n'est pas implémentée dans cette pré-release. Le module Réseau fournit une mesure indicative de l'écart de latence sous charge.
-                    </div>
-                  </div>
-                  <div style={{ flexShrink: 0 }}>
-                    <span className="badge badge-neutral">Non implémenté</span>
+                    <span className="badge badge-neutral">Réglage Windows conservé</span>
                   </div>
                 </div>
               </div>
@@ -1658,11 +1649,11 @@ export default function SettingsTab({
                           textTransform: 'uppercase',
                         }}
                       >
-                        Bêta pré-release
+                        {betaChannel ? 'Accès anticipé' : 'Version stable'}
                       </span>
                     </div>
                     <div style={{ fontSize: 11, color: updateInfo?.hasUpdate ? 'var(--a1)' : 'var(--muted)', marginTop: 2 }}>
-                      {updateStatus || (betaChannel ? '🧪 Canal Préversion actif' : 'Canal officiel pré-release')}
+                      {updateStatus || (betaChannel ? 'Mises à jour anticipées activées' : 'Canal de mises à jour officiel')}
                     </div>
                   </div>
                 </div>
@@ -1912,7 +1903,7 @@ export default function SettingsTab({
                 </div>
                 <div>
                   <h2 style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)' }}>Vanguard Core</h2>
-                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>v{currentVersion || '—'} (Bêta Pré-release) · Application PC de la suite Vanguard par Astral Security</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>v{currentVersion || '—'} · Suite de protection et performance par Astral Security</div>
                 </div>
               </div>
 

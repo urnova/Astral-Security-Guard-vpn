@@ -43,9 +43,17 @@ export interface ComponentDetectionResult {
   driverInstalled: boolean;
   serviceInstalled: boolean;
   serviceRunning: boolean;
+  portableEngineInstalled: boolean;
+  engineLocation: 'bundled' | 'vanguard_local' | 'system' | 'none';
   userInAuthorizedGroup: boolean;
   authorizedGroupName: string;
   details: string[];
+}
+
+export interface EngineInstallProgress {
+  percent: number;
+  stage: 'preparing' | 'downloading' | 'verifying' | 'extracting' | 'ready' | 'error';
+  message: string;
 }
 
 export interface AuthenticodeVerificationResult {
@@ -85,31 +93,129 @@ export class OpenVpnInstaller {
     }
   }
 
+  private getUserDataRoot(): string {
+    try {
+      const electron = require('electron');
+      const app = electron?.app || electron?.default?.app;
+      if (app && typeof app.getPath === 'function') {
+        return app.getPath('userData');
+      }
+    } catch {}
+    return os.tmpdir();
+  }
+
+  /**
+   * Répertoire interne réservé exclusivement au moteur VPN de Vanguard Core.
+   */
+  public getVanguardEngineDir(): string {
+    return path.join(this.getUserDataRoot(), 'vpn-engine');
+  }
+
+  private findFileRecursive(rootDir: string, targetName: string, maxDepth = 4): string | null {
+    const targetLower = targetName.toLowerCase();
+    const walk = (dir: string, depth: number): string | null => {
+      if (depth > maxDepth || !fs.existsSync(dir)) return null;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return null;
+      }
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.toLowerCase() === targetLower) {
+          return path.join(dir, entry.name);
+        }
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const found = walk(path.join(dir, entry.name), depth + 1);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    return walk(rootDir, 0);
+  }
+
+  /**
+   * Recherche le moteur VPN embarqué ou extrait dans les fichiers de Vanguard Core.
+   */
+  public findManagedVanguardBinary(): { binaryPath: string | null; location: 'bundled' | 'vanguard_local' | 'none' } {
+    const resourcesPath = (process as any).resourcesPath;
+    if (resourcesPath) {
+      const bundled = path.join(resourcesPath, 'bin', 'openvpn', 'openvpn.exe');
+      if (fs.existsSync(bundled)) {
+        return { binaryPath: bundled, location: 'bundled' };
+      }
+    }
+
+    const engineDir = this.getVanguardEngineDir();
+    const fastCandidates = [
+      path.join(engineDir, 'OpenVPN', 'bin', 'openvpn.exe'),
+      path.join(engineDir, 'PFiles', 'OpenVPN', 'bin', 'openvpn.exe'),
+      path.join(engineDir, 'Program Files', 'OpenVPN', 'bin', 'openvpn.exe'),
+      path.join(engineDir, 'bin', 'openvpn.exe'),
+      path.join(engineDir, 'openvpn.exe'),
+    ];
+    for (const candidate of fastCandidates) {
+      try {
+        if (fs.existsSync(candidate)) {
+          return { binaryPath: candidate, location: 'vanguard_local' };
+        }
+      } catch {}
+    }
+
+    const recursive = this.findFileRecursive(engineDir, 'openvpn.exe', 4);
+    if (recursive) {
+      return { binaryPath: recursive, location: 'vanguard_local' };
+    }
+    return { binaryPath: null, location: 'none' };
+  }
+
+  public isManagedVanguardBinary(binaryPath: string | null): boolean {
+    if (!binaryPath) return false;
+    const norm = path.resolve(binaryPath).toLowerCase();
+    const engineDir = path.resolve(this.getVanguardEngineDir()).toLowerCase();
+    const resourcesPath = (process as any).resourcesPath
+      ? path.resolve((process as any).resourcesPath).toLowerCase()
+      : '';
+    return norm.startsWith(engineDir) || (Boolean(resourcesPath) && norm.startsWith(resourcesPath));
+  }
+
   /**
    * Détection exhaustive des composants nécessaires à Vanguard
    */
   public async detectComponents(): Promise<ComponentDetectionResult> {
     const details: string[] = [];
 
-    // 1. Détection du binaire OpenVPN
+    // 1. Priorité au moteur embarqué / interne à Vanguard Core, puis système
     let binaryPath: string | null = null;
-    const candidates = [
-      'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
-      'C:\\Program Files (x86)\\OpenVPN\\bin\\openvpn.exe',
-      'C:\\OpenVPN\\bin\\openvpn.exe',
-    ];
+    let engineLocation: 'bundled' | 'vanguard_local' | 'system' | 'none' = 'none';
+    const managed = this.findManagedVanguardBinary();
+    if (managed.binaryPath) {
+      binaryPath = managed.binaryPath;
+      engineLocation = managed.location;
+    } else {
+      const candidates = [
+        'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
+        'C:\\Program Files (x86)\\OpenVPN\\bin\\openvpn.exe',
+        'C:\\OpenVPN\\bin\\openvpn.exe',
+      ];
 
-    for (const p of candidates) {
-      try {
-        if (fs.existsSync(p)) {
-          binaryPath = p;
-          break;
-        }
-      } catch {}
+      for (const p of candidates) {
+        try {
+          if (fs.existsSync(p)) {
+            binaryPath = p;
+            engineLocation = 'system';
+            break;
+          }
+        } catch {}
+      }
     }
 
     const binaryInstalled = Boolean(binaryPath);
-    details.push(binaryInstalled ? `Binaire OpenVPN : Présent (${binaryPath})` : 'Binaire OpenVPN : Manquant');
+    const portableEngineInstalled = engineLocation === 'bundled' || engineLocation === 'vanguard_local';
+    details.push(binaryInstalled ? `Moteur VPN : Prêt (${binaryPath})` : 'Moteur VPN : Non installé');
 
     // 2. Détection du pilote Wintun
     let driverInstalled = false;
@@ -117,10 +223,12 @@ export class OpenVpnInstaller {
       const binDir = path.dirname(binaryPath);
       driverInstalled =
         fs.existsSync(path.join(binDir, 'wintun.dll')) ||
+        fs.existsSync(path.join(path.dirname(binDir), 'lib', 'wintun.dll')) ||
+        Boolean(portableEngineInstalled && this.findFileRecursive(this.getVanguardEngineDir(), 'wintun.dll', 4)) ||
         fs.existsSync('C:\\Windows\\System32\\wintun.dll') ||
         fs.existsSync('C:\\Windows\\System32\\drivers\\wintun.sys');
     }
-    details.push(driverInstalled ? 'Pilote Wintun : Détecté' : 'Pilote Wintun : Non trouvé');
+    details.push(driverInstalled ? 'Pilote réseau : Détecté' : 'Pilote réseau : Non trouvé');
 
     // 3. Détection du Service Interactif
     let serviceInstalled = false;
@@ -187,6 +295,8 @@ export class OpenVpnInstaller {
       driverInstalled,
       serviceInstalled,
       serviceRunning,
+      portableEngineInstalled,
+      engineLocation,
       userInAuthorizedGroup,
       authorizedGroupName,
       details,
@@ -364,15 +474,184 @@ export class OpenVpnInstaller {
    * situé dans le répertoire contrôlé de Vanguard sous userData.
    */
   public getControlledInstallerPath(): string {
-    let baseDir = os.tmpdir();
+    return path.join(this.getUserDataRoot(), 'vanguard_installers', OFFICIAL_OPENVPN_PACKAGE.filename);
+  }
+
+  /**
+   * Télécharge le package officiel en remontant la progression réelle en pourcentage.
+   */
+  private downloadWithProgress(
+    url: string,
+    dest: string,
+    onPercent?: (ratio: number) => void,
+    redirectsLeft = 5
+  ): Promise<{ success: boolean; filePath?: string; error?: string }> {
+    const dir = path.dirname(dest);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    return new Promise((resolve) => {
+      const file = fs.createWriteStream(dest);
+      const request = https.get(url, { timeout: 60000 }, (response) => {
+        if ((response.statusCode === 301 || response.statusCode === 302) && response.headers.location && redirectsLeft > 0) {
+          file.close();
+          try { fs.unlinkSync(dest); } catch {}
+          return resolve(this.downloadWithProgress(response.headers.location, dest, onPercent, redirectsLeft - 1));
+        }
+
+        if (response.statusCode !== 200) {
+          file.close();
+          try { fs.unlinkSync(dest); } catch {}
+          return resolve({ success: false, error: `Serveur indisponible (HTTP ${response.statusCode}).` });
+        }
+
+        const total = Number(response.headers['content-length'] || 0);
+        let received = 0;
+
+        response.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          if (onPercent && total > 0) {
+            onPercent(Math.min(1, received / total));
+          }
+        });
+
+        response.pipe(file);
+
+        file.on('finish', () => {
+          file.close(() => {
+            if (onPercent) onPercent(1);
+            resolve({ success: true, filePath: dest });
+          });
+        });
+      });
+
+      request.on('error', (err) => {
+        file.close();
+        try { fs.unlinkSync(dest); } catch {}
+        resolve({ success: false, error: `Erreur réseau : ${err.message}` });
+      });
+
+      request.on('timeout', () => {
+        request.destroy();
+        file.close();
+        try { fs.unlinkSync(dest); } catch {}
+        resolve({ success: false, error: 'Délai de téléchargement dépassé.' });
+      });
+    });
+  }
+
+  /**
+   * Installe le moteur VPN exclusivement dans les fichiers de Vanguard Core (sans application externe).
+   */
+  public async installPortableEngine(
+    onProgress?: (p: EngineInstallProgress) => void
+  ): Promise<{ success: boolean; message: string; binaryPath?: string }> {
+    const report = (percent: number, stage: EngineInstallProgress['stage'], message: string) => {
+      try {
+        onProgress?.({ percent, stage, message });
+      } catch {}
+    };
+
+    const existing = await this.detectComponents();
+    if (existing.portableEngineInstalled && existing.binaryInstalled && existing.driverInstalled) {
+      report(100, 'ready', 'Le moteur VPN est déjà prêt.');
+      return { success: true, message: 'Moteur VPN prêt.', binaryPath: existing.binaryPath || undefined };
+    }
+
+    if (process.platform !== 'win32') {
+      const msg = 'Installation du moteur VPN disponible uniquement sous Windows.';
+      report(0, 'error', msg);
+      return { success: false, message: msg };
+    }
+
+    const controlledPath = this.getControlledInstallerPath();
+    const engineDir = this.getVanguardEngineDir();
+
     try {
-      const electron = require('electron');
-      const app = electron?.app || electron?.default?.app;
-      if (app && typeof app.getPath === 'function') {
-        baseDir = app.getPath('userData');
+      report(5, 'preparing', 'Préparation de l’installation dans Vanguard...');
+
+      if (!fs.existsSync(controlledPath)) {
+        report(10, 'downloading', 'Téléchargement du moteur VPN...');
+        let dl = await this.downloadWithProgress(OFFICIAL_OPENVPN_PACKAGE.downloadUrl, controlledPath, (ratio) => {
+          report(10 + Math.round(ratio * 42), 'downloading', 'Téléchargement du moteur VPN...');
+        });
+        if (!dl.success && OFFICIAL_OPENVPN_PACKAGE.mirrorUrl) {
+          dl = await this.downloadWithProgress(OFFICIAL_OPENVPN_PACKAGE.mirrorUrl, controlledPath, (ratio) => {
+            report(10 + Math.round(ratio * 42), 'downloading', 'Téléchargement du moteur VPN (miroir)...');
+          });
+        }
+        if (!dl.success) {
+          const msg = dl.error || 'Téléchargement impossible.';
+          report(0, 'error', msg);
+          return { success: false, message: msg };
+        }
       }
-    } catch {}
-    return path.join(baseDir, 'vanguard_installers', OFFICIAL_OPENVPN_PACKAGE.filename);
+
+      report(56, 'verifying', 'Vérification de l’intégrité du moteur...');
+      const sigCheck = await this.verifyAuthenticodeSignature(controlledPath);
+      if (!sigCheck.valid || !sigCheck.publisherMatched) {
+        try { fs.unlinkSync(controlledPath); } catch {}
+        const msg = 'La vérification de sécurité du fichier a échoué.';
+        report(0, 'error', msg);
+        return { success: false, message: msg };
+      }
+
+      report(65, 'extracting', 'Installation dans les fichiers de Vanguard...');
+      fs.mkdirSync(engineDir, { recursive: true });
+
+      const extractResult = await new Promise<{ code: number; err?: string }>((resolve) => {
+        const args = ['/a', controlledPath, '/qn', `TARGETDIR=${engineDir}`];
+        const proc = cp.spawn('msiexec.exe', args, {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        proc.on('error', (err) => resolve({ code: -1, err: err.message }));
+        proc.on('close', (code) => resolve({ code: code ?? -1 }));
+      });
+
+      try {
+        fs.unlinkSync(controlledPath);
+      } catch {}
+
+      if (extractResult.code !== 0) {
+        const msg = extractResult.err
+          ? `Impossible d'installer le moteur : ${extractResult.err}`
+          : `Installation interrompue (code ${extractResult.code}).`;
+        report(0, 'error', msg);
+        return { success: false, message: msg };
+      }
+
+      report(92, 'extracting', 'Finalisation des fichiers VPN...');
+      const openvpnExe = this.findFileRecursive(engineDir, 'openvpn.exe', 4);
+      const wintunDll = this.findFileRecursive(engineDir, 'wintun.dll', 4);
+      if (openvpnExe && wintunDll) {
+        const expectedWintun = path.join(path.dirname(openvpnExe), 'wintun.dll');
+        if (!fs.existsSync(expectedWintun)) {
+          try {
+            fs.copyFileSync(wintunDll, expectedWintun);
+          } catch {}
+        }
+      }
+
+      const verified = await this.detectComponents();
+      if (!verified.binaryInstalled || !verified.driverInstalled) {
+        const msg = 'Certains composants du moteur n’ont pas pu être préparés.';
+        report(0, 'error', msg);
+        return { success: false, message: msg };
+      }
+
+      report(100, 'ready', 'Moteur VPN installé dans Vanguard.');
+      return {
+        success: true,
+        message: 'Moteur VPN installé et prêt.',
+        binaryPath: verified.binaryPath || undefined,
+      };
+    } catch (err: any) {
+      const msg = err?.message || 'Erreur inattendue lors de l’installation.';
+      report(0, 'error', msg);
+      return { success: false, message: msg };
+    }
   }
 
   /**

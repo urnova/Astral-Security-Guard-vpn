@@ -17,6 +17,7 @@ const ALLOWED_EVENT_CHANNELS = new Set([
   'network:issue',
   'vpn-event',
   'vpn:state-changed',
+  'vpn:installer-progress',
   'vpn:quick-connect',
   'vpn:quick-disconnect',
   'action:trigger-scan',
@@ -165,6 +166,8 @@ const api = {
   getDiskHealth: () => ipcRenderer.invoke('perf:get-disk-health'),
   scanDiskJunk: (driveLetter: string) => ipcRenderer.invoke('perf:scan-disk-junk', driveLetter),
   cleanDiskJunk: (driveLetter: string, options?: { emptyRecycleBin?: boolean }) => ipcRenderer.invoke('perf:clean-disk-junk', driveLetter, options),
+  getPowerPlans: () => ipcRenderer.invoke('perf:get-power-plans'),
+  setPowerPlan: (guid: string) => ipcRenderer.invoke('perf:set-power-plan', guid),
 
   // Network
   speedtest: () => ipcRenderer.invoke('network:speedtest'),
@@ -216,6 +219,7 @@ const api = {
   vpnGetStatus: () => ipcRenderer.invoke('vpn:get-status'),
   vpnGetEngineStatus: () => ipcRenderer.invoke('vpn:get-engine-status'),
   vpnGetInstallerInfo: () => ipcRenderer.invoke('vpn:get-installer-info'),
+  vpnInstallEngine: () => ipcRenderer.invoke('vpn:install-engine'),
   vpnVerifyPackage: () => ipcRenderer.invoke('vpn:verify-package'),
   vpnExecuteMsiInstaller: (payload: { consentGiven: boolean }) =>
     ipcRenderer.invoke('vpn:execute-msi-installer', payload),
@@ -307,6 +311,7 @@ const api = {
   vault: {
     getStatus: () => ipcRenderer.invoke('vault:get-status'),
     getDefaultPath: () => ipcRenderer.invoke('vault:get-default-path'),
+    getKnownVaults: () => ipcRenderer.invoke('vault:get-known-vaults'),
     selectFolder: (options?: { title?: string }) => ipcRenderer.invoke('vault:select-folder', options),
     selectImportFiles: () => ipcRenderer.invoke('vault:select-import-files'),
     selectExtractDest: (options: { defaultFilename: string }) => ipcRenderer.invoke('vault:select-extract-dest', options),

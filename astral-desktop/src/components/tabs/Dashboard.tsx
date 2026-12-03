@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import {
-  Shield, Cpu, HardDrive, Wifi, Search, Zap,
+  Shield, ShieldCheck, Cpu, HardDrive, Wifi, Search, Zap,
   Lock, ArrowUpRight, Clock, CheckCircle2, AlertTriangle,
   Sparkles, RefreshCw, Activity, HelpCircle
 } from 'lucide-react';
@@ -306,31 +306,31 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
     switch (brief?.source) {
       case 'generated':
         return (
-          <span className="chip" style={{ fontSize: 11, background: 'rgba(34,197,94,0.12)', color: '#22c55e', border: '1px solid rgba(34,197,94,0.3)', fontWeight: 600 }}>
-            <Sparkles size={12} style={{ marginRight: 4 }} />
-            Brief IA · OVHcloud
+          <span className="chip" style={{ fontSize: 11, background: 'rgba(104,184,148,0.12)', color: 'var(--ok)', border: '1px solid rgba(104,184,148,0.28)', fontWeight: 600 }}>
+            <Sparkles size={11} />
+            Synthèse personnalisée
           </span>
         );
       case 'cached':
         return (
-          <span className="chip" style={{ fontSize: 11, background: 'rgba(147,197,253,0.12)', color: '#93c5fd', border: '1px solid rgba(147,197,253,0.3)', fontWeight: 600 }}>
-            <Clock size={12} style={{ marginRight: 4 }} />
-            En cache
+          <span className="chip acc" style={{ fontSize: 11, fontWeight: 600 }}>
+            <Clock size={11} />
+            À jour
           </span>
         );
       case 'unavailable':
         return (
-          <span className="chip" style={{ fontSize: 11, background: 'rgba(245,158,11,0.12)', color: '#f59e0b', border: '1px solid rgba(245,158,11,0.3)', fontWeight: 600 }}>
-            <AlertTriangle size={12} style={{ marginRight: 4 }} />
-            Service IA indisponible
+          <span className="chip warn" style={{ fontSize: 11, fontWeight: 600 }}>
+            <AlertTriangle size={11} />
+            Hors ligne
           </span>
         );
       case 'deterministic':
       default:
         return (
-          <span className="chip" style={{ fontSize: 11, background: 'rgba(var(--a1r),0.12)', color: 'var(--a1)', border: '1px solid rgba(var(--a1r),0.3)', fontWeight: 600 }}>
-            <Activity size={12} style={{ marginRight: 4 }} />
-            Résumé local
+          <span className="chip acc" style={{ fontSize: 11, fontWeight: 600 }}>
+            <Activity size={11} />
+            Bilan local
           </span>
         );
     }
@@ -421,64 +421,33 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
         <div
           className="card card-p-lg"
           style={{
-            marginBottom: 24,
-            background: hasAlert
-              ? 'linear-gradient(135deg, rgba(38,16,19,0.96) 0%, rgba(26,12,14,0.98) 100%)'
-              : hasWarning
-                ? 'linear-gradient(135deg, rgba(38,28,15,0.96) 0%, rgba(26,19,10,0.98) 100%)'
-                : 'linear-gradient(135deg, rgba(20,24,33,0.95) 0%, rgba(15,18,25,0.98) 100%)',
+            marginBottom: 20,
+            background: 'var(--surface)',
             border: hasAlert
-              ? '1px solid rgba(239, 68, 68, 0.45)'
+              ? '1px solid rgba(223, 133, 133, 0.45)'
               : hasWarning
-                ? '1px solid rgba(245, 158, 11, 0.4)'
-                : '1px solid rgba(var(--a1r), 0.22)',
-            boxShadow: hasAlert
-              ? '0 8px 30px rgba(239, 68, 68, 0.22)'
-              : '0 8px 28px rgba(0,0,0,0.4)',
+                ? '1px solid rgba(214, 173, 104, 0.40)'
+                : '1px solid var(--line)',
+            borderLeft: hasAlert
+              ? '3px solid var(--bad)'
+              : hasWarning
+                ? '3px solid var(--warn)'
+                : '3px solid var(--a1)',
             position: 'relative',
             overflow: 'hidden',
           }}
         >
-          {/* Subtle accent corner glow */}
-          <div
-            style={{
-              position: 'absolute',
-              top: -40,
-              right: -40,
-              width: 140,
-              height: 140,
-              borderRadius: '50%',
-              background: hasAlert
-                ? 'radial-gradient(circle, rgba(239, 68, 68, 0.25) 0%, transparent 70%)'
-                : 'radial-gradient(circle, rgba(var(--a1r), 0.14) 0%, transparent 70%)',
-              pointerEvents: 'none',
-            }}
-          />
-
-          {/* En-tête du Brief : Source & Diagnostic factuel */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+          {/* En-tête du Brief */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: 8,
-                  background: hasAlert ? 'rgba(239, 68, 68, 0.2)' : 'rgba(var(--a1r), 0.15)',
-                  border: hasAlert ? '1px solid rgba(239, 68, 68, 0.4)' : '1px solid rgba(var(--a1r), 0.3)',
-                  display: 'grid',
-                  placeItems: 'center',
-                  color: hasAlert ? '#ef4444' : 'var(--a1)',
-                }}
-              >
-                {hasAlert ? <AlertTriangle size={16} /> : <Sparkles size={16} />}
+              <div className={`ico ${hasAlert ? 'bad' : hasWarning ? 'warn' : 'acc'}`}>
+                {hasAlert ? <AlertTriangle size={16} /> : <ShieldCheck size={16} />}
               </div>
-              <div>
-                <span style={{ fontSize: 13.5, fontWeight: 700, color: hasAlert ? '#fca5a5' : 'var(--text)', letterSpacing: '-0.01em' }}>
-                  Brief Système du Jour
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text)' }}>
+                  État de votre ordinateur
                 </span>
-                <span style={{ marginLeft: 10 }}>
-                  {getSourceBadge()}
-                </span>
+                {getSourceBadge()}
               </div>
             </div>
 
@@ -487,78 +456,65 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
             </div>
           </div>
 
-          {/* Contenu du Brief : Headline & Résumé clair */}
-          <div style={{ marginTop: 4 }}>
-            <h3 style={{ fontSize: 16, fontWeight: 700, color: hasAlert ? '#ef4444' : hasWarning ? '#f59e0b' : '#f8fafc', marginBottom: 8, letterSpacing: '-0.01em' }}>
-              {brief?.headline || 'Évaluation du système en cours…'}
+          {/* Titre & résumé clair */}
+          <div>
+            <h3 style={{ fontSize: 16, fontWeight: 700, color: hasAlert ? 'var(--bad)' : hasWarning ? 'var(--warn)' : 'var(--text)', marginBottom: 6, letterSpacing: '-0.01em' }}>
+              {brief?.headline || 'Vérification de votre ordinateur en cours…'}
             </h3>
-            <p style={{ fontSize: 13, color: 'var(--muted)', lineHeight: 1.6, marginBottom: 16, maxWidth: 900 }}>
-              {brief?.summary || 'Vanguard rassemble les indicateurs de santé et de protection…'}
+            <p style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.55, marginBottom: 14, maxWidth: 860 }}>
+              {brief?.summary || 'Collecte des informations de sécurité, disque et mémoire…'}
             </p>
 
-            {/* 4 Indicateurs Dimensionnels Factuels en Direct */}
+            {/* 4 Tuiles de statut en direct */}
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
                 gap: 10,
-                padding: '12px 14px',
-                borderRadius: 'var(--r-sm)',
-                background: 'rgba(0,0,0,0.35)',
-                border: hasAlert
-                  ? '1px solid rgba(239,68,68,0.25)'
-                  : '1px solid rgba(255,255,255,0.06)',
-                marginBottom: 16,
+                marginBottom: 14,
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text)' }}>
-                {renderDimensionIcon(obs?.protection?.status)}
-                <div>
-                  <span style={{ color: 'var(--dim)', display: 'block', fontSize: 10.5 }}>Protection</span>
-                  <b>{obs?.protection?.detail || 'Microsoft Defender actif'}</b>
+              {[
+                { label: 'Sécurité', status: obs?.protection?.status, val: obs?.protection?.detail || 'Protection Windows active' },
+                { label: 'Disque C:', status: obs?.storage?.status, val: obs?.storage?.detail || `${metrics.diskFreeGB || 0} Go libres sur ${diskTotalGB} Go` },
+                { label: 'Mémoire RAM', status: obs?.workload?.status, val: obs?.workload?.detail || `RAM ${ram}% · CPU ${cpu}%` },
+                { label: 'Connexion', status: obs?.network?.status, val: obs?.network?.detail || (ping > 0 ? `${ping} ms` : 'Connexion active') },
+              ].map((item) => (
+                <div
+                  key={item.label}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: '10px 12px',
+                    borderRadius: 'var(--r-sm)',
+                    background: 'var(--bg)',
+                    border: '1px solid var(--line)',
+                  }}
+                >
+                  {renderDimensionIcon(item.status)}
+                  <div style={{ minWidth: 0 }}>
+                    <span style={{ color: 'var(--dim)', display: 'block', fontSize: 10.5, fontWeight: 500 }}>{item.label}</span>
+                    <b style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text)' }}>{item.val}</b>
+                  </div>
                 </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text)' }}>
-                {renderDimensionIcon(obs?.storage?.status)}
-                <div>
-                  <span style={{ color: 'var(--dim)', display: 'block', fontSize: 10.5 }}>Stockage C:</span>
-                  <b>{obs?.storage?.detail || `${metrics.diskFreeGB || 0} Go libres sur ${diskTotalGB} Go`}</b>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text)' }}>
-                {renderDimensionIcon(obs?.workload?.status)}
-                <div>
-                  <span style={{ color: 'var(--dim)', display: 'block', fontSize: 10.5 }}>Charge & Mémoire</span>
-                  <b>{obs?.workload?.detail || `RAM ${ram}% · CPU ${cpu}%`}</b>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text)' }}>
-                {renderDimensionIcon(obs?.network?.status)}
-                <div>
-                  <span style={{ color: 'var(--dim)', display: 'block', fontSize: 10.5 }}>Réseau</span>
-                  <b>{obs?.network?.detail || `Ping ${pingVal} ms vers DNS Cloudflare`}</b>
-                </div>
-              </div>
+              ))}
             </div>
 
-            {/* Pied de Carte : Horodatage, Actualisation & Actions Contextuelles */}
+            {/* Actions */}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-                  Généré à {formatGeneratedDate(brief?.generatedAt)}
+                  Mis à jour à {formatGeneratedDate(brief?.generatedAt)}
                 </span>
                 <button
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-ghost btn-xs"
                   onClick={() => refreshBrief(true)}
                   disabled={loadingBrief || cooldownRemaining > 0}
-                  style={{ fontSize: 11, padding: '3px 8px', height: 26, display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                  title={cooldownRemaining > 0 ? `Patientez ${cooldownRemaining}s avant d'actualiser (quota IP)` : 'Rafraîchir le brief'}
+                  title={cooldownRemaining > 0 ? `Patientez ${cooldownRemaining}s` : 'Actualiser'}
                 >
-                  <RefreshCw size={11} className={loadingBrief ? 'animate-spin' : ''} />
-                  <span>{cooldownRemaining > 0 ? `Attente (${cooldownRemaining}s)` : 'Actualiser'}</span>
+                  <RefreshCw size={11} className={loadingBrief ? 'spin' : ''} />
+                  <span>{cooldownRemaining > 0 ? `${cooldownRemaining}s` : 'Actualiser'}</span>
                 </button>
               </div>
 
@@ -567,11 +523,6 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
                   <button
                     key={act.id}
                     className={`btn btn-sm ${act.id.includes('remediate') ? 'btn-danger' : 'btn-primary'}`}
-                    style={{
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      background: act.id.includes('remediate') ? '#ef4444' : undefined,
-                    }}
                     onClick={() => onTabChange(act.tabTarget)}
                   >
                     {act.label}
@@ -579,12 +530,12 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
                 ))}
                 {(!brief?.suggestedActions || brief.suggestedActions.length === 0) && (
                   <>
-                    <button className="btn btn-sm" onClick={() => onTabChange('security')}>
-                      <Search size={13} style={{ marginRight: 5 }} />
-                      Examiner la sécurité
+                    <button className="btn btn-primary btn-sm" onClick={() => onTabChange('security')}>
+                      <Search size={13} />
+                      Analyser le PC
                     </button>
                     <button className="btn btn-ghost btn-sm" onClick={() => onTabChange('performance')}>
-                      Centre de maintenance
+                      Optimiser & nettoyer
                     </button>
                   </>
                 )}

@@ -185,7 +185,7 @@ export async function performVpnConnect(serverId: string, win?: BrowserWindow): 
         trayUpdateCallback({ vpnConnected: true, vpnNodeName: serverName });
       }
       if (notifyVpnCallback) {
-        notifyVpnCallback('Vanguard VPN Connecté', `Tunnel actif vers ${serverName}. Adresse IP protégée.`, { type: 'vpn_connected' });
+        notifyVpnCallback('VPN connecté', `Vous êtes maintenant connecté via ${serverName}.`, { type: 'vpn_connected' });
       }
       if (win && !win.isDestroyed()) {
         win.webContents.send('vpn-event', { type: 'connected', serverName });
@@ -195,6 +195,9 @@ export async function performVpnConnect(serverId: string, win?: BrowserWindow): 
     } else {
       activeVpnConnected = false;
       activeVpnNodeName = '';
+      if (notifyVpnCallback) {
+        notifyVpnCallback('Connexion VPN impossible', res.message || 'Le serveur sélectionné ne répond pas.', { type: 'vpn_error' });
+      }
       return {
         success: false,
         status: 'error',
@@ -228,7 +231,7 @@ export async function performVpnDisconnect(win?: BrowserWindow): Promise<any> {
     trayUpdateCallback({ vpnConnected: false, vpnNodeName: '' });
   }
   if (notifyVpnCallback) {
-    notifyVpnCallback('Vanguard VPN Déconnecté', 'Le tunnel chiffré est désormais fermé.', { type: 'vpn_disconnected' });
+    notifyVpnCallback('VPN déconnecté', 'Votre connexion Internet normale a repris.', { type: 'vpn_disconnected' });
   }
 
   if (win && !win.isDestroyed()) {
@@ -447,12 +450,16 @@ export function setupVpnIPC(
   // ── Informations & Parcours d'Installation Accompagnée OpenVPN ──────────
   ipcMain.handle('vpn:get-installer-info', async () => {
     const components = await openVpnInstaller.detectComponents();
+    const ready =
+      components.binaryInstalled &&
+      components.driverInstalled &&
+      (components.portableEngineInstalled || components.serviceInstalled);
     return {
       success: true,
-      installed: components.binaryInstalled && components.driverInstalled && components.serviceInstalled,
+      installed: ready,
       components,
       packageDetails: {
-        name: `OpenVPN Community Windows Installer (${OFFICIAL_OPENVPN_PACKAGE.version}-${OFFICIAL_OPENVPN_PACKAGE.build} ${OFFICIAL_OPENVPN_PACKAGE.architecture})`,
+        name: `Moteur VPN intégré Vanguard (${OFFICIAL_OPENVPN_PACKAGE.version}-${OFFICIAL_OPENVPN_PACKAGE.build})`,
         filename: OFFICIAL_OPENVPN_PACKAGE.filename,
         officialDownloadUrl: OFFICIAL_OPENVPN_PACKAGE.downloadUrl,
         officialMirrorUrl: OFFICIAL_OPENVPN_PACKAGE.mirrorUrl,
@@ -461,16 +468,28 @@ export function setupVpnIPC(
         publisher: OFFICIAL_OPENVPN_PACKAGE.expectedSignerSubject,
         releaseNotesUrl: OFFICIAL_OPENVPN_PACKAGE.releaseNotesUrl,
         securityNotice: OFFICIAL_OPENVPN_PACKAGE.securityNotice,
-        installedComponents: [
-          'Moteur OpenVPN Core CLI (openvpn.exe 2.6.23)',
-          'Pilotes réseau virtuels (Wintun / TAP-Windows / ovpn-dco packagés par l\'installateur)',
-          'Service Interactif OpenVPN (OpenVPNServiceInteractive / openvpnserv.exe)',
-        ],
-        requiredPrivileges: 'Élévation administrateur (UAC) requise lors de l\'installation pour l\'enregistrement du pilote noyau et du service interactif',
-        wingetId: 'OpenVPNTechnologies.OpenVPN',
-        wingetCommand: 'winget install OpenVPNTechnologies.OpenVPN',
-        verificationMethod: 'Signature numérique Authenticode (OpenVPN, Inc., statut Valid) obligatoire avant exécution. Empreinte SHA-256 calculée localement pour audit.',
       },
+    };
+  });
+
+  // ── Installation intégrée en un clic dans les fichiers Vanguard ───────────
+  ipcMain.handle('vpn:install-engine', async () => {
+    const res = await openVpnInstaller.installPortableEngine((progress) => {
+      try {
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('vpn:installer-progress', progress);
+        }
+      } catch {}
+    });
+    const components = await openVpnInstaller.detectComponents();
+    const ready =
+      components.binaryInstalled &&
+      components.driverInstalled &&
+      (components.portableEngineInstalled || components.serviceInstalled);
+    return {
+      ...res,
+      installed: ready,
+      components,
     };
   });
 

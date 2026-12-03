@@ -106,10 +106,13 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
           AMServiceEnabled: defStatus.amServiceEnabled,
           AntispywareEnabled: defStatus.antispywareEnabled,
           RealTimeProtectionEnabled: defStatus.realTimeProtectionEnabled,
+          PUAProtectionEnabled: Boolean(defStatus.puaProtectionEnabled),
+          NetworkProtectionEnabled: Boolean(defStatus.networkProtectionEnabled),
+          ControlledFolderAccessEnabled: Boolean(defStatus.controlledFolderAccessEnabled),
           IoavProtectionEnabled: defStatus.realTimeProtectionEnabled,
           AntivirusSignatureVersion: defStatus.signatureVersion,
           AntivirusSignatureLastUpdate: defStatus.signatureLastUpdated,
-          FirewallEnabled: true,
+          FirewallEnabled: defStatus.firewallEnabled ?? true,
           scheduledScan: scheduledScanConfig,
           isAvailable: defStatus.isAvailable,
         },
@@ -250,11 +253,11 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         durationMs,
         wasCancelled: result.wasCancelled,
         message: threatCount === 0
-          ? 'Système sain. Aucun composant hostile détecté par les moteurs Astral et Defender.'
-          : `${threatCount} menace(s) détectée(s) nécessitant votre attention.`,
+          ? 'Aucune menace détectée lors de l’analyse.'
+          : `${threatCount} élément${threatCount > 1 ? 's' : ''} suspect${threatCount > 1 ? 's' : ''} détecté${threatCount > 1 ? 's' : ''}.`,
         aiReport: diagnosis.summary,
         aiRecommendations: diagnosis.safeRecommendations,
-        engines: ['Astral Core Engine', 'Microsoft Defender', 'Rapport d\'intégrité local'],
+        engines: ['Windows Defender', 'Analyse de signatures locale'],
       };
 
       recordRealScanHistory(label, threatCount, durationMs);
@@ -265,20 +268,20 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         scanType: mode,
         percent: 100,
         progress: 100,
-        phase: 'Analyse multi-moteurs terminée',
-        currentFile: 'Analyse terminée avec succès',
+        phase: 'Analyse terminée',
+        currentFile: 'Analyse terminée',
         ...scanResultPayload,
       });
 
       if (notifyFn) {
         if (threatCount > 0) {
           notifyFn(
-            'Alerte de Sécurité — Menace(s) Détectée(s)',
-            `${threatCount} menace(s) critique(s) identifiée(s) par le moteur multi-moteurs. Une remédiation est requise.`,
+            'Menace détectée sur votre PC',
+            `${threatCount} fichier${threatCount > 1 ? 's' : ''} suspect${threatCount > 1 ? 's' : ''} identifié${threatCount > 1 ? 's' : ''}. Ouvrez Sécurité pour nettoyer.`,
             { type: 'security_threat', isCritical: true }
           );
         } else {
-          notifyFn('Analyse de Sécurité Terminée', 'Système propre. Zéro indicateur de compromission détecté.', { type: 'security_clean' });
+          notifyFn('Analyse terminée', 'Aucune menace détectée, votre PC est protégé.', { type: 'security_clean' });
         }
       }
 
@@ -696,6 +699,13 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         const mode = sched.mode === 'Approfondie' ? 'full' : 'quick';
         defenderOrchestrator.executeScan(mode).then((res) => {
           recordRealScanHistory(mode === 'full' ? 'approfondie' : 'rapide', res.threatCount, res.durationMs);
+          if (notifyFn) {
+            if (res.threatCount > 0) {
+              notifyFn('Analyse planifiée : menace détectée', `${res.threatCount} élément(s) à vérifier dans Sécurité.`, { type: 'security_threat', isCritical: true });
+            } else {
+              notifyFn('Analyse planifiée terminée', `${sched.name} : aucune menace trouvée.`, { type: 'security_clean' });
+            }
+          }
         }).catch(() => {});
         break;
       }
@@ -750,6 +760,12 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
       } else if (option === 'ds') {
         const cfa = value ? 'Enabled' : 'Disabled';
         res = await runPowerShell(`Set-MpPreference -EnableControlledFolderAccess ${cfa} -ErrorAction Stop`, { timeout: 5000 });
+      } else if (option === 'pua') {
+        const pua = value ? 'Enabled' : 'Disabled';
+        res = await runPowerShell(`Set-MpPreference -PUAProtection ${pua} -ErrorAction Stop`, { timeout: 5000 });
+      } else if (option === 'net') {
+        const netp = value ? 'Enabled' : 'Disabled';
+        res = await runPowerShell(`Set-MpPreference -EnableNetworkProtection ${netp} -ErrorAction Stop`, { timeout: 5000 });
       }
       if (!res.success) {
         return {

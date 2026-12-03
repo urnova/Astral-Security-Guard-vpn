@@ -35,8 +35,8 @@ const PALETTES: Record<ThemeId, { bg: string; surface: string; line: string; tex
 };
 const SEVERITY_COLORS = { ok: '#68b894', warn: '#d6ad68', bad: '#df8585', info: '#7aa7d4' };
 
-const WIDTH = 360;
-const HEIGHT = 92;
+const WIDTH = 372;
+const HEIGHT = 96;
 const MARGIN = 16;
 const MAX_QUEUE = 4;
 const GAP_MS = 250;
@@ -103,15 +103,15 @@ function pageHtml(t: DesktopToast, width: number): string {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{width:100%;height:100%;background:transparent;overflow:hidden;font-family:"Segoe UI",system-ui,sans-serif;user-select:none}
-.card{position:relative;width:100%;height:100%;display:flex;gap:12px;align-items:flex-start;padding:12px 38px 12px 14px;background:${p.surface};color:${p.text};border:1px solid ${p.line};border-left:3px solid ${accent};border-radius:10px;cursor:pointer;outline:none}
+html,body{width:100%;height:100%;background:transparent;overflow:hidden;font-family:"Inter","Segoe UI",system-ui,sans-serif;user-select:none}
+.card{position:relative;width:100%;height:100%;display:flex;gap:12px;align-items:center;padding:12px 38px 12px 14px;background:${p.surface};color:${p.text};border:1px solid ${p.line};border-left:3px solid ${accent};border-radius:10px;cursor:pointer;outline:none}
 .card:hover,.card:focus-visible{border-color:${p.a1};border-left-color:${accent}}
-.logo{width:28px;height:28px;flex:none;object-fit:contain;margin-top:1px}
+.logo{width:26px;height:26px;flex:none;object-fit:contain;border-radius:6px}
 .body{min-width:0;flex:1}
-.label{font-size:10.5px;letter-spacing:.04em;text-transform:uppercase;color:${p.muted};margin-bottom:2px;display:flex;align-items:center;gap:6px}
+.label{font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:${p.muted};margin-bottom:3px;display:flex;align-items:center;gap:6px}
 .dot{width:6px;height:6px;border-radius:50%;background:${accent};flex:none}
-.title{font-size:13px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.msg{font-size:12px;line-height:1.4;color:${p.muted};margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.title{font-size:13px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:${p.text}}
+.msg{font-size:11.5px;line-height:1.4;color:${p.muted};margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .close{position:absolute;top:8px;right:8px;width:24px;height:24px;border-radius:6px;border:1px solid transparent;background:transparent;color:${p.muted};font-size:13px;cursor:pointer;display:grid;place-items:center}
 .close:hover,.close:focus-visible{background:${p.bg};border-color:${p.line};color:${p.text};outline:none}
 @media (prefers-reduced-motion:no-preference){.card{animation:in .18s ease-out both}}

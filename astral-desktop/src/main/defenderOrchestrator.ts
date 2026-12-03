@@ -23,6 +23,10 @@ export interface DefenderStatus {
   amServiceEnabled: boolean;
   antispywareEnabled: boolean;
   realTimeProtectionEnabled: boolean;
+  puaProtectionEnabled?: boolean;
+  networkProtectionEnabled?: boolean;
+  controlledFolderAccessEnabled?: boolean;
+  firewallEnabled?: boolean;
   signatureVersion: string;
   signatureLastUpdated: string;
   thirdPartyAntivirus?: string;
@@ -93,12 +97,19 @@ class DefenderOrchestrator {
     try {
       const script = `
         $status = Get-MpComputerStatus -ErrorAction SilentlyContinue
+        $pref = Get-MpPreference -ErrorAction SilentlyContinue
+        $fw = Get-NetFirewallProfile -ErrorAction SilentlyContinue
         if ($status) {
+          $fwOn = if ($fw) { (@($fw | Where-Object { $_.Enabled }).Count -gt 0) } else { $true }
           [PSCustomObject]@{
             AMServiceEnabled          = ($status.AMServiceEnabled -eq $true)
             AntivirusEnabled          = ($status.AntivirusEnabled -eq $true)
             AntispywareEnabled        = ($status.AntispywareEnabled -eq $true)
             RealTimeProtectionEnabled = ($status.RealTimeProtectionEnabled -eq $true)
+            PUAProtectionEnabled      = if ($pref) { ($pref.PUAProtection -eq 1 -or $pref.PUAProtection -eq 'Enabled') } else { $false }
+            NetworkProtectionEnabled  = if ($pref) { ($pref.EnableNetworkProtection -eq 1 -or $pref.EnableNetworkProtection -eq 'Enabled') } else { $false }
+            ControlledFolderAccess    = if ($pref) { ($pref.EnableControlledFolderAccess -eq 1 -or $pref.EnableControlledFolderAccess -eq 'Enabled') } else { $false }
+            FirewallEnabled           = $fwOn
             AntivirusSignatureVersion = if ($status.AntivirusSignatureVersion) { $status.AntivirusSignatureVersion.ToString() } else { "Inconnue" }
             SignatureLastUpdated      = if ($status.AntivirusSignatureLastUpdated) { $status.AntivirusSignatureLastUpdated.ToString("yyyy-MM-dd HH:mm:ss") } else { "Non renseignee" }
           } | ConvertTo-Json -Compress
@@ -113,6 +124,10 @@ class DefenderOrchestrator {
           amServiceEnabled: Boolean(res.data.AMServiceEnabled),
           antispywareEnabled: Boolean(res.data.AntispywareEnabled),
           realTimeProtectionEnabled: Boolean(res.data.RealTimeProtectionEnabled),
+          puaProtectionEnabled: Boolean(res.data.PUAProtectionEnabled),
+          networkProtectionEnabled: Boolean(res.data.NetworkProtectionEnabled),
+          controlledFolderAccessEnabled: Boolean(res.data.ControlledFolderAccess),
+          firewallEnabled: Boolean(res.data.FirewallEnabled),
           signatureVersion: res.data.AntivirusSignatureVersion || '1.0.0',
           signatureLastUpdated: res.data.SignatureLastUpdated || 'Récemment',
           isAvailable: Boolean(res.data.AMServiceEnabled),

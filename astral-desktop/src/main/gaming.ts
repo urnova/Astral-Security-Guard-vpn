@@ -147,7 +147,7 @@ export function setupGamingIPC(
         }
       }
 
-      notificationManager.emit({ category: 'system', severity: 'info', title: 'Mode Gaming Activé', message: 'Optimisation de priorité processus (AboveNormal) et plan d\'alimentation réversible activés.', actionTarget: { tab: 'gaming' } });
+      notificationManager.emit({ category: 'system', severity: 'info', title: 'Optimisation jeu activée', message: 'Votre jeu est priorisé pour une meilleure fluidité.', actionTarget: { tab: 'gaming' } });
     } else {
       await gamingManager.restorePreviousState();
       sendSessionSummary(win);
@@ -904,12 +904,12 @@ export function setupGamingIPC(
       if (currentGamePID && currentGameName) {
         try {
           await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName);
-          notificationManager.emit({ category: 'system', severity: 'info', title: 'Optimisation de session active', message: `Priorité AboveNormal appliquée sur ${currentGameName}. Plan Haute Performance engagé.`, actionTarget: { tab: 'gaming' } });
+          notificationManager.emit({ category: 'system', severity: 'info', title: 'Jeu optimisé', message: `${currentGameName} utilise maintenant les réglages haute performance.`, actionTarget: { tab: 'gaming' } });
         } catch (e: any) {
           logger.warn('[Gaming] Optimisations non appliquées:', e.message);
         }
       } else {
-        notificationManager.emit({ category: 'system', severity: 'info', title: 'Mode d\'optimisation armé', message: 'Mode actif en attente de jeu. Les réglages s\'appliqueront dès qu\'une application sera identifiée.', actionTarget: { tab: 'gaming' } });
+        notificationManager.emit({ category: 'system', severity: 'info', title: 'Mode jeu prêt', message: 'Les optimisations s\'appliqueront dès qu\'un jeu sera lancé.', actionTarget: { tab: 'gaming' } });
       }
     } else {
       const restoreRes = await gamingManager.restorePreviousState();
@@ -1297,6 +1297,31 @@ export function startGameDetection(
       if (!res.success || !res.data) return;
 
       const { targetAlive, foreground } = res.data;
+
+      // Surveillance des chutes sévères de FPS (PresentMon actif) avec proposition d'entretien
+      if (currentGameIdentity !== null && targetAlive) {
+        const pm = presentMonEngine.getCurrentMetrics();
+        const lowFps = pm.isCapturing && pm.sampleCount >= 40 && (
+          (pm.fps !== null && pm.fps > 0 && pm.fps < 25) ||
+          (pm.onePercentLowFps !== null && pm.onePercentLowFps > 0 && pm.onePercentLowFps < 15)
+        );
+        const nowTs = Date.now();
+        const st = (gamingManager as any);
+        st._lowFpsStreak = lowFps ? (st._lowFpsStreak || 0) + 1 : 0;
+        st._lastLowFpsAlert = st._lastLowFpsAlert || 0;
+        if (st._lowFpsStreak >= 2 && nowTs - st._lastLowFpsAlert > 10 * 60 * 1000) {
+          st._lastLowFpsAlert = nowTs;
+          st._lowFpsStreak = 0;
+          notificationManager.emit({
+            category: 'maintenance',
+            severity: 'warning',
+            title: 'Chutes de fluidité détectées',
+            message: 'Vos images par seconde ont fortement chuté. Un nettoyage ou l’arrêt de tâches en fond peut aider.',
+            dedupKey: 'perf-fps-drop',
+            actionTarget: { tab: 'performance' },
+          });
+        }
+      }
 
       // 1. Si un processus était suivi mais qu'il est désormais mort (ou PID réassigné)
       if (currentGameIdentity !== null && !targetAlive) {
