@@ -253,6 +253,82 @@ await runTest('14. installer.nsh preserves vpn-engine on updates and SpeedtestEx
   assert.ok(speedSrc.includes('4 * 1024 * 1024'), 'Upload chunk size must be >= 4 MB to avoid TLS RTT bottlenecks');
 });
 
+await runTest('15. CommunityVpnEngine auto-fails over to another relay in same country on AUTH_FAILED', async () => {
+  const { EventEmitter } = await import('node:events');
+  const net = await import('node:net');
+
+  const mkCfg = (ip) => Buffer.from(
+    `client\ndev tun\nproto tcp\nremote ${ip} 443\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n</ca>\n`,
+    'utf8'
+  ).toString('base64');
+
+  communityVpnEngine.setCachedServersForTest([
+    { id: 'jp-1', hostname: 'jp1', ip: '192.0.2.10', country: 'Japan', countryCode: 'JP', pingMs: 10, speedMbps: 100, sessions: 155, uptimeHours: 10, qualityScore: 90, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.10') },
+    { id: 'jp-2', hostname: 'jp2', ip: '192.0.2.11', country: 'Japan', countryCode: 'JP', pingMs: 12, speedMbps: 100, sessions: 25, uptimeHours: 10, qualityScore: 90, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.11') },
+  ]);
+
+  let attempt = 0;
+  const mockServers = [];
+  communityVpnEngine.setTestHooks({
+    findBinary: () => 'C:\\OpenVPN\\bin\\openvpn.exe',
+    ipFetcher: async () => (attempt <= 1 ? '1.1.1.1' : '203.0.113.5'),
+    dnsTester: async () => true,
+    routesFetcher: async () => [],
+    ipv6Qualifier: async () => ({ state: 'unsupported_by_engine', leakConfirmed: false, riskWarning: false, details: 'ok' }),
+    autoFallbackInTest: true,
+    spawn: (_bin, args) => {
+      attempt++;
+      const currentAttempt = attempt;
+      const port = parseInt(args[args.indexOf('--management') + 2], 10);
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.stdin = null;
+      proc.kill = () => {};
+
+      const srv = net.createServer((sock) => {
+        sock.on('error', () => {});
+        sock.write('ENTER PASSWORD:');
+        sock.on('data', (d) => {
+          const t = d.toString('utf8');
+          if (t.includes('signal SIGTERM')) {
+            sock.write('SUCCESS: signal SIGTERM thrown\n');
+            setImmediate(() => proc.emit('exit', 0));
+            return;
+          }
+          if (!sock.authed) {
+            sock.authed = true;
+            sock.write('SUCCESS: password is correct\r\n');
+            setImmediate(() => {
+              if (currentAttempt === 1) {
+                proc.stdout.emit('data', Buffer.from('AUTH: Received control message: AUTH_FAILED\n'));
+                sock.write('>STATE:1730000001,EXITING,auth-failure,,\n');
+                setTimeout(() => proc.emit('exit', 0), 20);
+              } else {
+                sock.write('>STATE:1730000002,CONNECTED,SUCCESS,10.8.0.2,192.0.2.11\n');
+              }
+            });
+          }
+        });
+      });
+      srv.listen(port, '127.0.0.1');
+      mockServers.push(srv);
+      return proc;
+    },
+  });
+
+  try {
+    const res = await communityVpnEngine.connect('jp-1');
+    assert.strictEqual(res.success, true, `Expected failover connect to succeed, got: ${res.message}`);
+    assert.strictEqual(attempt, 2, 'Should failover from jp-1 (AUTH_FAILED) to jp-2');
+    assert.strictEqual(communityVpnEngine.getStatus().activeServer?.ip, '192.0.2.11');
+  } finally {
+    await communityVpnEngine.disconnect();
+    communityVpnEngine.setTestHooks({});
+    for (const s of mockServers) s.close();
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
