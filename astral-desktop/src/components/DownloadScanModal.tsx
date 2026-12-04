@@ -62,7 +62,7 @@ export default function DownloadScanModal() {
     });
 
     const unsubComplete = api.on('download-scanner:scan-complete', (d: any) => {
-      if (d.shouldDisplayModal === false && d.status === 'safe') {
+      if (d.shouldDisplayModal === false) {
         setScan(null);
         return;
       }
@@ -342,27 +342,53 @@ export default function DownloadScanModal() {
                 <div style={{ display: 'flex', gap: 8 }}>
                   {!scan.autoQuarantined && (
                     <button
-                      className="btn s"
+                      className="btn-secondary btn-sm"
                       onClick={handleQuarantine}
-                      style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                      style={{
+                        flex: 1,
+                        padding: '7px 10px',
+                        fontSize: 11,
+                        borderRadius: 'var(--r-sm)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        color: 'var(--warn)',
+                        borderColor: 'rgba(214, 173, 104, 0.35)',
+                        background: 'rgba(214, 173, 104, 0.10)',
+                        cursor: 'pointer',
+                      }}
                     >
                       <Lock size={12} />
                       <span>Quarantaine</span>
                     </button>
                   )}
                   <button
-                    className="btn danger"
+                    className="btn-secondary btn-sm"
                     onClick={handleDelete}
-                    style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                    style={{
+                      flex: 1,
+                      padding: '7px 10px',
+                      fontSize: 11,
+                      borderRadius: 'var(--r-sm)',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      color: '#fca5a5',
+                      borderColor: 'rgba(239, 68, 68, 0.40)',
+                      background: 'rgba(239, 68, 68, 0.14)',
+                      cursor: 'pointer',
+                    }}
                   >
                     <Trash2 size={12} />
                     <span>{scan.autoQuarantined ? 'Supprimer définitivement' : 'Supprimer'}</span>
                   </button>
                 </div>
                 <button
-                  className="btn btn-ghost"
+                  className="btn-ghost btn-sm"
                   onClick={() => setConfirmAllow(true)}
-                  style={{ width: '100%', padding: '6px 10px', fontSize: 11, justifyContent: 'center' }}
+                  style={{ width: '100%', padding: '7px 10px', fontSize: 11, justifyContent: 'center' }}
                 >
                   <ShieldOff size={12} />
                   <span>{scan.autoQuarantined ? 'Restaurer / Continuer quand même' : 'Installer / Continuer quand même'}</span>

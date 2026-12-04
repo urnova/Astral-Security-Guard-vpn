@@ -1021,7 +1021,7 @@ export default function SecurityTab() {
               <div className="card card-p-sm" style={{ padding: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
                 <div>
                   <b style={{ fontSize: 12.5 }}>Tester la détection de fichiers</b>
-                  <div className="mut sm" style={{ marginTop: 2 }}>Crée un fichier inoffensif (standard EICAR) pour vérifier les alertes</div>
+                  <div className="mut sm" style={{ marginTop: 2 }}>Crée un fichier de simulation inoffensif dans Téléchargements pour vérifier les alertes</div>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
@@ -1029,7 +1029,7 @@ export default function SecurityTab() {
                     onClick={async () => {
                       try {
                         const res = await api?.createEicarTestFile?.();
-                        setNotice(res?.success ? 'Fichier de test EICAR créé dans Téléchargements.' : `Erreur : ${res?.error || 'Échec'}`);
+                        setNotice(res?.success ? `Fichier de simulation créé : ${res.fileName || 'Téléchargements'}` : `Erreur : ${res?.error || 'Échec'}`);
                       } catch (e: any) {
                         setNotice(`Erreur : ${e.message}`);
                       }
@@ -1075,18 +1075,24 @@ export default function SecurityTab() {
                       const isThreatOrSuspect = (item.status === 'threat' || item.status === 'suspect') && !item.actionTaken && !isAutoQuarantined;
                       const isDefenderBlocked = item.status === 'threat_remediated_by_defender';
                       const isAllowed = item.userAllowed || item.actionTaken === 'allowed' || item.actionTaken === 'restored';
+                      const isDeleted = item.actionTaken === 'deleted';
+                      const isQuarantinedAction = item.actionTaken === 'quarantined' || isAutoQuarantined;
                       const chipClass = isAllowed
                         ? 'chip ok'
+                        : isDeleted
+                        ? 'chip idle'
                         : isAutoQuarantined
                         ? 'chip bad'
+                        : isQuarantinedAction
+                        ? 'chip warn'
                         : isThreatOrSuspect
                         ? (item.status === 'threat' ? 'chip bad' : 'chip warn')
                         : item.status === 'safe'
                         ? 'chip ok'
                         : 'chip warn';
-                      const chipLabel = item.actionTaken === 'quarantined' || isAutoQuarantined
+                      const chipLabel = isQuarantinedAction
                         ? (isAutoQuarantined ? 'Quarantaine auto' : 'En quarantaine')
-                        : item.actionTaken === 'deleted'
+                        : isDeleted
                         ? 'Supprimé'
                         : isAllowed
                         ? 'Autorisé par vous'
@@ -1097,11 +1103,29 @@ export default function SecurityTab() {
                         : isDefenderBlocked
                         ? 'Neutralisé Defender'
                         : 'Sain';
+                      const rowIconClass = isDeleted
+                        ? 'ico bad'
+                        : isAutoQuarantined || (item.status === 'threat' && !isAllowed)
+                        ? 'ico bad'
+                        : isQuarantinedAction || (item.status === 'suspect' && !isAllowed) || isDefenderBlocked
+                        ? 'ico warn'
+                        : 'ico ok';
+                      const rowIconEl = isDeleted ? (
+                        <Trash2 size={15} />
+                      ) : isQuarantinedAction ? (
+                        <Lock size={15} />
+                      ) : (item.status === 'threat' && !isAllowed) || isDefenderBlocked ? (
+                        <ShieldAlert size={15} />
+                      ) : (item.status === 'suspect' && !isAllowed) ? (
+                        <AlertTriangle size={15} />
+                      ) : (
+                        <CheckCircle2 size={15} />
+                      );
 
                       return (
                         <div className="row" key={scanId} style={{ alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                          <span className={`ico ${(isThreatOrSuspect || isAutoQuarantined) ? 'bad' : 'ok'}`}>
-                            {(isThreatOrSuspect || isAutoQuarantined) ? <ShieldAlert size={15} /> : <CheckCircle2 size={15} />}
+                          <span className={rowIconClass}>
+                            {rowIconEl}
                           </span>
                           <div className="rt" style={{ minWidth: 180 }}>
                             <b>{item.fileName}</b>

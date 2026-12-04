@@ -846,8 +846,8 @@ async function processScanItem(item: ScannerQueueItem) {
       return;
     }
 
-    // 3. Notify renderer of scan start
-    if (activeMainWindow && !activeMainWindow.isDestroyed()) {
+    // 3. Notify in-app modal ONLY in notification discrete mode (avoid overlapping desktop popup + in-app modal)
+    if (activeMainWindow && !activeMainWindow.isDestroyed() && currentConfig.discreteMode === 'notification') {
       activeMainWindow.webContents.send('download-scanner:scan-start', {
         filePath,
         fileName: filename,
@@ -962,13 +962,15 @@ async function processScanItem(item: ScannerQueueItem) {
       }
     }
 
-    // 8. Send scan result to renderer
+    // 8. Send scan result to renderer (in-app modal only when discreteMode === 'notification')
     if (activeMainWindow && !activeMainWindow.isDestroyed()) {
       const shouldDisplayModal =
-        result.status === 'threat' ||
-        result.status === 'suspect' ||
-        result.status === 'threat_remediated_by_defender' ||
-        currentConfig.showModalEvenIfSafe;
+        currentConfig.discreteMode === 'notification' && (
+          result.status === 'threat' ||
+          result.status === 'suspect' ||
+          result.status === 'threat_remediated_by_defender' ||
+          currentConfig.showModalEvenIfSafe
+        );
 
       activeMainWindow.webContents.send('download-scanner:scan-complete', {
         ...result,
@@ -1329,7 +1331,7 @@ export function setupDownloadScannerIPC(win: BrowserWindow) {
         activeMainWindow.webContents.send('download-scanner:scan-complete', {
           ...entry,
           executionHeld: true,
-          shouldDisplayModal: true,
+          shouldDisplayModal: currentConfig.discreteMode === 'notification',
         });
       }
       return {

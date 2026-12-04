@@ -704,6 +704,18 @@ await runTest('27. Two-tier Sentinel policy: Red auto-quarantines + restores cle
   }
 });
 
+await runTest('28. DownloadScanModal & SecurityTab avoid duplicate popups, broken btn classes, and wrong deleted icons', () => {
+  const modalSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/DownloadScanModal.tsx'), 'utf8');
+  assert.ok(!modalSrc.includes('"btn s"') && !modalSrc.includes('"btn danger"'), 'Must not use broken CSS classes btn s / btn danger');
+  assert.ok(modalSrc.includes('if (d.shouldDisplayModal === false)'), 'Modal must skip displaying whenever shouldDisplayModal is false');
+
+  const scannerSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/downloadScanner.ts'), 'utf8');
+  assert.ok(scannerSrc.includes("currentConfig.discreteMode === 'notification' && ("), 'Must not duplicate in-app modal on top of desktop popup window');
+
+  const secSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/SecurityTab.tsx'), 'utf8');
+  assert.ok(secSrc.includes('rowIconEl') && secSrc.includes('isDeleted ? ('), 'Deleted/quarantined download items must render semantic icons instead of green checkmark');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
