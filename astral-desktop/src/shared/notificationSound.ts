@@ -29,10 +29,17 @@ export function playNotificationTone(kind: NotificationToneKind, volume: number)
       osc.start(t0 + start);
       osc.stop(t0 + start + dur + 0.02);
     };
-    if (kind === 'alert') tone('sawtooth', 880, 440, 0, 0.28, 0.8);
-    else if (kind === 'warning') { tone('triangle', 520, 320, 0, 0.11, 0.7); tone('triangle', 520, 320, 0.15, 0.11, 0.7); }
-    else if (kind === 'success') { tone('sine', 587.33, 587.33, 0, 0.2, 0.4); tone('sine', 880, 880, 0.12, 0.26, 0.5); }
-    else tone('sine', 587.33, 880, 0, 0.2, 0.4);
-    setTimeout(() => { try { ctx.close(); } catch (e) { /* already closed */ } }, 1000);
+    if (kind === 'alert') {
+      tone('sawtooth', 880, 600, 0.0, 0.20, 0.85);
+      tone('sawtooth', 880, 600, 0.24, 0.20, 0.85);
+      tone('sawtooth', 980, 520, 0.48, 0.30, 0.90);
+    } else if (kind === 'warning') {
+      tone('triangle', 540, 340, 0.0, 0.13, 0.75);
+      tone('triangle', 540, 340, 0.17, 0.14, 0.75);
+    } else if (kind === 'success') {
+      tone('sine', 587.33, 587.33, 0, 0.2, 0.4);
+      tone('sine', 880, 880, 0.12, 0.26, 0.5);
+    } else tone('sine', 587.33, 880, 0, 0.2, 0.4);
+    setTimeout(() => { try { ctx.close(); } catch (e) { /* already closed */ } }, 1300);
   } catch (e) { /* audio unavailable: the notification is still shown */ }
 }

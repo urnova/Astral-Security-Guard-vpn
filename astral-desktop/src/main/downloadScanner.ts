@@ -13,7 +13,7 @@ import crypto from 'crypto';
 import cp from 'child_process';
 import { logger } from './logger.ts';
 import { runPowerShell } from './psHelper.ts';
-import { showAvastStyleDownloadScan, setDownloadNotificationActionObserver } from './notificationWindow.ts';
+import { showAvastStyleDownloadScan, setDownloadNotificationActionObserver, setDownloadFocusHandler } from './notificationWindow.ts';
 import {
   createScanSession,
   quarantineSessionFile,
@@ -22,6 +22,11 @@ import {
   allowSessionFile,
   isFileAllowedByUser,
   computeFileSha256,
+  holdExecutionAcl,
+  releaseExecutionAcl,
+  restoreQuarantinedFile,
+  deleteQuarantinedFile,
+  getSessionById,
 } from './scanSession.ts';
 import { notificationManager } from './notificationManager.ts';
 
@@ -47,7 +52,10 @@ export interface ScanResult {
   errorReason?: string;
   isUnsigned?: boolean;
   userAllowed?: boolean;
-  actionTaken?: 'quarantined' | 'deleted' | 'allowed';
+  autoQuarantined?: boolean;
+  quarantineId?: string;
+  executionHeld?: boolean;
+  actionTaken?: 'quarantined' | 'deleted' | 'allowed' | 'restored';
   scanDurationMs: number;
   timestamp: string;
 }
@@ -341,14 +349,22 @@ function buildAndStoreScanResult(
   return res;
 }
 
-export function updateRecentScanAction(scanId: string, action: 'quarantined' | 'deleted' | 'allowed'): void {
+export function updateRecentScanAction(
+  scanId: string,
+  action: 'quarantined' | 'deleted' | 'allowed' | 'restored'
+): void {
   const entry = recentScans.find((item) => item.id === scanId || item.scanId === scanId);
   if (!entry) return;
   entry.actionTaken = action;
-  if (action === 'allowed') {
+  if (action === 'allowed' || action === 'restored') {
     entry.status = 'safe';
     entry.userAllowed = true;
+    entry.executionHeld = false;
     entry.threatName = undefined;
+  } else if (action === 'quarantined') {
+    entry.executionHeld = false;
+  } else if (action === 'deleted') {
+    entry.executionHeld = false;
   }
   const normPath = path.resolve(entry.filePath).toLowerCase();
   for (const key of Array.from(scannedCache.keys())) {
@@ -359,6 +375,29 @@ export function updateRecentScanAction(scanId: string, action: 'quarantined' | '
   if (activeMainWindow && !activeMainWindow.isDestroyed()) {
     activeMainWindow.webContents.send('download-scanner:history-updated', recentScans);
   }
+}
+
+/**
+ * Applies Vanguard's two-tier protection policy after scan completion:
+ * - Red ('threat'): auto-quarantine by default while preserving user restore ("Restaurer / Continuer quand même").
+ * - Orange ('suspect'): keep in Downloads with temporary execution hold until explicit user decision.
+ */
+export async function applyDownloadProtectionPolicy(result: ScanResult): Promise<ScanResult> {
+  if (!result || result.userAllowed) return result;
+
+  if (result.status === 'threat' && result.scanId && fs.existsSync(result.filePath)) {
+    const qRes = await quarantineSessionFile(result.scanId);
+    if (qRes.success && qRes.quarantinePath) {
+      result.autoQuarantined = true;
+      result.quarantineId = qRes.quarantineId || path.basename(qRes.quarantinePath);
+      result.executionHeld = false;
+      logger.warn(`[DownloadScanner] Menace placée automatiquement en quarantaine : ${result.fileName} (${result.quarantineId})`);
+    }
+  } else if (result.status === 'suspect' && fs.existsSync(result.filePath)) {
+    result.executionHeld = holdExecutionAcl(result.filePath);
+  }
+
+  return result;
 }
 
 /**
@@ -398,7 +437,7 @@ export async function scanSingleFile(filePath: string): Promise<ScanResult> {
     });
   }
 
-  // Instant signature check for benign security test standard (EICAR)
+  // Instant signature check for benign security test vectors (EICAR or Vanguard simulation vector)
   try {
     if (sizeBytes > 0 && sizeBytes <= 8192 && fs.existsSync(filePath)) {
       const headBuf = fs.readFileSync(filePath, { encoding: 'utf8', flag: 'r' });
@@ -407,6 +446,14 @@ export async function scanSingleFile(filePath: string): Promise<ScanResult> {
         return buildAndStoreScanResult(filePath, {
           status: 'threat',
           threatName: 'Virus:DOS/EICAR_Test_File (Standard Test Antivirus)',
+          scanDurationMs: Date.now() - startTime,
+        });
+      }
+      if (headBuf.includes('VANGUARD-SENTINEL-THREAT-TEST-VECTOR-V1')) {
+        logger.warn(`[DownloadScanner] Vecteur de test menace Vanguard détecté : ${fileName}`);
+        return buildAndStoreScanResult(filePath, {
+          status: 'threat',
+          threatName: 'Vanguard:Test/Sentinel_Simulation_Threat (Test Sécurité)',
           scanDurationMs: Date.now() - startTime,
         });
       }
@@ -826,8 +873,8 @@ async function processScanItem(item: ScannerQueueItem) {
       }
     }
 
-    // 5. Execute targeted scan
-    const result = await scanSingleFile(filePath);
+    // 5. Execute targeted scan + two-tier protection policy (auto-quarantine Red threats / ACL hold Orange suspects)
+    const result = await applyDownloadProtectionPolicy(await scanSingleFile(filePath));
 
     // Save in cache and record dedup timestamp
     scannedCache.set(cacheKey, { result, timestamp: Date.now() });
@@ -843,13 +890,15 @@ async function processScanItem(item: ScannerQueueItem) {
 
     // 6. Central Notification Dispatcher integration
     // En mode fenêtre/miniature, la fenêtre d'analyse présente déjà l'événement : l'historique seul est alimenté.
-    const scanPopupShown = currentConfig.discreteMode !== 'notification' && result.status !== 'threat_remediated_by_defender';
+    const scanPopupShown = currentConfig.discreteMode !== 'notification';
     if (result.status === 'threat') {
       notificationManager.emit({
         category: 'scanner',
-        severity: 'alert',
-        title: 'Fichier dangereux détecté',
-        message: `Menace potentielle : ${result.threatName || filename}. Isoler ou continuer quand même depuis la zone de téléchargement.`,
+        severity: 'critical',
+        title: result.autoQuarantined ? 'Virus détecté — Mis en quarantaine' : 'Fichier dangereux détecté',
+        message: result.autoQuarantined
+          ? `Menace isolée automatiquement (${result.threatName || filename}). Restauration possible depuis la notification ou l'application.`
+          : `Menace potentielle : ${result.threatName || filename}. Isoler ou continuer quand même.`,
         dedupKey: `threat-${normPath}`,
         visual: !scanPopupShown,
         actionTarget: { tab: 'security' },
@@ -857,18 +906,19 @@ async function processScanItem(item: ScannerQueueItem) {
     } else if (result.status === 'threat_remediated_by_defender') {
       notificationManager.emit({
         category: 'scanner',
-        severity: 'info',
-        title: 'Menace neutralisée par Windows Defender',
-        message: `Composant malveillant supprimé ou isolé par Defender : ${result.threatName || filename}`,
+        severity: 'critical',
+        title: 'Virus détecté — Neutralisé par Defender',
+        message: `Composant malveillant isolé par Windows Defender : ${result.threatName || filename}`,
         dedupKey: `remediated-${normPath}`,
+        visual: !scanPopupShown,
         actionTarget: { tab: 'security' },
       });
     } else if (result.status === 'suspect') {
       notificationManager.emit({
         category: 'scanner',
         severity: 'warning',
-        title: 'Téléchargement suspect',
-        message: `Fichier suspect non signé : ${filename} (${result.threatName || 'Anomalie'})`,
+        title: 'Téléchargement suspect — Blocage temporaire',
+        message: `Fichier suspect maintenu bloqué (${result.threatName || filename}). Choisissez Quarantaine, Supprimer ou Continuer quand même.`,
         dedupKey: `suspect-${normPath}`,
         visual: !scanPopupShown,
         actionTarget: { tab: 'security' },
@@ -890,8 +940,16 @@ async function processScanItem(item: ScannerQueueItem) {
         showAvastStyleDownloadScan({
           fileName: filename,
           filePath,
-          status: result.status === 'threat' ? 'threat' : result.status === 'suspect' ? 'suspect' : 'safe',
+          status: (result.status === 'threat' || result.status === 'threat_remediated_by_defender')
+            ? 'threat'
+            : result.status === 'suspect'
+            ? 'suspect'
+            : 'safe',
           scanId: result.scanId,
+          quarantineId: result.quarantineId,
+          autoQuarantined: result.autoQuarantined,
+          remediatedByDefender: result.status === 'threat_remediated_by_defender',
+          executionHeld: result.executionHeld,
           threatName: result.threatName,
           isUnsigned: result.isUnsigned,
           discreteMode: currentConfig.discreteMode || 'window',
@@ -1127,6 +1185,14 @@ function setupUsbSentinel() {
 export function setupDownloadScannerIPC(win: BrowserWindow) {
   activeMainWindow = win;
   setDownloadNotificationActionObserver(updateRecentScanAction);
+  setDownloadFocusHandler((tab = 'security') => {
+    if (activeMainWindow && !activeMainWindow.isDestroyed()) {
+      if (activeMainWindow.isMinimized()) activeMainWindow.restore();
+      activeMainWindow.show();
+      activeMainWindow.focus();
+      activeMainWindow.webContents.send('navigation:go-to', tab);
+    }
+  });
 
   // Start watching configured directories
   updateWatchers();
@@ -1206,6 +1272,80 @@ export function setupDownloadScannerIPC(win: BrowserWindow) {
     return res;
   });
 
+  // ── Action: Restore auto-quarantined threat ("Restaurer / Continuer quand même") ─
+  ipcMain.handle('download-scanner:restore-threat', async (_, args: { quarantineId: string; scanId?: string }) => {
+    const quarantineId = typeof args === 'object' && args !== null ? args.quarantineId : String(args || '');
+    const scanId = typeof args === 'object' && args !== null ? args.scanId : undefined;
+    const res = await restoreQuarantinedFile(quarantineId);
+    if (res.success && scanId) {
+      updateRecentScanAction(scanId, 'restored');
+    }
+    return res;
+  });
+
+  // ── Action: Purge auto-quarantined threat permanently ───────────────────────
+  ipcMain.handle('download-scanner:purge-threat', async (_, args: { quarantineId: string; scanId?: string }) => {
+    const quarantineId = typeof args === 'object' && args !== null ? args.quarantineId : String(args || '');
+    const scanId = typeof args === 'object' && args !== null ? args.scanId : undefined;
+    const res = await deleteQuarantinedFile(quarantineId);
+    if (res.success && scanId) {
+      updateRecentScanAction(scanId, 'deleted');
+    }
+    return res;
+  });
+
+  // ── Action: Open download ONLY if approved, otherwise lock & re-prompt ─────
+  ipcMain.handle('download-scanner:launch-file', async (_, args: { scanId: string }) => {
+    const scanId = typeof args === 'object' && args !== null ? args.scanId : String(args || '');
+    const entry = recentScans.find((item) => item.id === scanId || item.scanId === scanId);
+    const session = getSessionById(scanId);
+    const filePath = entry?.filePath || session?.canonicalPath;
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { success: false, blocked: true, error: 'Fichier introuvable (ou en quarantaine).' };
+    }
+
+    let sha: string | undefined;
+    try { sha = computeFileSha256(filePath); } catch {}
+
+    const approved = Boolean(entry?.userAllowed) || isFileAllowedByUser(filePath, sha);
+    if (!approved && (entry?.status === 'suspect' || entry?.status === 'threat')) {
+      holdExecutionAcl(filePath);
+      if (currentConfig.discreteMode !== 'notification') {
+        showAvastStyleDownloadScan({
+          fileName: path.basename(filePath),
+          filePath,
+          status: entry.status,
+          scanId,
+          quarantineId: entry.quarantineId,
+          autoQuarantined: entry.autoQuarantined,
+          executionHeld: true,
+          threatName: entry.threatName,
+          discreteMode: currentConfig.discreteMode || 'window',
+          soundEnabled: currentConfig.soundEnabled,
+          volume: notificationManager.getPreferences().soundVolume / 100,
+        });
+      }
+      if (activeMainWindow && !activeMainWindow.isDestroyed()) {
+        activeMainWindow.webContents.send('download-scanner:scan-complete', {
+          ...entry,
+          executionHeld: true,
+          shouldDisplayModal: true,
+        });
+      }
+      return {
+        success: false,
+        blocked: true,
+        prompted: true,
+        error: 'Fichier bloqué temporairement : veuillez valider « Continuer quand même » pour l’ouvrir.',
+      };
+    }
+
+    releaseExecutionAcl(filePath);
+    const openErr = await shell.openPath(filePath);
+    if (openErr) return { success: false, error: openErr };
+    return { success: true };
+  });
+
   // ── Action: Open Windows Security Protection History ──────────────────────
   ipcMain.handle('download-scanner:open-defender-history', async () => {
     try {
@@ -1249,22 +1389,26 @@ export function setupDownloadScannerIPC(win: BrowserWindow) {
     return { success: true, history: recentScans };
   });
 
-  // ── Action: Create EICAR Benign Test Threat File in Downloads ───────────────
+  // ── Action: Create Benign Security Simulation File in Downloads ──────────
   ipcMain.handle('download-scanner:create-test-file', async () => {
     try {
       const downloadsDir = getDefaultDownloadsDir();
       if (!fs.existsSync(downloadsDir)) {
         fs.mkdirSync(downloadsDir, { recursive: true });
       }
-      const testFileName = `Vanguard-EICAR-Test-${Date.now().toString().slice(-4)}.com`;
+      const testFileName = `Vanguard-Virus-Test-${Date.now().toString().slice(-4)}.exe`;
       const targetPath = path.join(downloadsDir, testFileName);
-      // Standard 68-byte EICAR Anti-Virus Test File (100% benign, recognized by all antivirus engines)
-      const eicarContent = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
-      fs.writeFileSync(targetPath, eicarContent, 'utf-8');
-      logger.info(`[DownloadScanner] Test EICAR créé avec succès dans : ${targetPath}`);
+      // Vecteur de simulation interne inoffensif (évite la coupure par Windows Defender avant la sentinelle Vanguard)
+      const simContent = [
+        'VANGUARD CORE — TEST SIMULATION MENACE (100% INOFFENSIF)',
+        'VANGUARD-SENTINEL-THREAT-TEST-VECTOR-V1',
+        `Genere le : ${new Date().toISOString()}`,
+      ].join('\r\n');
+      fs.writeFileSync(targetPath, simContent, 'utf-8');
+      logger.info(`[DownloadScanner] Fichier de test menace Vanguard créé avec succès dans : ${targetPath}`);
       return { success: true, filePath: targetPath, fileName: testFileName };
     } catch (err: any) {
-      logger.error('[DownloadScanner] Erreur création fichier EICAR test:', err.message);
+      logger.error('[DownloadScanner] Erreur création fichier de test :', err.message);
       return { success: false, error: err.message };
     }
   });

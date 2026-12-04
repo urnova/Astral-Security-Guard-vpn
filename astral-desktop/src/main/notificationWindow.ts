@@ -1,9 +1,15 @@
-import { BrowserWindow, screen, app } from 'electron';
+import { BrowserWindow, screen, app, shell } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { logger } from './logger.ts';
 import { loadPreferences } from './profile.ts';
-import { deleteSessionFile, quarantineSessionFile, allowSessionFile } from './scanSession.ts';
+import {
+  deleteSessionFile,
+  quarantineSessionFile,
+  allowSessionFile,
+  restoreQuarantinedFile,
+  deleteQuarantinedFile,
+} from './scanSession.ts';
 import { playNotificationTone, type NotificationToneKind } from '../shared/notificationSound.ts';
 
 type ThemeId = 'vanguard-dark' | 'cyber-cyan' | 'midnight-purple' | 'stealth-oled';
@@ -17,13 +23,17 @@ const SEVERITY_ACCENTS = { ok: '#68b894', warn: '#d6ad68', bad: '#df8585', info:
 
 let popupWin: BrowserWindow | null = null;
 let hideTimer: NodeJS.Timeout | null = null;
-let currentClickFocusCallback: (() => void) | null = null;
-let scanActionObserver: ((scanId: string, action: 'quarantined' | 'deleted' | 'allowed') => void) | null = null;
+let currentClickFocusCallback: ((tab?: string) => void) | null = null;
+let scanActionObserver: ((scanId: string, action: 'quarantined' | 'deleted' | 'allowed' | 'restored') => void) | null = null;
 
 export function setDownloadNotificationActionObserver(
-  cb: (scanId: string, action: 'quarantined' | 'deleted' | 'allowed') => void
+  cb: (scanId: string, action: 'quarantined' | 'deleted' | 'allowed' | 'restored') => void
 ): void {
   scanActionObserver = cb;
+}
+
+export function setDownloadFocusHandler(cb: (tab?: string) => void): void {
+  currentClickFocusCallback = cb;
 }
 
 function getPopupPosition(width = 400, height = 150) {
@@ -55,7 +65,7 @@ function getLogoDataUrl(): string {
         return cachedLogoBase64;
       }
     }
-  } catch {}
+  } catch { }
   return '';
 }
 
@@ -105,7 +115,44 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
     if (url.includes('vanguard://close')) {
       if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
     } else if (url.includes('vanguard://focus')) {
-      if (currentClickFocusCallback) currentClickFocusCallback();
+      try {
+        const u = new URL(url);
+        const tab = u.searchParams.get('tab') || 'security';
+        if (currentClickFocusCallback) currentClickFocusCallback(tab);
+      } catch {
+        if (currentClickFocusCallback) currentClickFocusCallback('security');
+      }
+      if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
+    } else if (url.includes('vanguard://defender-history')) {
+      shell.openExternal('windowsdefender://threat/').catch(() => shell.openExternal('windowsdefender://history').catch(() => {}));
+      if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
+    } else if (url.includes('vanguard://restore')) {
+      try {
+        const u = new URL(url);
+        const qId = u.searchParams.get('quarantineId');
+        const scanId = u.searchParams.get('scanId');
+        if (qId) {
+          restoreQuarantinedFile(qId)
+            .then((r) => { if (r?.success && scanId) scanActionObserver?.(scanId, 'restored'); })
+            .catch((e: any) => logger.warn('[DownloadScanner] Erreur restoreQuarantinedFile:', e.message));
+        }
+      } catch (err: any) {
+        logger.warn('[DownloadScanner] Erreur restauration quarantaine:', err.message);
+      }
+      if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
+    } else if (url.includes('vanguard://purge')) {
+      try {
+        const u = new URL(url);
+        const qId = u.searchParams.get('quarantineId');
+        const scanId = u.searchParams.get('scanId');
+        if (qId) {
+          deleteQuarantinedFile(qId)
+            .then((r) => { if (r?.success && scanId) scanActionObserver?.(scanId, 'deleted'); })
+            .catch((e: any) => logger.warn('[DownloadScanner] Erreur deleteQuarantinedFile:', e.message));
+        }
+      } catch (err: any) {
+        logger.warn('[DownloadScanner] Erreur purge quarantaine:', err.message);
+      }
       if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
     } else if (url.includes('vanguard://delete')) {
       try {
@@ -174,6 +221,10 @@ export function showAvastStyleDownloadScan({
   filePath,
   status = 'safe',
   scanId,
+  quarantineId,
+  autoQuarantined = false,
+  remediatedByDefender = false,
+  executionHeld = false,
   threatName,
   isUnsigned = false,
   discreteMode = 'window',
@@ -184,6 +235,10 @@ export function showAvastStyleDownloadScan({
   filePath: string;
   status: 'scanning' | 'safe' | 'suspect' | 'threat';
   scanId?: string;
+  quarantineId?: string;
+  autoQuarantined?: boolean;
+  remediatedByDefender?: boolean;
+  executionHeld?: boolean;
   threatName?: string;
   isUnsigned?: boolean;
   discreteMode?: 'window' | 'mini' | 'notification';
@@ -197,8 +252,8 @@ export function showAvastStyleDownloadScan({
 
   // If discreteMode is mini, use compact dimensions
   const isMini = discreteMode === 'mini';
-  const popupWidth = isMini ? 350 : 450;
-  const popupHeight = isMini ? 132 : ((isThreat || isSuspect) ? 232 : 160);
+  const popupWidth = isMini ? 360 : 465;
+  const popupHeight = isMini ? 142 : ((isThreat || isSuspect) ? 245 : 160);
 
   const win = createOrGetNotificationWindow();
   if (!win) return;
@@ -209,14 +264,14 @@ export function showAvastStyleDownloadScan({
   try {
     const id = loadPreferences().theme as ThemeId;
     if (THEME_PALETTES[id]) themeId = id;
-  } catch {}
+  } catch { }
   const p = THEME_PALETTES[themeId];
 
   const accentColor =
     isScanning ? p.a1 :
-    isThreat ? SEVERITY_ACCENTS.bad :
-    isSuspect ? SEVERITY_ACCENTS.warn :
-    SEVERITY_ACCENTS.ok;
+      isThreat ? SEVERITY_ACCENTS.bad :
+        isSuspect ? SEVERITY_ACCENTS.warn :
+          SEVERITY_ACCENTS.ok;
 
   const toneKind: NotificationToneKind = isThreat ? 'alert' : isSuspect ? 'warning' : isSafe ? 'success' : 'info';
   const soundScript = soundEnabled && volume > 0 && !isScanning
@@ -225,14 +280,18 @@ export function showAvastStyleDownloadScan({
 
   const statusTitle =
     isScanning ? 'Vérification du fichier…' :
-    isThreat ? 'Fichier dangereux détecté' :
-    isSuspect ? 'Fichier suspect détecté' :
+    (isThreat && remediatedByDefender) ? 'Virus détecté — Neutralisé par Defender' :
+    (isThreat && autoQuarantined) ? 'Virus détecté — Mis en quarantaine' :
+    isThreat ? 'Virus détecté — Alerte critique' :
+    isSuspect ? 'Téléchargement suspect — Accès suspendu' :
     'Fichier sain';
 
   const statusDesc =
     isScanning ? 'Vanguard vérifie ce téléchargement avant son ouverture.' :
-    isThreat ? `${threatName || 'Fichier potentiellement malveillant'} — Voulez-vous l'isoler ou continuer quand même ?` :
-    isSuspect ? `${threatName || 'Éditeur non vérifié'} — Voulez-vous l'isoler ou continuer quand même ?` :
+    (isThreat && remediatedByDefender) ? `${threatName || 'Menace active'} — Isolé par Windows Defender.` :
+    (isThreat && autoQuarantined) ? `${threatName || 'Menace active'} — Isolé par Vanguard. Vous pouvez le restaurer si besoin.` :
+    isThreat ? `${threatName || 'Fichier potentiellement malveillant'} — Choisissez une action.` :
+    isSuspect ? `${threatName || 'Fichier suspect'} — ${executionHeld ? 'Lancement bloqué tant que vous n’avez pas validé.' : 'Voulez-vous l’isoler ou continuer quand même ?'}` :
     'Aucun danger détecté dans ce téléchargement.';
 
   const logoUrl = getLogoDataUrl();
@@ -241,38 +300,80 @@ export function showAvastStyleDownloadScan({
     isScanning
       ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="spin-icon"><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="7.76" y2="7.76"/><line x1="16.24" y1="16.24" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="7.76" y2="16.24"/><line x1="16.24" y1="7.76" x2="19.07" y2="4.93"/></svg>`
       : isThreat
-      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`
-      : isSuspect
-      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`
-      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`;
+        ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`
+        : isSuspect
+          ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`
+          : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="${accentColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`;
 
   const deleteUrl = scanId ? `vanguard://delete?scanId=${encodeURIComponent(scanId)}` : `vanguard://delete?file=${encodeURIComponent(filePath)}`;
   const quarantineUrl = scanId ? `vanguard://quarantine?scanId=${encodeURIComponent(scanId)}` : `vanguard://quarantine?file=${encodeURIComponent(filePath)}`;
   const allowUrl = scanId ? `vanguard://allow?scanId=${encodeURIComponent(scanId)}` : 'vanguard://close';
+  const restoreUrl = quarantineId
+    ? `vanguard://restore?quarantineId=${encodeURIComponent(quarantineId)}&scanId=${encodeURIComponent(scanId || '')}`
+    : allowUrl;
+  const purgeUrl = quarantineId
+    ? `vanguard://purge?quarantineId=${encodeURIComponent(quarantineId)}&scanId=${encodeURIComponent(scanId || '')}`
+    : deleteUrl;
 
-  const actionButtonsHtml = (isThreat || isSuspect) ? `
-    <div class="action-bar" id="action-bar-default">
-      <button class="btn btn-warning" onclick="window.location.href='${quarantineUrl}'">
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        Quarantaine
-      </button>
-      <button class="btn btn-danger" onclick="window.location.href='${deleteUrl}'">
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-        Supprimer
-      </button>
-      <button class="btn btn-ghost" onclick="document.getElementById('action-bar-default').style.display='none';document.getElementById('action-bar-confirm').style.display='flex';">
-        Continuer quand même
-      </button>
-    </div>
-    <div class="action-bar" id="action-bar-confirm" style="display:none">
-      <button class="btn btn-allow" onclick="window.location.href='${allowUrl}'">
-        Confirmer : conserver &amp; autoriser
-      </button>
-      <button class="btn btn-ghost" onclick="document.getElementById('action-bar-confirm').style.display='none';document.getElementById('action-bar-default').style.display='flex';">
-        Retour
-      </button>
-    </div>
-  ` : '';
+  let actionButtonsHtml = '';
+  if (isThreat && remediatedByDefender) {
+    actionButtonsHtml = `
+      <div class="action-bar">
+        <button class="btn btn-allow" onclick="window.location.href='vanguard://defender-history'">
+          Historique Windows Defender
+        </button>
+        <button class="btn btn-ghost" onclick="window.location.href='vanguard://focus?tab=security'">
+          Ouvrir Vanguard
+        </button>
+      </div>
+    `;
+  } else if (isThreat && autoQuarantined) {
+    actionButtonsHtml = `
+      <div class="action-bar" id="action-bar-default">
+        <button class="btn btn-danger" onclick="window.location.href='${purgeUrl}'">
+          Supprimer
+        </button>
+        <button class="btn btn-allow" onclick="document.getElementById('action-bar-default').style.display='none';document.getElementById('action-bar-confirm').style.display='flex';">
+          Restaurer / Continuer quand même
+        </button>
+        <button class="btn btn-ghost" onclick="window.location.href='vanguard://focus?tab=security'">
+          Quarantaine
+        </button>
+      </div>
+      <div class="action-bar" id="action-bar-confirm" style="display:none">
+        <button class="btn btn-allow" onclick="window.location.href='${restoreUrl}'">
+          Confirmer : restaurer &amp; autoriser
+        </button>
+        <button class="btn btn-ghost" onclick="document.getElementById('action-bar-confirm').style.display='none';document.getElementById('action-bar-default').style.display='flex';">
+          Annuler
+        </button>
+      </div>
+    `;
+  } else if (isThreat || isSuspect) {
+    actionButtonsHtml = `
+      <div class="action-bar" id="action-bar-default">
+        <button class="btn btn-warning" onclick="window.location.href='${quarantineUrl}'">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          Quarantaine
+        </button>
+        <button class="btn btn-danger" onclick="window.location.href='${deleteUrl}'">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+          Supprimer
+        </button>
+        <button class="btn btn-ghost" onclick="document.getElementById('action-bar-default').style.display='none';document.getElementById('action-bar-confirm').style.display='flex';">
+          Continuer quand même
+        </button>
+      </div>
+      <div class="action-bar" id="action-bar-confirm" style="display:none">
+        <button class="btn btn-allow" onclick="window.location.href='${allowUrl}'">
+          Confirmer : débloquer &amp; autoriser
+        </button>
+        <button class="btn btn-ghost" onclick="document.getElementById('action-bar-confirm').style.display='none';document.getElementById('action-bar-default').style.display='flex';">
+          Retour
+        </button>
+      </div>
+    `;
+  }
 
   const html = `
     <!DOCTYPE html>

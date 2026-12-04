@@ -12,8 +12,54 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import cp from 'child_process';
 import { app, shell } from 'electron';
 import { logger } from './logger.ts';
+
+const EXECUTABLE_HOLD_EXTS = new Set(['.exe', '.com', '.msi', '.bat', '.cmd', '.ps1', '.vbs', '.js', '.scr']);
+
+function getCurrentUsername(): string {
+  return process.env.USERNAME || '';
+}
+
+/**
+ * Places a reversible NTFS Execute deny ACL for the current user on an unapproved suspect executable.
+ */
+export function holdExecutionAcl(filePath: string): boolean {
+  if (process.platform !== 'win32') return false;
+  const user = getCurrentUsername();
+  if (!user || !fs.existsSync(filePath)) return false;
+  const ext = path.extname(filePath).toLowerCase();
+  if (!EXECUTABLE_HOLD_EXTS.has(ext)) return false;
+  try {
+    const res = cp.spawnSync('icacls', [filePath, '/deny', `${user}:(X)`, '/Q'], {
+      windowsHide: true,
+      timeout: 3000,
+    });
+    if (res.status === 0) {
+      logger.info(`[ScanSession] Verrou temporaire d'exécution posé sur fichier suspect : ${filePath}`);
+      return true;
+    }
+  } catch (err: any) {
+    logger.warn(`[ScanSession] Impossible de poser le verrou ACL temporaire :`, err?.message);
+  }
+  return false;
+}
+
+/**
+ * Removes any temporary NTFS Execute deny ACL placed by Vanguard on a file.
+ */
+export function releaseExecutionAcl(filePath: string): void {
+  if (process.platform !== 'win32') return;
+  const user = getCurrentUsername();
+  if (!user || !fs.existsSync(filePath)) return;
+  try {
+    cp.spawnSync('icacls', [filePath, '/remove:d', user, '/Q'], {
+      windowsHide: true,
+      timeout: 3000,
+    });
+  } catch {}
+}
 
 export interface ScanSession {
   scanId: string;
@@ -42,6 +88,7 @@ export interface QuarantineResult {
   message?: string;
   error?: string;
   quarantinePath?: string;
+  quarantineId?: string;
 }
 
 export interface DeleteResult {
@@ -340,6 +387,8 @@ export async function allowSessionFile(scanId: string): Promise<AllowResult> {
     sha = computeFileSha256(session.canonicalPath);
   } catch {}
 
+  releaseExecutionAcl(session.canonicalPath);
+
   recordAllowedDownload({
     sha256: sha,
     canonicalPath: session.canonicalPath,
@@ -351,11 +400,15 @@ export async function allowSessionFile(scanId: string): Promise<AllowResult> {
   logger.info(`[ScanSession] Fichier explicitement autorisé par l'utilisateur (Continuer quand même) : ${session.canonicalPath}`);
   return {
     success: true,
-    message: `Fichier "${session.fileName}" conservé et autorisé par votre choix.`,
+    message: `Fichier "${session.fileName}" débloqué et autorisé par votre choix.`,
     filePath: session.canonicalPath,
     fileName: session.fileName,
     sha256: sha,
   };
+}
+
+export function getSessionById(scanId: string): ScanSession | undefined {
+  return activeSessions.get(scanId);
 }
 
 /**
@@ -392,6 +445,8 @@ export async function quarantineSessionFile(scanId: string): Promise<QuarantineR
     const quarantineFileName = `${Date.now()}_${uniqueToken}.vanguard_quarantine`;
     const targetQuarantinePath = path.join(quarantineDir, quarantineFileName);
 
+    releaseExecutionAcl(session.canonicalPath);
+
     // Write quarantine metadata sidecar
     const metadata = {
       scanId: session.scanId,
@@ -420,8 +475,9 @@ export async function quarantineSessionFile(scanId: string): Promise<QuarantineR
     logger.info(`[ScanSession] Fichier mis en quarantaine : ${session.fileName} -> ${targetQuarantinePath}`);
     return {
       success: true,
-      message: `Fichier "${session.fileName}" isolé et déplacé dans la quarantaine locale avec extension inerte (.vanguard_quarantine). Ce déplacement empêche l'exécution accidentelle ; restauration volontaire possible.`,
+      message: `Fichier "${session.fileName}" isolé et déplacé dans la quarantaine locale avec extension inerte (.vanguard_quarantine). Restauration possible à tout moment.`,
       quarantinePath: targetQuarantinePath,
+      quarantineId: quarantineFileName,
     };
   } catch (err: any) {
     logger.error(`[ScanSession] Échec de la mise en quarantaine :`, err.message);
@@ -469,6 +525,7 @@ export async function deleteSessionFile(scanId: string, confirmed: boolean): Pro
 
   const session = verification.session;
   try {
+    releaseExecutionAcl(session.canonicalPath);
     // Native node.js deletion without PowerShell invocation
     fs.unlinkSync(session.canonicalPath);
     logger.info(`[ScanSession] Fichier supprimé définitivement : ${session.canonicalPath}`);
@@ -630,6 +687,7 @@ export async function restoreQuarantinedFile(
     if (fs.existsSync(metaPath)) {
       try { fs.unlinkSync(metaPath); } catch {}
     }
+    releaseExecutionAcl(targetPath);
     logger.info(`[ScanSession] Fichier restauré de quarantaine vers : ${targetPath}`);
     return { success: true, restoredPath: targetPath };
   } catch (err: any) {

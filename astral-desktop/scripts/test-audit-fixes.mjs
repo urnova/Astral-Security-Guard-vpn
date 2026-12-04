@@ -643,7 +643,65 @@ await runTest('26. Website /test-sentinel serves binary Blobs and vercel.json ex
   const testPageSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../../astral-website/src/pages/TestSecurityPage.tsx'), 'utf8');
   assert.ok(!testPageSrc.includes('href="/downloads/'), 'TestSecurityPage must not link to non-existent static /downloads HTML fallback');
   assert.ok(testPageSrc.includes('URL.createObjectURL') && testPageSrc.includes('60_000'), 'Blob download URLs must remain alive for Chromium');
-  assert.ok(testPageSrc.includes('vanguard-test-heuristique.pdf.exe') && testPageSrc.includes('vanguard-eicar-test.com'), 'Must include non-HTML test downloads');
+  assert.ok(
+    testPageSrc.includes('vanguard-test-suspect.pdf.exe') && testPageSrc.includes('vanguard-test-virus.exe'),
+    'Must expose non-blocking Suspect Orange and Threat Red test vectors'
+  );
+});
+
+await runTest('27. Two-tier Sentinel policy: Red auto-quarantines + restores cleanly, Orange holds execution ACL until approved', async () => {
+  const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'vanguard-policy-test-'));
+  const prevAppData = process.env.APPDATA;
+  process.env.APPDATA = tmpAppData;
+  try {
+    const {
+      scanSingleFile,
+      applyDownloadProtectionPolicy,
+    } = await import('../src/main/downloadScanner.ts');
+    const {
+      restoreQuarantinedFile,
+      allowSessionFile,
+      clearAllSessionsForTest,
+    } = await import('../src/main/scanSession.ts');
+
+    clearAllSessionsForTest();
+    const dlDir = path.join(tmpAppData, 'Downloads');
+    fs.mkdirSync(dlDir, { recursive: true });
+
+    // 1. Red threat (Vanguard test vector) -> detected as threat -> auto-quarantined -> restorable without re-block
+    const virusPath = path.join(dlDir, 'vanguard-test-virus.exe');
+    fs.writeFileSync(virusPath, 'Test\r\nVANGUARD-SENTINEL-THREAT-TEST-VECTOR-V1\r\n', 'utf-8');
+    const redResult = await applyDownloadProtectionPolicy(await scanSingleFile(virusPath));
+    assert.strictEqual(redResult.status, 'threat');
+    assert.strictEqual(redResult.autoQuarantined, true, 'Red threat must be auto-quarantined');
+    assert.ok(redResult.quarantineId, 'quarantineId must be returned');
+    assert.strictEqual(fs.existsSync(virusPath), false, 'Quarantined threat must no longer sit in Downloads');
+
+    const restored = await restoreQuarantinedFile(redResult.quarantineId);
+    assert.strictEqual(restored.success, true, `Restore failed: ${restored.error}`);
+    assert.strictEqual(fs.existsSync(virusPath), true, 'File must be restored to Downloads');
+    const recheckRed = await scanSingleFile(virusPath);
+    assert.strictEqual(recheckRed.status, 'safe', 'Restored file must stay allowed by user');
+    assert.strictEqual(recheckRed.userAllowed, true);
+
+    // 2. Orange suspect (.pdf.exe) -> NOT auto-quarantined -> temporary execution ACL hold -> released cleanly on allow
+    const suspectPath = path.join(dlDir, 'vanguard-test-suspect.pdf.exe');
+    fs.writeFileSync(suspectPath, 'Benign suspect double extension test payload', 'utf-8');
+    const orangeResult = await applyDownloadProtectionPolicy(await scanSingleFile(suspectPath));
+    assert.strictEqual(orangeResult.status, 'suspect');
+    assert.strictEqual(fs.existsSync(suspectPath), true, 'Orange suspect must remain in Downloads');
+    if (process.platform === 'win32') {
+      assert.strictEqual(orangeResult.executionHeld, true, 'Windows NTFS execution hold must be active until validated');
+    }
+    const allowOrange = await allowSessionFile(orangeResult.scanId);
+    assert.strictEqual(allowOrange.success, true);
+    const recheckOrange = await scanSingleFile(suspectPath);
+    assert.strictEqual(recheckOrange.status, 'safe');
+    assert.strictEqual(recheckOrange.userAllowed, true);
+  } finally {
+    process.env.APPDATA = prevAppData;
+    try { fs.rmSync(tmpAppData, { recursive: true, force: true }); } catch {}
+  }
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

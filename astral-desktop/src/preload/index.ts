@@ -284,6 +284,12 @@ const api = {
     ipcRenderer.invoke('download-scanner:quarantine', { scanId }),
   allowScannedFile: (scanId: string) =>
     ipcRenderer.invoke('download-scanner:allow', { scanId }),
+  restoreQuarantinedThreat: (quarantineId: string, scanId?: string) =>
+    ipcRenderer.invoke('download-scanner:restore-threat', { quarantineId, scanId }),
+  purgeQuarantinedThreat: (quarantineId: string, scanId?: string) =>
+    ipcRenderer.invoke('download-scanner:purge-threat', { quarantineId, scanId }),
+  openOrPromptDownload: (scanId: string) =>
+    ipcRenderer.invoke('download-scanner:launch-file', { scanId }),
   openDefenderHistory: () =>
     ipcRenderer.invoke('download-scanner:open-defender-history'),
   openScannedFolder: (scanId: string) =>

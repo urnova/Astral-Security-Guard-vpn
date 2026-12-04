@@ -8,16 +8,19 @@ import {
 const api = (window as any).vanguard;
 
 interface ScanData {
-  id:              string;
-  filePath:        string;
-  fileName:        string;
-  sizeBytes:       number;
-  ext:             string;
-  status:          'scanning' | 'safe' | 'suspect' | 'threat' | 'threat_remediated_by_defender' | 'file_missing';
-  threatName?:     string;
-  isUnsigned?:     boolean;
-  userAllowed?:    boolean;
-  scanDurationMs?: number;
+  id:               string;
+  filePath:         string;
+  fileName:         string;
+  sizeBytes:        number;
+  ext:              string;
+  status:           'scanning' | 'safe' | 'suspect' | 'threat' | 'threat_remediated_by_defender' | 'file_missing';
+  threatName?:      string;
+  isUnsigned?:      boolean;
+  userAllowed?:     boolean;
+  autoQuarantined?: boolean;
+  quarantineId?:    string;
+  executionHeld?:   boolean;
+  scanDurationMs?:  number;
 }
 
 function fileIcon(ext: string) {
@@ -75,6 +78,9 @@ export default function DownloadScanModal() {
         threatName:     d.threatName,
         isUnsigned:     d.isUnsigned,
         userAllowed:    d.userAllowed,
+        autoQuarantined: d.autoQuarantined,
+        quarantineId:   d.quarantineId,
+        executionHeld:  d.executionHeld,
         scanDurationMs: d.scanDurationMs,
       });
     });
@@ -107,7 +113,9 @@ export default function DownloadScanModal() {
   const handleDelete = async () => {
     if (!api || !scan) return;
     try {
-      const res = await api.deleteScannedFile(scan.id, true);
+      const res = (scan.autoQuarantined && scan.quarantineId)
+        ? await api.purgeQuarantinedThreat?.(scan.quarantineId, scan.id)
+        : await api.deleteScannedFile(scan.id, true);
       if (res?.success) {
         setActionNotice(res.message || 'Fichier supprimé définitivement.');
         setTimeout(() => setScan(null), 2200);
@@ -137,13 +145,19 @@ export default function DownloadScanModal() {
   const handleAllowAnyway = async () => {
     if (!api || !scan) return;
     try {
-      const res = await api.allowScannedFile?.(scan.id);
+      const res = (scan.autoQuarantined && scan.quarantineId)
+        ? await api.restoreQuarantinedThreat?.(scan.quarantineId, scan.id)
+        : await api.allowScannedFile?.(scan.id);
       if (res?.success) {
         setConfirmAllow(false);
-        setActionNotice(res.message || 'Fichier conservé et autorisé par votre choix.');
+        setActionNotice(
+          scan.autoQuarantined
+            ? 'Fichier restauré depuis la quarantaine et autorisé.'
+            : (res.message || 'Fichier conservé et autorisé par votre choix.')
+        );
         setTimeout(() => setScan(null), 2400);
       } else {
-        setActionNotice(res?.error || 'Autorisation impossible.');
+        setActionNotice(res?.error || 'Opération impossible.');
       }
     } catch (err: any) {
       setActionNotice(err.message);
@@ -181,14 +195,14 @@ export default function DownloadScanModal() {
     },
     suspect: {
       icon:    <AlertTriangle size={18} style={{ color: 'var(--warn)' }} />,
-      label:   'Fichier suspect — Voulez-vous continuer ?',
+      label:   'Téléchargement suspect — Blocage temporaire',
       color:   'var(--warn)',
       bg:      'rgba(214, 173, 104, 0.08)',
       border:  'rgba(214, 173, 104, 0.20)',
     },
     threat: {
       icon:    <ShieldAlert size={18} style={{ color: 'var(--bad)' }} />,
-      label:   'Fichier dangereux — Voulez-vous continuer ?',
+      label:   scan.autoQuarantined ? 'Virus détecté — Mis en quarantaine' : 'Fichier dangereux — Voulez-vous continuer ?',
       color:   'var(--bad)',
       bg:      'rgba(223, 133, 133, 0.08)',
       border:  'rgba(223, 133, 133, 0.20)',
@@ -326,21 +340,23 @@ export default function DownloadScanModal() {
             !confirmAllow ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    className="btn s"
-                    onClick={handleQuarantine}
-                    style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
-                  >
-                    <Lock size={12} />
-                    <span>Quarantaine</span>
-                  </button>
+                  {!scan.autoQuarantined && (
+                    <button
+                      className="btn s"
+                      onClick={handleQuarantine}
+                      style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                    >
+                      <Lock size={12} />
+                      <span>Quarantaine</span>
+                    </button>
+                  )}
                   <button
                     className="btn danger"
                     onClick={handleDelete}
                     style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
                   >
                     <Trash2 size={12} />
-                    <span>Supprimer</span>
+                    <span>{scan.autoQuarantined ? 'Supprimer définitivement' : 'Supprimer'}</span>
                   </button>
                 </div>
                 <button
@@ -349,13 +365,15 @@ export default function DownloadScanModal() {
                   style={{ width: '100%', padding: '6px 10px', fontSize: 11, justifyContent: 'center' }}
                 >
                   <ShieldOff size={12} />
-                  <span>Installer / Continuer quand même</span>
+                  <span>{scan.autoQuarantined ? 'Restaurer / Continuer quand même' : 'Installer / Continuer quand même'}</span>
                 </button>
               </div>
             ) : (
               <div style={{ padding: '8px 10px', borderRadius: 'var(--r-sm)', background: 'rgba(var(--a1r), 0.07)', border: '1px solid rgba(var(--a1r), 0.25)', display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
                 <div style={{ fontSize: 11, color: 'var(--text)', lineHeight: 1.4 }}>
-                  Voulez-vous vraiment conserver et autoriser ce fichier malgré l’alerte ?
+                  {scan.autoQuarantined
+                    ? 'Voulez-vous restaurer ce fichier depuis la quarantaine et l’autoriser malgré l’alerte ?'
+                    : 'Voulez-vous vraiment débloquer et autoriser ce fichier malgré l’alerte ?'}
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
@@ -363,7 +381,7 @@ export default function DownloadScanModal() {
                     onClick={handleAllowAnyway}
                     style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
                   >
-                    <span>Confirmer et conserver</span>
+                    <span>{scan.autoQuarantined ? 'Confirmer : restaurer' : 'Confirmer et autoriser'}</span>
                   </button>
                   <button
                     className="btn btn-ghost"

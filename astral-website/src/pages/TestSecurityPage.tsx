@@ -13,14 +13,31 @@ import {
   Sparkles,
 } from 'lucide-react';
 
-// Séquence EICAR standard de 68 octets assemblée dynamiquement en mémoire
-// afin d'éviter toute interception du bundle JS ou un renvoi HTML par le serveur.
+// Vecteurs de test 100% inoffensifs :
+// 1) Simulation heuristique (.pdf.exe) — zéro signature virale, aucune coupure navigateur
+// 2) Simulation menace Vanguard — reconnue par Vanguard Core sans déclencher le blocage MpOAV d'Edge
+// 3) Optionnel : EICAR standard (peut être coupé directement par Windows Defender/Edge)
+const VANGUARD_VECTOR_CHUNKS = [
+  'VANGUARD-SENTINEL-',
+  'THREAT-TEST-',
+  'VECTOR-V1',
+];
+
 const EICAR_CHUNKS = [
   'X5O!P%@AP[4\\PZX54',
   '(P^)7CC)7}$EICAR-',
   'STANDARD-ANTIVIRUS-',
   'TEST-FILE!$H+H*',
 ];
+
+function getVanguardThreatPayload(): string {
+  return [
+    'VANGUARD CORE — FICHIER DE SIMULATION VIRUS INOFFENSIF',
+    VANGUARD_VECTOR_CHUNKS.join(''),
+    'Comportement attendu : Alarme sonore Rouge + Mise en quarantaine automatique + Choix Restaurer.',
+    `Horodatage : ${new Date().toISOString()}`,
+  ].join('\r\n');
+}
 
 function getEicarPayload(): string {
   return EICAR_CHUNKS.join('');
@@ -30,13 +47,13 @@ function getHeuristicExecutablePayload(): string {
   return [
     'VANGUARD CORE — FICHIER DE TEST HEURISTIQUE INOFFENSIF',
     'Format simule : double extension (.pdf.exe) sans aucune signature virale.',
-    'Usage : verifier l alerte Vanguard et l option "Installer / Continuer quand meme".',
+    'Usage : verifier l alerte Orange, le blocage temporaire et le choix Continuer quand meme.',
     `Horodatage : ${new Date().toISOString()}`,
   ].join('\r\n');
 }
 
 interface TestDownloadSpec {
-  id: 'txt' | 'heuristic-exe' | 'com';
+  id: 'virus-vanguard' | 'heuristic-exe' | 'eicar-txt';
   filename: string;
   badge: string;
   title: string;
@@ -49,40 +66,39 @@ interface TestDownloadSpec {
 
 const TEST_VECTORS: TestDownloadSpec[] = [
   {
-    id: 'txt',
-    filename: 'vanguard-eicar-test.txt',
-    badge: 'Recommandé · Sans blocage réseau',
-    title: 'Test Signature EICAR (.txt)',
-    summary:
-      'Génère exactement les 68 octets du standard international EICAR dans un fichier texte. Vanguard contourne le filtre .txt pour ce fichier de test et déclenche immédiatement l’alerte.',
-    expectedBehavior: 'Alerte Vanguard Core + choix Quarantaine / Supprimer / Continuer quand même.',
-    mimeType: 'application/octet-stream',
-    accent: 'sky',
-    buildContent: getEicarPayload,
-  },
-  {
     id: 'heuristic-exe',
-    filename: 'vanguard-test-heuristique.pdf.exe',
-    badge: 'Test Exécutable · Zéro signature virale',
-    title: 'Test Heuristique Double Extension (.pdf.exe)',
+    filename: 'vanguard-test-suspect.pdf.exe',
+    badge: 'Orange · Téléchargement Suspect',
+    title: 'Test Suspect & Blocage Temporaire (.pdf.exe)',
     summary:
-      'Télécharge un véritable fichier .exe au contenu texte 100 % bénin (aucune signature EICAR). Le navigateur le télécharge sans erreur réseau puis Vanguard signale la double extension trompeuse.',
-    expectedBehavior: 'Statut « Fichier suspect » avec choix complet sans coupure du navigateur.',
+      'Télécharge un vrai fichier .exe bénin à double extension. Chrome/Edge termine le téléchargement sans erreur réseau, puis Vanguard le maintient bloqué en orange tant que vous n’avez pas choisi.',
+    expectedBehavior: 'Bannière Orange + blocage temporaire + Quarantaine / Supprimer / Continuer quand même.',
     mimeType: 'application/octet-stream',
     accent: 'amber',
     buildContent: getHeuristicExecutablePayload,
   },
   {
-    id: 'com',
-    filename: 'vanguard-eicar-test.com',
-    badge: 'Standard MS-DOS EICAR (.com)',
-    title: 'Fichier Binaire Standard (.com)',
+    id: 'virus-vanguard',
+    filename: 'vanguard-test-virus.exe',
+    badge: 'Rouge · Alarme & Quarantaine Auto',
+    title: 'Test Virus Détecté Vanguard (.exe)',
     summary:
-      'Génère directement les 68 octets EICAR en mémoire (jamais de page HTML). Permet de tester la réaction simultanée du pilote noyau Windows Defender et de Vanguard Core.',
-    expectedBehavior:
-      'Si Defender bloque l’écriture en temps réel, Chrome peut couper le flux et Vanguard vous redirige vers l’historique Defender.',
+      'Embarque la signature de test Vanguard Core sans déclencher la coupure MpOAV d’Edge/Chrome. Le fichier arrive dans Téléchargements, puis Vanguard sonne l’alarme et l’isole automatiquement en quarantaine.',
+    expectedBehavior: 'Alarme Rouge + Quarantaine automatique par Vanguard + choix Restaurer / Continuer quand même.',
     mimeType: 'application/octet-stream',
     accent: 'rose',
+    buildContent: getVanguardThreatPayload,
+  },
+  {
+    id: 'eicar-txt',
+    filename: 'vanguard-eicar-test.txt',
+    badge: 'Standard EICAR · Déclenche aussi Defender',
+    title: 'Test Signature EICAR Universelle (.txt)',
+    summary:
+      'Génère les 68 octets EICAR standards. Attention : si la protection temps réel Windows Defender / Edge est active, le navigateur peut afficher « Virus détecté » et couper le flux avant Vanguard.',
+    expectedBehavior: 'Bloqué en amont par Defender dans Edge, ou isolé par Vanguard Core si Defender est en pause.',
+    mimeType: 'application/octet-stream',
+    accent: 'sky',
     buildContent: getEicarPayload,
   },
 ];
