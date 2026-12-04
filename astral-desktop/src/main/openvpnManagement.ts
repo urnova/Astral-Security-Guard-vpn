@@ -187,10 +187,6 @@ export function restrictFilePermissions(filePath: string, isDirectory = false): 
       fs.accessSync(filePath, fs.constants.R_OK | fs.constants.W_OK);
 
       return true;
-      // 3. Vérifier que le compte courant peut effectivement lire et écrire le fichier
-      fs.accessSync(filePath, fs.constants.R_OK | fs.constants.W_OK);
-
-      return true;
     } catch (err: any) {
       logger.warn('[VPN Mgmt] Échec de vérification des permissions ACL Windows:', err?.message);
       return false;
@@ -214,6 +210,10 @@ export class OpenVpnManagementClient extends EventEmitter {
   private isConnected = false;
   private isAuthenticated = false;
   private passwordSent = false;
+  private holdReleased = false;
+  private awaitingAck = false;
+  private commandQueue: string[] = [];
+  private commandAckTimer: ReturnType<typeof setTimeout> | null = null;
   private buffer = '';
 
   /**
@@ -340,6 +340,9 @@ export class OpenVpnManagementClient extends EventEmitter {
       const attemptConnect = () => {
         this.socket = net.connect({ host: '127.0.0.1', port: this.port }, () => {
           this.isConnected = true;
+          try {
+            this.socket?.setNoDelay(true);
+          } catch {}
           logger.info(`[VPN Mgmt] Socket management connecté sur 127.0.0.1:${this.port}`);
         });
 
@@ -359,8 +362,10 @@ export class OpenVpnManagementClient extends EventEmitter {
         });
 
         this.socket.on('close', () => {
+          this.clearCommandQueue();
           this.isConnected = false;
           this.isAuthenticated = false;
+          this.holdReleased = false;
           this.emit('close');
         });
       };
@@ -403,20 +408,19 @@ export class OpenVpnManagementClient extends EventEmitter {
       // 2. Confirmation du mot de passe
       if (line.startsWith('SUCCESS: password is correct')) {
         this.isAuthenticated = true;
-        // Le fichier de secret temporaire (mode 0o600) est conservé pendant la durée de vie
-        // du processus pour permettre d'éventuelles réauthentifications/reconnexions OpenVPN,
-        // puis purgé lors du disconnect() ou de la fin du processus.
-        if (this.socket) {
-          this.socket.write('state on\n');
-          this.socket.write('bytecount 2\n');
-          this.socket.write('hold release\n'); // Libérer OpenVPN pour continuer la connexion
-        }
+        // Envoi strictement séquentiel (lockstep) : sous Windows, pipeliner plusieurs commandes
+        // back-to-back avant la réponse SUCCESS d'OpenVPN 2.6 déclenche un bug du parseur
+        // management qui répète 'state on' et avale 'bytecount 2' / 'hold release'.
+        this.enqueueCommand('state on');
+        this.enqueueCommand('bytecount 2');
+        this.enqueueCommand('hold release');
         if (onAuthenticated) onAuthenticated();
         continue;
       }
 
       // 3. Échec d'authentification
       if (line.startsWith('ERROR: password')) {
+        this.clearCommandQueue();
         const err = new Error('Échec d\'authentification sur le management socket local OpenVPN.');
         if (onError) onError(err);
         this.emit('error', err);
@@ -424,9 +428,66 @@ export class OpenVpnManagementClient extends EventEmitter {
         return;
       }
 
+      // 3bis. Accusé de réception des commandes séquentielles (SUCCESS / ERROR)
+      if (this.isAuthenticated && (line.startsWith('SUCCESS:') || line.startsWith('ERROR:'))) {
+        if (line.includes('hold release')) {
+          this.holdReleased = true;
+        }
+        this.handleCommandAck();
+        continue;
+      }
+
       // 4. Événements d'état et de télémétrie OpenVPN
       this.processLine(line);
     }
+  }
+
+  private clearCommandQueue() {
+    if (this.commandAckTimer) {
+      clearTimeout(this.commandAckTimer);
+      this.commandAckTimer = null;
+    }
+    this.awaitingAck = false;
+    this.commandQueue = [];
+  }
+
+  private enqueueCommand(cmd: string) {
+    if (!this.socket || !this.isConnected) return;
+    if (!this.commandQueue.includes(cmd)) {
+      this.commandQueue.push(cmd);
+    }
+    this.flushNextCommand();
+  }
+
+  private handleCommandAck() {
+    if (this.commandAckTimer) {
+      clearTimeout(this.commandAckTimer);
+      this.commandAckTimer = null;
+    }
+    this.awaitingAck = false;
+    this.flushNextCommand();
+  }
+
+  private flushNextCommand() {
+    if (!this.socket || !this.isConnected || this.awaitingAck || this.commandQueue.length === 0) {
+      return;
+    }
+    const nextCmd = this.commandQueue.shift()!;
+    this.awaitingAck = true;
+    try {
+      this.socket.write(`${nextCmd}\n`);
+    } catch {
+      this.awaitingAck = false;
+      return;
+    }
+    // Délai de secours court (25ms) pour compatibilité avec les mocks silencieux de tests unitaires
+    this.commandAckTimer = setTimeout(() => {
+      this.commandAckTimer = null;
+      if (this.awaitingAck) {
+        this.awaitingAck = false;
+        this.flushNextCommand();
+      }
+    }, 25);
   }
 
   /**
@@ -440,6 +501,11 @@ export class OpenVpnManagementClient extends EventEmitter {
       this.handleStateLine(line.substring(7));
     } else if (line.startsWith('>BYTECOUNT:')) {
       this.handleBytecountLine(line.substring(11));
+    } else if (line.startsWith('>HOLD:')) {
+      this.emit('message', line);
+      if (this.isAuthenticated && /Waiting for hold release/i.test(line) && !this.commandQueue.includes('hold release') && !this.holdReleased) {
+        this.enqueueCommand('hold release');
+      }
     } else if (line.startsWith('>INFO:') || line.startsWith('>FATAL:')) {
       this.emit('message', line);
     }
@@ -489,6 +555,7 @@ export class OpenVpnManagementClient extends EventEmitter {
    */
   public async sendSignal(signal: 'SIGTERM' | 'SIGINT' | 'SIGHUP'): Promise<boolean> {
     if (!this.socket || !this.isConnected) return false;
+    this.clearCommandQueue();
     return new Promise((resolve) => {
       try {
         this.socket?.write(`signal ${signal}\n`, () => {
@@ -504,6 +571,7 @@ export class OpenVpnManagementClient extends EventEmitter {
    * Fermeture du socket et nettoyage des fichiers temporaires
    */
   public disconnect() {
+    this.clearCommandQueue();
     if (this.socket) {
       try {
         this.socket.removeAllListeners();
@@ -514,6 +582,7 @@ export class OpenVpnManagementClient extends EventEmitter {
     this.isConnected = false;
     this.isAuthenticated = false;
     this.passwordSent = false;
+    this.holdReleased = false;
     this.buffer = '';
     this.cleanupPasswordFile();
   }

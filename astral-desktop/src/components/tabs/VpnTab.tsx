@@ -327,7 +327,26 @@ export default function VpnTab() {
         const st = d.status;
         setVpnState(st.state || 'disconnected');
         setConnected(st.state === 'connected');
+        if (st.state === 'connected') setError('');
         if (st.statusMessage) setStatusMessage(st.statusMessage);
+        if (st.activeServer?.ip) {
+          const activeName = `${st.activeServer.country} · ${st.activeServer.ip}`;
+          setSelectedNode(activeName);
+          setSelectedNodeData((prev) =>
+            prev?.ip === st.activeServer.ip
+              ? prev
+              : {
+                  id: st.activeServer.id,
+                  name: activeName,
+                  speed: st.activeServer.speedMbps > 0 ? `${st.activeServer.speedMbps} Mbps` : 'Débit variable',
+                  speedMbps: st.activeServer.speedMbps || 0,
+                  protocolBadge: 'Chiffré',
+                  ip: st.activeServer.ip,
+                  ping: st.activeServer.pingMs || 0,
+                  sessions: st.activeServer.sessions || 0,
+                }
+          );
+        }
         if (st.publicIp) setRealPublicIp(st.publicIp);
         if (typeof st.publicIpVerified === 'boolean') setPublicIpVerified(st.publicIpVerified);
         if (typeof st.dnsVerified === 'boolean') setDnsVerified(st.dnsVerified);
@@ -428,12 +447,13 @@ export default function VpnTab() {
   };
 
   const handleToggleConnect = async () => {
-    if (vpnState !== 'disconnected' && vpnState !== 'connected' && vpnState !== 'error') {
+    if (vpnState === 'disconnecting') {
       return;
     }
     setError('');
 
-    if (connected) {
+    const canCancel = ['preparing', 'connecting', 'authenticating', 'assigning_ip', 'verifying_tunnel', 'reconnecting'].includes(vpnState);
+    if (connected || canCancel) {
       setVpnState('disconnecting');
       try {
         await api?.vpnDisconnect?.();
@@ -469,12 +489,13 @@ export default function VpnTab() {
 
       const targetId = selectedNodeData.id || selectedNodeData.ip;
       const res = await api?.vpnConnect?.(targetId);
-      if (res && res.success === false) {
-        setError(res.message || 'Impossible d’établir la connexion VPN.');
-        setVpnState('error');
-      } else {
+      if (res?.success) {
         setConnected(true);
         setVpnState('connected');
+      } else {
+        setConnected(false);
+        setError(res?.message || 'Impossible d’établir la connexion VPN.');
+        setVpnState('error');
       }
     } catch (err: any) {
       setError(err?.message || 'Impossible d’établir la connexion VPN.');
@@ -495,13 +516,13 @@ export default function VpnTab() {
         setVpnState('preparing');
         const targetId = node.id || node.ip;
         const res = await api?.vpnConnect?.(targetId);
-        if (res && res.success === false) {
-          setError(res.message || `Impossible de basculer vers ${node.name}.`);
-          setConnected(false);
-          setVpnState('error');
-        } else {
+        if (res?.success) {
           setConnected(true);
           setVpnState('connected');
+        } else {
+          setError(res?.message || `Impossible de basculer vers ${node.name}.`);
+          setConnected(false);
+          setVpnState('error');
         }
       } catch (err: any) {
         setError(err?.message || `Impossible de basculer vers ${node.name}.`);
@@ -741,7 +762,8 @@ export default function VpnTab() {
             {/* Gros bouton de connexion */}
             <button
               onClick={handleToggleConnect}
-              disabled={isTransitioning || engineReady === false}
+              disabled={vpnState === 'disconnecting' || engineReady === false}
+              title={isTransitioning && vpnState !== 'disconnecting' ? 'Cliquer pour annuler la tentative en cours' : undefined}
               style={{
                 width: 148,
                 height: 148,
@@ -750,7 +772,7 @@ export default function VpnTab() {
                 border: `2px solid ${btnConfig.border}`,
                 background: btnConfig.bg,
                 color: btnConfig.color,
-                cursor: isTransitioning || engineReady === false ? 'not-allowed' : 'pointer',
+                cursor: vpnState === 'disconnecting' || engineReady === false ? 'not-allowed' : 'pointer',
                 display: 'flex',
                 flexDirection: 'column',
                 alignItems: 'center',

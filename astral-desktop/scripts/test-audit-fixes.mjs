@@ -329,6 +329,118 @@ await runTest('15. CommunityVpnEngine auto-fails over to another relay in same c
   }
 });
 
+await runTest('16. OpenVpnManagementClient sends state/bytecount/hold strictly in lockstep on SUCCESS ack', async () => {
+  const net = await import('node:net');
+  const receivedOrder = [];
+  let serverSocket = null;
+
+  const srv = net.createServer((sock) => {
+    serverSocket = sock;
+    sock.write('ENTER PASSWORD:');
+    sock.on('data', (chunk) => {
+      const cmd = chunk.toString('utf8').trim();
+      receivedOrder.push(cmd);
+      if (cmd === 'lockstep_pw') {
+        sock.write('SUCCESS: password is correct\r\n>HOLD:Waiting for hold release:0\r\n');
+      } else if (cmd === 'state on') {
+        assert.strictEqual(receivedOrder.includes('bytecount 2'), false, 'bytecount 2 must NOT be pipelined before state on ack');
+        sock.write('SUCCESS: real-time state notification set to ON\r\n');
+      } else if (cmd === 'bytecount 2') {
+        assert.strictEqual(receivedOrder.includes('hold release'), false, 'hold release must NOT be pipelined before bytecount 2 ack');
+        sock.write('SUCCESS: bytecount interval changed\r\n');
+      } else if (cmd === 'hold release') {
+        sock.write('SUCCESS: hold release succeeded\r\n');
+      }
+    });
+  });
+
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  const client = new OpenVpnManagementClient();
+  client['port'] = srv.address().port;
+  client['passwordSecret'] = 'lockstep_pw';
+
+  try {
+    await client.connect(3000);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepStrictEqual(receivedOrder, ['lockstep_pw', 'state on', 'bytecount 2', 'hold release']);
+  } finally {
+    client.disconnect();
+    if (serverSocket) serverSocket.destroy();
+    srv.close();
+  }
+});
+
+await runTest('17. CommunityVpnEngine auto-fails over to next live relay when first relay times out', async () => {
+  const { EventEmitter } = await import('node:events');
+  const net = await import('node:net');
+
+  const mkCfg = (ip) => Buffer.from(
+    `client\ndev tun\nproto tcp\nremote ${ip} 443\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n</ca>\n`,
+    'utf8'
+  ).toString('base64');
+
+  communityVpnEngine.setCachedServersForTest([
+    { id: 'jp-timeout', hostname: 'jp-t', ip: '192.0.2.20', country: 'Japan', countryCode: 'JP', pingMs: 10, speedMbps: 100, sessions: 5, uptimeHours: 10, qualityScore: 90, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.20') },
+    { id: 'jp-alive', hostname: 'jp-a', ip: '192.0.2.21', country: 'Japan', countryCode: 'JP', pingMs: 12, speedMbps: 100, sessions: 12, uptimeHours: 10, qualityScore: 90, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.21') },
+  ]);
+
+  let attempt = 0;
+  const mockServers = [];
+  communityVpnEngine.setTestHooks({
+    findBinary: () => 'C:\\OpenVPN\\bin\\openvpn.exe',
+    ipFetcher: async () => (attempt <= 1 ? '1.1.1.1' : '203.0.113.21'),
+    dnsTester: async () => true,
+    routesFetcher: async () => [],
+    ipv6Qualifier: async () => ({ state: 'unsupported_by_engine', leakConfirmed: false, riskWarning: false, details: 'ok' }),
+    timeoutMs: 120,
+    autoFallbackInTest: true,
+    spawn: (_bin, args) => {
+      attempt++;
+      const currentAttempt = attempt;
+      const port = parseInt(args[args.indexOf('--management') + 2], 10);
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.stdin = null;
+      proc.kill = () => {};
+
+      const srv = net.createServer((sock) => {
+        sock.on('error', () => {});
+        sock.write('ENTER PASSWORD:');
+        sock.on('data', (d) => {
+          const t = d.toString('utf8');
+          if (t.includes('signal SIGTERM')) {
+            sock.write('SUCCESS: signal SIGTERM thrown\n');
+            setImmediate(() => proc.emit('exit', 0));
+            return;
+          }
+          if (!sock.authed) {
+            sock.authed = true;
+            sock.write('SUCCESS: password is correct\r\n');
+            if (currentAttempt === 2) {
+              setImmediate(() => sock.write('>STATE:1730000002,CONNECTED,SUCCESS,10.8.0.2,192.0.2.21\n'));
+            }
+          }
+        });
+      });
+      srv.listen(port, '127.0.0.1');
+      mockServers.push(srv);
+      return proc;
+    },
+  });
+
+  try {
+    const res = await communityVpnEngine.connect('jp-timeout');
+    assert.strictEqual(res.success, true, `Expected failover after timeout to succeed, got: ${res.message}`);
+    assert.strictEqual(attempt, 2, 'Should failover from jp-timeout to jp-alive');
+    assert.strictEqual(communityVpnEngine.getStatus().activeServer?.ip, '192.0.2.21');
+  } finally {
+    await communityVpnEngine.disconnect();
+    communityVpnEngine.setTestHooks({});
+    for (const s of mockServers) s.close();
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

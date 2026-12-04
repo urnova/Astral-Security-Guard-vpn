@@ -148,7 +148,7 @@ class CommunityVpnEngine {
   private currentAttemptId = 0;
   private cancelRequested = false;
   private autoFallbackInTest = false;
-  private connectionResolver: ((val: { success: boolean; message: string; error?: string; authFailed?: boolean }) => void) | null = null;
+  private connectionResolver: ((val: { success: boolean; message: string; error?: string; authFailed?: boolean; retryable?: boolean }) => void) | null = null;
   private activePid: number | null = null;
 
   // Crochets d'injection pour tests automatisés hors réseau
@@ -779,12 +779,21 @@ class CommunityVpnEngine {
             ((s.countryCode && server!.countryCode && s.countryCode === server!.countryCode) ||
               (s.country && server!.country && s.country === server!.country))
         )
-        .sort((a, b) => (a.sessions - b.sessions) || ((a.pingMs || 999) - (b.pingMs || 999)))
+        .sort((a, b) => {
+          // Privilégier les relais actifs (sessions > 0) et non saturés (< 140), puis charge & ping
+          const aEmpty = a.sessions <= 0 ? 1 : 0;
+          const bEmpty = b.sessions <= 0 ? 1 : 0;
+          if (aEmpty !== bEmpty) return aEmpty - bEmpty;
+          const aSat = a.sessions >= 140 ? 1 : 0;
+          const bSat = b.sessions >= 140 ? 1 : 0;
+          if (aSat !== bSat) return aSat - bSat;
+          return (a.sessions - b.sessions) || ((a.pingMs || 999) - (b.pingMs || 999));
+        })
         .slice(0, 3);
       candidates.push(...sameCountryAlternates);
     }
 
-    let lastRes: { success: boolean; message: string; error?: string; authFailed?: boolean } = {
+    let lastRes: { success: boolean; message: string; error?: string; authFailed?: boolean; retryable?: boolean } = {
       success: false,
       message: 'Échec de connexion VPN.',
     };
@@ -793,27 +802,40 @@ class CommunityVpnEngine {
       const candidate = candidates[idx];
       if (idx > 0) {
         if (this.cancelRequested) break;
-        logger.info(`[VPN Fallback] Relais ${candidates[idx - 1].ip} saturé (AUTH_FAILED) — basculement automatique vers ${candidate.ip} (${candidate.country}) [${idx + 1}/${candidates.length}]`);
+        const reasonTag = lastRes.authFailed ? 'AUTH_FAILED' : 'relais injoignable ou expiré';
+        logger.info(`[VPN Fallback] Relais ${candidates[idx - 1].ip} indisponible (${reasonTag}) — basculement automatique vers ${candidate.ip} (${candidate.country}) [${idx + 1}/${candidates.length}]`);
         this.connectionState = 'preparing';
         this.activeServer = candidate;
-        this.statusMessage = `Relais ${candidates[idx - 1].ip} saturé — essai automatique de ${candidate.ip} (${candidate.country})…`;
+        this.statusMessage = lastRes.authFailed
+          ? `Relais ${candidates[idx - 1].ip} saturé — essai automatique de ${candidate.ip} (${candidate.country})…`
+          : `Relais ${candidates[idx - 1].ip} ne répond pas — essai automatique de ${candidate.ip} (${candidate.country})…`;
         if (onStateChange) onStateChange(this.getStatus());
       }
 
-      lastRes = await this.connectSingleServer(candidate, openVpnBin, onStateChange, inProgressStates);
-      if (lastRes.success || this.cancelRequested || !lastRes.authFailed) {
+      lastRes = await this.connectSingleServer(candidate, openVpnBin, onStateChange, inProgressStates, candidates.length > 1);
+      if (lastRes.success || this.cancelRequested || (!lastRes.authFailed && !lastRes.retryable)) {
         return { success: lastRes.success, message: lastRes.message, error: lastRes.error };
       }
     }
 
-    if (lastRes.authFailed && !this.cancelRequested) {
-      const msg = candidates.length > 1
-        ? `Les ${candidates.length} relais testés (${server.country}) sont actuellement saturés (AUTH_FAILED). Essayez un autre pays ou actualisez la liste.`
-        : `Le relais ${server.ip} est actuellement saturé ou refuse l'accès (AUTH_FAILED). Essayez un autre serveur.`;
-      this.connectionState = 'error';
-      this.statusMessage = msg;
-      if (onStateChange) onStateChange(this.getStatus());
-      return { success: false, message: msg };
+    if (!this.cancelRequested) {
+      if (lastRes.authFailed) {
+        const msg = candidates.length > 1
+          ? `Les ${candidates.length} relais testés (${server.country}) sont actuellement saturés (AUTH_FAILED). Essayez un autre pays ou actualisez la liste.`
+          : `Le relais ${server.ip} est actuellement saturé ou refuse l'accès (AUTH_FAILED). Essayez un autre serveur.`;
+        this.connectionState = 'error';
+        this.statusMessage = msg;
+        if (onStateChange) onStateChange(this.getStatus());
+        return { success: false, message: msg };
+      }
+
+      if (candidates.length > 1 && lastRes.retryable) {
+        const msg = `Les ${candidates.length} relais testés (${server.country}) ne répondent pas ou sont saturés. Essayez un autre pays ou actualisez la liste.`;
+        this.connectionState = 'error';
+        this.statusMessage = msg;
+        if (onStateChange) onStateChange(this.getStatus());
+        return { success: false, message: msg };
+      }
     }
 
     return { success: lastRes.success, message: lastRes.message, error: lastRes.error };
@@ -823,8 +845,9 @@ class CommunityVpnEngine {
     server: CommunityServer,
     openVpnBin: string,
     onStateChange: ((status: VpnSessionStatus) => void) | undefined,
-    inProgressStates: VpnConnectionState[]
-  ): Promise<{ success: boolean; message: string; error?: string; authFailed?: boolean }> {
+    inProgressStates: VpnConnectionState[],
+    hasFallbackCandidates = false
+  ): Promise<{ success: boolean; message: string; error?: string; authFailed?: boolean; retryable?: boolean }> {
     const attemptId = ++this.currentAttemptId;
     this.hasHadVpnSession = true;
     this.pendingNetworkModifications = true;
@@ -884,8 +907,9 @@ class CommunityVpnEngine {
     return new Promise(async (resolve) => {
       let resolved = false;
       let authFailed = false;
+      let wintunBusy = false;
 
-      const safeResolve = (val: { success: boolean; message: string; error?: string; authFailed?: boolean }) => {
+      const safeResolve = (val: { success: boolean; message: string; error?: string; authFailed?: boolean; retryable?: boolean }) => {
         if (!resolved) {
           resolved = true;
           this.connectionResolver = null;
@@ -894,8 +918,8 @@ class CommunityVpnEngine {
       };
       this.connectionResolver = safeResolve;
 
-      // Timeout global de négociation de session
-      const timeoutMs = this.customTimeoutMs ?? 30000;
+      // Timeout global de négociation de session (plus court si d'autres relais de secours sont prêts)
+      const timeoutMs = this.customTimeoutMs ?? (hasFallbackCandidates ? 16000 : 25000);
       const connectionTimeout = setTimeout(async () => {
         if (this.currentAttemptId !== attemptId) return;
         if (!resolved && this.connectionState !== 'connected') {
@@ -904,7 +928,11 @@ class CommunityVpnEngine {
           this.connectionState = 'error';
           this.statusMessage = `Délai d'attente de connexion dépassé (${Math.round(timeoutMs / 1000)}s sans réponse du relais).`;
           if (onStateChange) onStateChange(this.getStatus());
-          safeResolve({ success: false, message: 'Délai d\'attente de connexion dépassé : le relais ne répond pas.' });
+          safeResolve({
+            success: false,
+            message: 'Délai d\'attente de connexion dépassé : le relais ne répond pas.',
+            retryable: true,
+          });
         }
       }, timeoutMs);
 
@@ -1153,10 +1181,13 @@ class CommunityVpnEngine {
             if (/AUTH_FAILED/i.test(log)) {
               authFailed = true;
             }
+            if (/All wintun adapters on this system are currently in use or disabled/i.test(log)) {
+              wintunBusy = true;
+            }
             for (const line of log.split(/\r?\n/)) {
               const trimmed = line.trim();
               if (!trimmed) continue;
-              if (/Options error|TLS Error|AUTH_FAILED|Exiting due to fatal error|Opening .* adapter|wintun/i.test(trimmed)) {
+              if (/Options error|TLS Error|TLS key negotiation|AUTH_FAILED|Exiting due to fatal error|Opening .* adapter|wintun|MANAGEMENT: CMD|Need hold release|PUSH: Received|Initialization Sequence|ROUTE_GATEWAY|RESOLVE: Cannot|Connection refused|reset, restarting|All wintun adapters/i.test(trimmed)) {
                 logger.info(`[VPN STDOUT] ${trimmed}`);
               }
             }
@@ -1185,18 +1216,23 @@ class CommunityVpnEngine {
 
             if (wasConnected || (wasInProgress && !resolved)) {
               this.connectionState = 'error';
-              this.statusMessage = authFailed
-                ? `Relais ${server.ip} saturé ou accès refusé par le serveur public.`
-                : `Liaison interrompue inopinément (OpenVPN code ${code}).`;
+              this.statusMessage = wintunBusy
+                ? 'Le pilote réseau Wintun est occupé par un autre tunnel actif.'
+                : authFailed
+                  ? `Relais ${server.ip} saturé ou accès refusé par le serveur public.`
+                  : `Liaison interrompue inopinément (OpenVPN code ${code}).`;
               if (onStateChange) onStateChange(this.getStatus());
             }
 
             safeResolve({
               success: false,
-              message: authFailed
-                ? `Authentification refusée par le relais ${server.ip} (serveur saturé).`
-                : `Échec de session OpenVPN (code de sortie ${code}).`,
+              message: wintunBusy
+                ? 'L\'adaptateur réseau Wintun est occupé ou désactivé. Fermez tout autre VPN actif puis réessayez.'
+                : authFailed
+                  ? `Authentification refusée par le relais ${server.ip} (serveur saturé).`
+                  : `Échec de session OpenVPN (code de sortie ${code}).`,
               authFailed,
+              retryable: !wintunBusy && !wasConnected && !resolved,
             });
           });
         }
@@ -1216,12 +1252,18 @@ class CommunityVpnEngine {
    * Libère les ressources système associées au processus et au socket OpenVPN
    */
   private async cleanupResources(): Promise<void> {
+    const proc = this.activeProcess;
     if (this.mgmtClient) {
       const client = this.mgmtClient;
       this.mgmtClient = null;
+      let signalSent = false;
       try {
-        await client.sendSignal('SIGTERM');
+        signalSent = await client.sendSignal('SIGTERM');
       } catch {}
+      // Laisser à OpenVPN un court délai pour fermer Wintun et restaurer les routes proprement
+      if (signalSent && proc && proc.exitCode === null && proc.signalCode === null) {
+        await this.waitForProcessExit(proc, 1200);
+      }
       try {
         client.disconnect();
       } catch {}
