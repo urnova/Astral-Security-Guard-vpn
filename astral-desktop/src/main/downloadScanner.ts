@@ -13,12 +13,15 @@ import crypto from 'crypto';
 import cp from 'child_process';
 import { logger } from './logger.ts';
 import { runPowerShell } from './psHelper.ts';
-import { showAvastStyleDownloadScan } from './notificationWindow.ts';
+import { showAvastStyleDownloadScan, setDownloadNotificationActionObserver } from './notificationWindow.ts';
 import {
   createScanSession,
   quarantineSessionFile,
   deleteSessionFile,
   openSessionFolder,
+  allowSessionFile,
+  isFileAllowedByUser,
+  computeFileSha256,
 } from './scanSession.ts';
 import { notificationManager } from './notificationManager.ts';
 
@@ -43,6 +46,8 @@ export interface ScanResult {
   threatName?: string;
   errorReason?: string;
   isUnsigned?: boolean;
+  userAllowed?: boolean;
+  actionTaken?: 'quarantined' | 'deleted' | 'allowed';
   scanDurationMs: number;
   timestamp: string;
 }
@@ -258,8 +263,8 @@ async function waitForFileStabilization(filePath: string, maxWaitMs = 90000): Pr
         stableReadings++;
         if (stableReadings >= 2) {
           try {
-            // Test r+ without modifying contents so we never touch files still held open for writing by Chrome/Edge
-            const fd = fs.openSync(filePath, 'r+');
+            // Vérification non intrusive en lecture seule (évite tout verrouillage 'r+' sur les .exe en fin de téléchargement)
+            const fd = fs.openSync(filePath, 'r');
             fs.closeSync(fd);
             return true;
           } catch {
@@ -275,7 +280,7 @@ async function waitForFileStabilization(filePath: string, maxWaitMs = 90000): Pr
       return false;
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 750));
+    await new Promise((resolve) => setTimeout(resolve, 850));
   }
 
   return false;
@@ -288,6 +293,7 @@ function buildAndStoreScanResult(
     threatName?: string;
     errorReason?: string;
     isUnsigned?: boolean;
+    userAllowed?: boolean;
     scanDurationMs: number;
   }
 ): ScanResult {
@@ -325,6 +331,7 @@ function buildAndStoreScanResult(
     threatName: data.threatName,
     errorReason: data.errorReason,
     isUnsigned: data.isUnsigned,
+    userAllowed: data.userAllowed,
     scanDurationMs: data.scanDurationMs,
     timestamp: new Date().toISOString(),
   };
@@ -332,6 +339,26 @@ function buildAndStoreScanResult(
   recentScans.unshift(res);
   if (recentScans.length > 50) recentScans.pop();
   return res;
+}
+
+export function updateRecentScanAction(scanId: string, action: 'quarantined' | 'deleted' | 'allowed'): void {
+  const entry = recentScans.find((item) => item.id === scanId || item.scanId === scanId);
+  if (!entry) return;
+  entry.actionTaken = action;
+  if (action === 'allowed') {
+    entry.status = 'safe';
+    entry.userAllowed = true;
+    entry.threatName = undefined;
+  }
+  const normPath = path.resolve(entry.filePath).toLowerCase();
+  for (const key of Array.from(scannedCache.keys())) {
+    if (key.startsWith(`${normPath}:`)) {
+      scannedCache.delete(key);
+    }
+  }
+  if (activeMainWindow && !activeMainWindow.isDestroyed()) {
+    activeMainWindow.webContents.send('download-scanner:history-updated', recentScans);
+  }
 }
 
 /**
@@ -356,6 +383,20 @@ export async function scanSingleFile(filePath: string): Promise<ScanResult> {
   } catch {}
 
   const startTime = Date.now();
+
+  // Respect explicit user override ("Continuer quand même" / restored from quarantine)
+  let fileSha256: string | undefined;
+  try {
+    fileSha256 = computeFileSha256(filePath);
+  } catch {}
+  if (isFileAllowedByUser(filePath, fileSha256)) {
+    logger.info(`[DownloadScanner] Fichier autorisé par l'utilisateur (liste blanche) : ${fileName}`);
+    return buildAndStoreScanResult(filePath, {
+      status: 'safe',
+      userAllowed: true,
+      scanDurationMs: Date.now() - startTime,
+    });
+  }
 
   // Instant signature check for benign security test standard (EICAR)
   try {
@@ -807,8 +848,8 @@ async function processScanItem(item: ScannerQueueItem) {
       notificationManager.emit({
         category: 'scanner',
         severity: 'alert',
-        title: 'Menace téléchargement bloquée',
-        message: `Fichier malveillant détecté : ${result.threatName || filename}`,
+        title: 'Fichier dangereux détecté',
+        message: `Menace potentielle : ${result.threatName || filename}. Isoler ou continuer quand même depuis la zone de téléchargement.`,
         dedupKey: `threat-${normPath}`,
         visual: !scanPopupShown,
         actionTarget: { tab: 'security' },
@@ -1085,6 +1126,7 @@ function setupUsbSentinel() {
 
 export function setupDownloadScannerIPC(win: BrowserWindow) {
   activeMainWindow = win;
+  setDownloadNotificationActionObserver(updateRecentScanAction);
 
   // Start watching configured directories
   updateWatchers();
@@ -1143,13 +1185,40 @@ export function setupDownloadScannerIPC(win: BrowserWindow) {
   ipcMain.handle('download-scanner:delete', async (_, args: { scanId: string; confirmed?: boolean }) => {
     const scanId = typeof args === 'object' && args !== null ? args.scanId : String(args || '');
     const confirmed = typeof args === 'object' && args !== null ? Boolean(args.confirmed) : false;
-    return await deleteSessionFile(scanId, confirmed);
+    const res = await deleteSessionFile(scanId, confirmed);
+    if (res.success) updateRecentScanAction(scanId, 'deleted');
+    return res;
   });
 
   // ── Action: Quarantine File via scanId ─────────────────────────────────────
   ipcMain.handle('download-scanner:quarantine', async (_, args: { scanId: string }) => {
     const scanId = typeof args === 'object' && args !== null ? args.scanId : String(args || '');
-    return await quarantineSessionFile(scanId);
+    const res = await quarantineSessionFile(scanId);
+    if (res.success) updateRecentScanAction(scanId, 'quarantined');
+    return res;
+  });
+
+  // ── Action: Allow / Keep Anyway ("Continuer quand même") via scanId ───────
+  ipcMain.handle('download-scanner:allow', async (_, args: { scanId: string }) => {
+    const scanId = typeof args === 'object' && args !== null ? args.scanId : String(args || '');
+    const res = await allowSessionFile(scanId);
+    if (res.success) updateRecentScanAction(scanId, 'allowed');
+    return res;
+  });
+
+  // ── Action: Open Windows Security Protection History ──────────────────────
+  ipcMain.handle('download-scanner:open-defender-history', async () => {
+    try {
+      await shell.openExternal('windowsdefender://threat/');
+      return { success: true };
+    } catch {
+      try {
+        await shell.openExternal('windowsdefender://history');
+        return { success: true };
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Impossible d’ouvrir Sécurité Windows.' };
+      }
+    }
   });
 
   // ── Action: Open File Location via scanId ──────────────────────────────────

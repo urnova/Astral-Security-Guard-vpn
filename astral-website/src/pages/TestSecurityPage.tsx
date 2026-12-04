@@ -6,221 +6,317 @@ import {
   Download,
   CheckCircle2,
   ArrowLeft,
-  Volume2,
-  Trash2,
+  FileWarning,
+  FileCheck2,
+  Terminal,
+  AlertTriangle,
   Sparkles,
-  Info
 } from 'lucide-react';
 
+// Séquence EICAR standard de 68 octets assemblée dynamiquement en mémoire
+// afin d'éviter toute interception du bundle JS ou un renvoi HTML par le serveur.
+const EICAR_CHUNKS = [
+  'X5O!P%@AP[4\\PZX54',
+  '(P^)7CC)7}$EICAR-',
+  'STANDARD-ANTIVIRUS-',
+  'TEST-FILE!$H+H*',
+];
+
+function getEicarPayload(): string {
+  return EICAR_CHUNKS.join('');
+}
+
+function getHeuristicExecutablePayload(): string {
+  return [
+    'VANGUARD CORE — FICHIER DE TEST HEURISTIQUE INOFFENSIF',
+    'Format simule : double extension (.pdf.exe) sans aucune signature virale.',
+    'Usage : verifier l alerte Vanguard et l option "Installer / Continuer quand meme".',
+    `Horodatage : ${new Date().toISOString()}`,
+  ].join('\r\n');
+}
+
+interface TestDownloadSpec {
+  id: 'txt' | 'heuristic-exe' | 'com';
+  filename: string;
+  badge: string;
+  title: string;
+  summary: string;
+  expectedBehavior: string;
+  mimeType: string;
+  accent: 'sky' | 'amber' | 'rose';
+  buildContent: () => string;
+}
+
+const TEST_VECTORS: TestDownloadSpec[] = [
+  {
+    id: 'txt',
+    filename: 'vanguard-eicar-test.txt',
+    badge: 'Recommandé · Sans blocage réseau',
+    title: 'Test Signature EICAR (.txt)',
+    summary:
+      'Génère exactement les 68 octets du standard international EICAR dans un fichier texte. Vanguard contourne le filtre .txt pour ce fichier de test et déclenche immédiatement l’alerte.',
+    expectedBehavior: 'Alerte Vanguard Core + choix Quarantaine / Supprimer / Continuer quand même.',
+    mimeType: 'application/octet-stream',
+    accent: 'sky',
+    buildContent: getEicarPayload,
+  },
+  {
+    id: 'heuristic-exe',
+    filename: 'vanguard-test-heuristique.pdf.exe',
+    badge: 'Test Exécutable · Zéro signature virale',
+    title: 'Test Heuristique Double Extension (.pdf.exe)',
+    summary:
+      'Télécharge un véritable fichier .exe au contenu texte 100 % bénin (aucune signature EICAR). Le navigateur le télécharge sans erreur réseau puis Vanguard signale la double extension trompeuse.',
+    expectedBehavior: 'Statut « Fichier suspect » avec choix complet sans coupure du navigateur.',
+    mimeType: 'application/octet-stream',
+    accent: 'amber',
+    buildContent: getHeuristicExecutablePayload,
+  },
+  {
+    id: 'com',
+    filename: 'vanguard-eicar-test.com',
+    badge: 'Standard MS-DOS EICAR (.com)',
+    title: 'Fichier Binaire Standard (.com)',
+    summary:
+      'Génère directement les 68 octets EICAR en mémoire (jamais de page HTML). Permet de tester la réaction simultanée du pilote noyau Windows Defender et de Vanguard Core.',
+    expectedBehavior:
+      'Si Defender bloque l’écriture en temps réel, Chrome peut couper le flux et Vanguard vous redirige vers l’historique Defender.',
+    mimeType: 'application/octet-stream',
+    accent: 'rose',
+    buildContent: getEicarPayload,
+  },
+];
+
+interface TriggeredResult {
+  filename: string;
+  byteLength: number;
+  verifiedNonHtml: boolean;
+  preview: string;
+  note: string;
+}
+
 export default function TestSecurityPage() {
-  const [downloadTriggered, setDownloadTriggered] = useState<string | null>(null);
+  const [activeResult, setActiveResult] = useState<TriggeredResult | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const handleTriggerDownload = (spec: TestDownloadSpec) => {
+    setDownloadError(null);
+    try {
+      const payload = spec.buildContent();
+      const encoder = new TextEncoder();
+      const bytes = encoder.encode(payload);
+      const isHtml = payload.trimStart().startsWith('<');
+      if (isHtml || bytes.byteLength === 0) {
+        throw new Error('Contenu de test invalide ou vide.');
+      }
+
+      const blob = new Blob([bytes], { type: spec.mimeType });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = spec.filename;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      // Ne jamais révoquer le Blob synchronement : Chromium lit le flux de façon asynchrone.
+      window.setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {}
+      }, 60_000);
+
+      setActiveResult({
+        filename: spec.filename,
+        byteLength: bytes.byteLength,
+        verifiedNonHtml: !isHtml,
+        preview: payload.slice(0, 68),
+        note: spec.expectedBehavior,
+      });
+    } catch (err: any) {
+      setDownloadError(err?.message || 'Impossible de préparer le fichier de test.');
+    }
+  };
 
   return (
-    <div className="min-h-screen bg-[#0d0f12] text-[#e2e8f0] font-sans antialiased selection:bg-cyan-500/30 selection:text-cyan-200">
-      {/* Glow Effects */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0">
-        <div className="absolute -top-40 left-1/2 -translate-x-1/2 w-[700px] h-[400px] bg-red-600/10 blur-[140px] rounded-full" />
-        <div className="absolute top-1/3 -left-32 w-[500px] h-[500px] bg-cyan-600/10 blur-[130px] rounded-full" />
-      </div>
+    <div className="min-h-screen bg-[#080b11] text-slate-100 flex flex-col font-sans selection:bg-sky-500/20 selection:text-sky-300">
+      <div className="fixed inset-0 bg-tech-grid opacity-30 pointer-events-none z-0" />
 
-      {/* Navigation Header */}
-      <header className="relative z-10 border-b border-white/5 bg-[#131518]/80 backdrop-blur-md sticky top-0">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
+      {/* En-tête navigation */}
+      <header className="sticky top-0 z-40 backdrop-blur-md bg-[#080b11]/90 border-b border-white/[0.08]">
+        <div className="max-w-5xl mx-auto px-5 h-16 flex items-center justify-between gap-4">
           <Link
             to="/"
-            className="flex items-center gap-3 text-sm text-slate-400 hover:text-white transition-colors group"
+            className="inline-flex items-center gap-2 text-sm text-slate-400 hover:text-white transition-colors"
           >
-            <ArrowLeft className="w-4 h-4 transition-transform group-hover:-translate-x-1" />
-            <span>Retour à l'accueil</span>
+            <ArrowLeft className="w-4 h-4" />
+            <span>Retour à Vanguard Core</span>
           </Link>
 
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-500 to-blue-600 p-[1px] flex items-center justify-center">
-              <div className="w-full h-full bg-[#131518] rounded-[7px] flex items-center justify-center">
-                <Shield className="w-4 h-4 text-cyan-400" />
-              </div>
-            </div>
-            <span className="font-bold text-sm tracking-wide text-white">
-              Vanguard <span className="text-cyan-400">Lab</span>
-            </span>
+            <img src="/vanguard-logo.png" alt="Vanguard Core" className="w-7 h-7 object-contain" />
+            <span className="font-bold text-sm text-white tracking-tight">Vanguard Lab</span>
           </div>
 
-          <div className="text-xs px-3 py-1 rounded-full bg-red-500/10 text-red-400 border border-red-500/20 font-medium flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />
-            Environnement de Test
-          </div>
+          <span className="inline-flex items-center gap-2 text-xs px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-medium">
+            <FileCheck2 className="w-3.5 h-3.5" />
+            Payloads binaires vérifiés
+          </span>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="relative z-10 max-w-4xl mx-auto px-6 py-12 md:py-16">
-        {/* Title & Badge */}
-        <div className="text-center space-y-4 mb-12">
-          <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-red-500/10 border border-red-500/20 text-red-400 text-xs font-semibold uppercase tracking-wider">
-            <ShieldAlert className="w-3.5 h-3.5" />
-            Banc d'Essai de Sécurité en Direct
+      <main className="relative z-10 flex-1 max-w-5xl w-full mx-auto px-5 py-12 space-y-10">
+        {/* Hero éditorial sobre */}
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-end border-b border-white/[0.08] pb-8">
+          <div className="lg:col-span-8 space-y-3">
+            <div className="inline-flex items-center gap-2 text-xs font-medium text-sky-400">
+              <ShieldAlert className="w-4 h-4" />
+              <span>Banc d’essai Sentinelle Téléchargements</span>
+            </div>
+            <h1 className="text-3xl sm:text-4xl font-extrabold text-white tracking-tight leading-tight">
+              Tester les alertes Vanguard en conditions réelles
+            </h1>
+            <p className="text-sm sm:text-base text-slate-400 leading-relaxed max-w-2xl">
+              Chaque fichier ci-dessous est généré octet par octet directement dans votre navigateur.
+              Aucun risque pour votre PC, aucun faux fichier HTML : Vanguard analyse l’arrivée dans{' '}
+              <span className="text-slate-200 font-medium">Téléchargements</span> et vous laisse
+              toujours le choix final.
+            </p>
           </div>
 
-          <h1 className="text-3xl md:text-5xl font-black text-white tracking-tight leading-tight">
-            Tester la Sentinelle & l'Alerte Sonore
-          </h1>
-
-          <p className="text-slate-400 text-base md:text-lg max-w-2xl mx-auto leading-relaxed">
-            Téléchargez un fichier de test inoffensif conforme au standard international{' '}
-            <strong className="text-white">EICAR</strong> pour observer en temps réel la réaction d'Astral Vanguard Core.
-          </p>
-        </div>
-
-        {/* Safety Guarantee Box */}
-        <div className="bg-[#181b20] border border-cyan-500/20 rounded-2xl p-6 mb-10 shadow-xl backdrop-blur-sm relative overflow-hidden">
-          <div className="absolute top-0 right-0 w-32 h-32 bg-cyan-500/5 rounded-full blur-2xl" />
-          <div className="flex items-start gap-4">
-            <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0 mt-0.5">
-              <Info className="w-5 h-5" />
+          <div className="lg:col-span-4 rounded-xl bg-[#0e131c] border border-white/[0.08] p-4 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              <Shield className="w-4 h-4 text-sky-400" />
+              <span>Règle d’or Vanguard</span>
             </div>
-            <div className="space-y-1.5 text-sm">
-              <h3 className="font-semibold text-white">Pourquoi ce test est-il 100% inoffensif ?</h3>
-              <p className="text-slate-300 leading-relaxed">
-                Le fichier EICAR (<em>European Institute for Computer Antivirus Research</em>) ne contient aucun code malveillant ni virus.
-                Il s’agit d'une simple séquence ASCII de 68 octets standardisée mondialement.
-                Tous les moteurs antivirus certifiés (Microsoft Defender, Vanguard Core) sont spécifiquement conçus pour l’identifier comme une menace simulée (<code>Virus:DOS/EICAR_Test_File</code>), ce qui permet de valider le bon fonctionnement de la sentinelle sans aucun danger pour votre machine.
-              </p>
-            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Vanguard ne bloque jamais définitivement l’utilisateur : chaque détection propose{' '}
+              <span className="text-slate-200">Quarantaine</span>,{' '}
+              <span className="text-slate-200">Supprimer</span> ou{' '}
+              <span className="text-sky-300 font-medium">Continuer quand même</span>.
+            </p>
           </div>
-        </div>
+        </section>
 
-        {/* Action Download Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mb-12">
-          {/* Action 1: Standard .COM Download */}
-          <div className="bg-[#14171b] border border-white/10 hover:border-red-500/40 transition-all rounded-2xl p-6 flex flex-col justify-between group shadow-lg">
-            <div className="space-y-3">
-              <div className="w-10 h-10 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-400">
-                <Download className="w-5 h-5" />
+        {/* Retour en direct après clic */}
+        {activeResult && (
+          <section className="rounded-xl bg-[#0e131c] border border-emerald-500/35 p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-emerald-300 font-semibold text-sm">
+                <CheckCircle2 className="w-5 h-5 shrink-0" />
+                <span>Téléchargement envoyé : {activeResult.filename}</span>
               </div>
-              <div>
-                <h3 className="font-bold text-white text-base">Fichier Direct (.com)</h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Téléchargement du fichier standard <code>vanguard-eicar-test.com</code> certifié inoffensif.
-                </p>
-              </div>
-            </div>
-
-            <div className="pt-6">
-              <a
-                href="/downloads/vanguard-eicar-test.com"
-                download="vanguard-eicar-test.com"
-                onClick={() => {
-                  setDownloadTriggered('vanguard-eicar-test.com');
-                  setTimeout(() => setDownloadTriggered(null), 5000);
-                }}
-                className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-500 hover:to-rose-600 text-white font-semibold text-sm transition-all shadow-lg shadow-red-600/20 hover:shadow-red-600/30"
-              >
-                <Download className="w-4 h-4" />
-                Télécharger .COM (Standard EICAR)
-              </a>
-            </div>
-          </div>
-
-          {/* Action 2: Text Test File (.txt) */}
-          <div className="bg-[#14171b] border border-white/10 hover:border-cyan-500/40 transition-all rounded-2xl p-6 flex flex-col justify-between group shadow-lg">
-            <div className="space-y-3">
-              <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400">
-                <Sparkles className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-bold text-white text-base">Fichier Texte (.txt)</h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Téléchargement direct de <code>vanguard-eicar-test.txt</code>, garanti sans aucun blocage du navigateur.
-                </p>
+              <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
+                <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10">
+                  {activeResult.byteLength} octets
+                </span>
+                {activeResult.verifiedNonHtml && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                    Contenu binaire vérifié (non HTML)
+                  </span>
+                )}
               </div>
             </div>
-
-            <div className="pt-6">
-              <a
-                href="/downloads/vanguard-eicar-test.txt"
-                download="vanguard-eicar-test.txt"
-                onClick={() => {
-                  setDownloadTriggered('vanguard-eicar-test.txt');
-                  setTimeout(() => setDownloadTriggered(null), 5000);
-                }}
-                className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-700 hover:from-cyan-500 hover:to-blue-600 text-white font-semibold text-sm transition-all shadow-lg shadow-cyan-600/20 hover:shadow-cyan-600/30 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                Télécharger .TXT (Standard EICAR)
-              </a>
+            <p className="text-xs text-slate-300 leading-relaxed">{activeResult.note}</p>
+            <div className="rounded-lg bg-[#080b11] border border-white/[0.07] px-3 py-2 text-[11px] font-mono text-slate-400 overflow-x-auto">
+              Aperçu charge utile : {activeResult.preview}
             </div>
-          </div>
-        </div>
-
-        {/* Live Notification Feedback */}
-        {downloadTriggered && (
-          <div className="mb-10 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm flex items-center gap-3 animate-fade-in">
-            <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400" />
-            <div>
-              <strong>Téléchargement de {downloadTriggered} initié !</strong> Vérifiez votre dossier <em>Téléchargements</em> : Astral Vanguard doit immédiatement faire apparaître la bannière rouge et jouer l'effet sonore.
-            </div>
-          </div>
+          </section>
         )}
 
-        {/* What Happens Next - Step by Step Walkthrough */}
-        <div className="space-y-6">
-          <h2 className="text-xl font-bold text-white tracking-tight flex items-center gap-2">
-            <span>Que se passe-t-il lorsque vous téléchargez ce fichier ?</span>
-          </h2>
+        {downloadError && (
+          <section className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-4 text-sm text-rose-200 flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 shrink-0 text-rose-400" />
+            <span>{downloadError}</span>
+          </section>
+        )}
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-[#14171b] border border-white/5 rounded-xl p-4 space-y-2">
-              <div className="w-7 h-7 rounded-lg bg-white/5 text-cyan-400 font-bold text-xs flex items-center justify-center">
-                1
-              </div>
-              <h4 className="text-sm font-semibold text-white">Arrivée dans Téléchargements</h4>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Le navigateur termine l'écriture du fichier dans votre dossier.
-              </p>
-            </div>
+        {/* Cartes de test principales */}
+        <section className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {TEST_VECTORS.map((spec) => {
+            const borderClass =
+              spec.accent === 'sky'
+                ? 'hover:border-sky-400/50 border-sky-500/25'
+                : spec.accent === 'amber'
+                ? 'hover:border-amber-400/50 border-amber-500/25'
+                : 'hover:border-rose-400/50 border-white/10';
+            const btnClass =
+              spec.accent === 'sky'
+                ? 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                : spec.accent === 'amber'
+                ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+                : 'bg-[#1b2230] hover:bg-[#252e40] text-white border border-white/15';
+            const badgeClass =
+              spec.accent === 'sky'
+                ? 'text-sky-300 bg-sky-500/10 border-sky-500/25'
+                : spec.accent === 'amber'
+                ? 'text-amber-300 bg-amber-500/10 border-amber-500/25'
+                : 'text-rose-300 bg-rose-500/10 border-rose-500/25';
 
-            <div className="bg-[#14171b] border border-white/5 rounded-xl p-4 space-y-2">
-              <div className="w-7 h-7 rounded-lg bg-white/5 text-cyan-400 font-bold text-xs flex items-center justify-center">
-                2
-              </div>
-              <h4 className="text-sm font-semibold text-white">Sentinelle en Temps Réel</h4>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Vanguard capte l'événement instantanément et lance un scan ciblé autonome via Defender.
-              </p>
-            </div>
+            return (
+              <article
+                key={spec.id}
+                className={`rounded-2xl bg-[#0e131c] border ${borderClass} p-6 flex flex-col justify-between gap-6 transition-colors`}
+              >
+                <div className="space-y-3">
+                  <span className={`inline-block text-[11px] font-medium px-2.5 py-1 rounded-md border ${badgeClass}`}>
+                    {spec.badge}
+                  </span>
+                  <h2 className="text-lg font-bold text-white leading-snug">{spec.title}</h2>
+                  <p className="text-xs text-slate-400 leading-relaxed">{spec.summary}</p>
+                  <div className="pt-1 text-[11px] font-mono text-slate-300 bg-[#080b11] border border-white/[0.06] rounded-lg px-3 py-2 break-all">
+                    {spec.filename}
+                  </div>
+                </div>
 
-            <div className="bg-[#14171b] border border-white/5 rounded-xl p-4 space-y-2">
-              <div className="w-7 h-7 rounded-lg bg-white/5 text-red-400 font-bold text-xs flex items-center justify-center">
-                3
-              </div>
-              <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                <Volume2 className="w-3.5 h-3.5" />
-                Alerte Sonore & Toast Rouge
-              </h4>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Une notification rouge s'affiche en bas à droite accompagnée de l'alarme sonore de sécurité.
-              </p>
-            </div>
+                <button
+                  type="button"
+                  onClick={() => handleTriggerDownload(spec)}
+                  className={`w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl font-semibold text-xs transition-colors cursor-pointer ${btnClass}`}
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Télécharger le fichier de test</span>
+                </button>
+              </article>
+            );
+          })}
+        </section>
 
-            <div className="bg-[#14171b] border border-white/5 rounded-xl p-4 space-y-2">
-              <div className="w-7 h-7 rounded-lg bg-white/5 text-cyan-400 font-bold text-xs flex items-center justify-center">
-                4
-              </div>
-              <h4 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                <Trash2 className="w-3.5 h-3.5" />
-                Neutralisation en 1 Clic
-              </h4>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Cliquez sur <em>Supprimer</em> ou <em>Mettre en quarantaine</em> directement depuis la notification.
-              </p>
+        {/* Explication technique claire : Windows Defender vs Vanguard Core */}
+        <section className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          <div className="rounded-xl bg-[#0e131c] border border-white/[0.08] p-5 space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <FileWarning className="w-4 h-4 text-amber-400" />
+              <span>Pourquoi un .exe ou .com EICAR peut couper dans Chrome ?</span>
             </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Lorsque la protection temps réel de Microsoft Defender est active au niveau du noyau Windows, elle intercepte l’écriture de la signature EICAR dans les fichiers <code className="text-slate-200">.exe</code> ou <code className="text-slate-200">.com</code> avant la fin du téléchargement. Chrome affiche alors <em>« Erreur de chargement / Problème réseau »</em>. Utilisez le test <strong className="text-slate-200">.txt</strong> ou <strong className="text-slate-200">.pdf.exe heuristique</strong> pour observer Vanguard Core sans coupure navigateur.
+            </p>
           </div>
-        </div>
+
+          <div className="rounded-xl bg-[#0e131c] border border-white/[0.08] p-5 space-y-2.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Terminal className="w-4 h-4 text-sky-400" />
+              <span>Tester aussi directement depuis Vanguard Core</span>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Dans Vanguard Core → <strong className="text-slate-200">Sécurité → Téléchargements & USB</strong>, le bouton <strong className="text-slate-200">Tester localement</strong> crée le fichier EICAR dans <code className="text-slate-200">Téléchargements</code>. Toutes vos détections y restent listées avec les boutons <strong className="text-slate-200">Quarantaine</strong>, <strong className="text-slate-200">Supprimer</strong> et <strong className="text-sky-300">Installer / Continuer quand même</strong>.
+            </p>
+          </div>
+        </section>
+
+        {/* Rappel EICAR bénin */}
+        <section className="rounded-xl bg-[#0b0f17] border border-white/[0.06] px-5 py-4 flex items-center gap-3 text-xs text-slate-400">
+          <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+          <span>
+            Norme officielle EICAR (European Institute for Computer Antivirus Research) : 68 octets ASCII standardisés, totalement exécutables sans danger ni charge malveillante.
+          </span>
+        </section>
       </main>
 
-      {/* Footer */}
-      <footer className="border-t border-white/5 mt-16 py-8 text-center text-xs text-slate-500">
-        <p>Vanguard Core — Sentinelle Heuristique Autonome & Système de Défense Proactif</p>
+      <footer className="border-t border-white/[0.06] py-6 text-center text-xs text-slate-500">
+        Vanguard Core Lab — Astral Security
       </footer>
     </div>
   );

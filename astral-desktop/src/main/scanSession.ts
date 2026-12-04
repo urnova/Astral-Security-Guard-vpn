@@ -50,6 +50,22 @@ export interface DeleteResult {
   error?: string;
 }
 
+export interface AllowResult {
+  success: boolean;
+  message?: string;
+  error?: string;
+  filePath?: string;
+  fileName?: string;
+  sha256?: string;
+}
+
+export interface AllowedDownloadEntry {
+  sha256: string;
+  canonicalPath: string;
+  fileName: string;
+  allowedAtUtc: string;
+}
+
 // Active in-memory session registry (never exposed directly to renderer)
 const activeSessions = new Map<string, ScanSession>();
 
@@ -229,12 +245,117 @@ export function verifyAndConsumeSession(scanId: string): SessionVerificationResu
  * Safely resolves the quarantine directory
  */
 export function getQuarantineDirectory(): string {
-  const baseDir = app ? app.getPath('userData') : path.join(process.env.APPDATA || 'C:\\', 'AstralVanguard');
+  const baseDir = (app && typeof app.getPath === 'function')
+    ? app.getPath('userData')
+    : path.join(process.env.APPDATA || 'C:\\', 'AstralVanguard');
   const quarantineDir = path.join(baseDir, 'quarantine');
   if (!fs.existsSync(quarantineDir)) {
     fs.mkdirSync(quarantineDir, { recursive: true, mode: 0o700 });
   }
   return quarantineDir;
+}
+
+function getAllowedDownloadsPath(): string {
+  const baseDir = (app && typeof app.getPath === 'function')
+    ? app.getPath('userData')
+    : path.join(process.env.APPDATA || 'C:\\', 'AstralVanguard');
+  if (!fs.existsSync(baseDir)) {
+    fs.mkdirSync(baseDir, { recursive: true });
+  }
+  return path.join(baseDir, 'allowed_downloads.json');
+}
+
+export function loadAllowedDownloads(): AllowedDownloadEntry[] {
+  try {
+    const file = getAllowedDownloadsPath();
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return [];
+}
+
+function saveAllowedDownloads(entries: AllowedDownloadEntry[]): void {
+  try {
+    const file = getAllowedDownloadsPath();
+    fs.writeFileSync(file, JSON.stringify(entries.slice(0, 200), null, 2), 'utf-8');
+  } catch (err: any) {
+    logger.warn('[ScanSession] Échec sauvegarde allowed_downloads.json :', err.message);
+  }
+}
+
+export function recordAllowedDownload(entry: { sha256?: string; canonicalPath: string; fileName: string }): void {
+  const normPath = path.resolve(entry.canonicalPath).toLowerCase();
+  const sha = (entry.sha256 || '').trim().toLowerCase();
+  const entries = loadAllowedDownloads().filter(
+    (e) => !(e.canonicalPath.toLowerCase() === normPath || (sha && sha !== 'remediated-by-defender' && e.sha256.toLowerCase() === sha))
+  );
+  entries.unshift({
+    sha256: sha,
+    canonicalPath: path.resolve(entry.canonicalPath),
+    fileName: entry.fileName,
+    allowedAtUtc: new Date().toISOString(),
+  });
+  saveAllowedDownloads(entries);
+}
+
+export function isFileAllowedByUser(filePath: string, sha256?: string): boolean {
+  const normPath = path.resolve(filePath).toLowerCase();
+  const normSha = (sha256 || '').trim().toLowerCase();
+  const entries = loadAllowedDownloads();
+  return entries.some((e) => {
+    if (normSha && e.sha256 && e.sha256.toLowerCase() === normSha) return true;
+    return path.resolve(e.canonicalPath).toLowerCase() === normPath;
+  });
+}
+
+/**
+ * Allows the user to explicitly keep / continue with a flagged file ("Continuer quand même")
+ */
+export async function allowSessionFile(scanId: string): Promise<AllowResult> {
+  if (!scanId || typeof scanId !== 'string') {
+    return { success: false, error: 'Identifiant de scan (scanId) manquant ou invalide.' };
+  }
+  const session = activeSessions.get(scanId);
+  if (!session) {
+    return { success: false, error: 'Session de scan introuvable ou expirée.' };
+  }
+  if (Date.now() > session.expiresAt) {
+    activeSessions.delete(scanId);
+    return { success: false, error: 'La session de scan a expiré (validité max 5 minutes).' };
+  }
+  if (!fs.existsSync(session.canonicalPath)) {
+    return {
+      success: false,
+      error: "Le fichier n'est plus sur le disque (il a peut-être été supprimé par Windows Defender).",
+    };
+  }
+  if (isSymlinkOrReparsePoint(session.canonicalPath)) {
+    return { success: false, error: 'Refus de sécurité : le fichier est devenu un lien symbolique.' };
+  }
+
+  let sha = session.sha256;
+  try {
+    sha = computeFileSha256(session.canonicalPath);
+  } catch {}
+
+  recordAllowedDownload({
+    sha256: sha,
+    canonicalPath: session.canonicalPath,
+    fileName: session.fileName,
+  });
+
+  session.consumed = true;
+  session.status = 'safe';
+  logger.info(`[ScanSession] Fichier explicitement autorisé par l'utilisateur (Continuer quand même) : ${session.canonicalPath}`);
+  return {
+    success: true,
+    message: `Fichier "${session.fileName}" conservé et autorisé par votre choix.`,
+    filePath: session.canonicalPath,
+    fileName: session.fileName,
+    sha256: sha,
+  };
 }
 
 /**
@@ -478,6 +599,24 @@ export async function restoreQuarantinedFile(
     if (fs.existsSync(targetPath)) {
       return { success: false, error: 'Un fichier existe déjà à l\'emplacement de destination.' };
     }
+    let restoredSha = '';
+    if (fs.existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+        restoredSha = String(meta.sha256 || '');
+      } catch {}
+    }
+    if (!restoredSha) {
+      try { restoredSha = computeFileSha256(resolvedQPath); } catch {}
+    }
+    // Enregistrer dans la liste blanche AVANT de remettre le fichier dans Téléchargements
+    // pour éviter que le FileSystemWatcher ne le re-bloque immédiatement en boucle.
+    recordAllowedDownload({
+      sha256: restoredSha,
+      canonicalPath: targetPath,
+      fileName: path.basename(targetPath),
+    });
+
     try {
       fs.renameSync(resolvedQPath, targetPath);
     } catch (renameErr: any) {

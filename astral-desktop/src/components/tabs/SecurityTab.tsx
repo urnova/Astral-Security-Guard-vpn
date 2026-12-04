@@ -83,6 +83,8 @@ export default function SecurityTab() {
   const [showModalEvenIfSafe, setShowModalEvenIfSafe] = useState(false);
   const [discreteMode, setDiscreteMode] = useState<'window' | 'mini' | 'notification'>('window');
   const [watchDirs, setWatchDirs] = useState<string[]>([]);
+  const [scannerHistory, setScannerHistory] = useState<any[]>([]);
+  const [confirmAllowId, setConfirmAllowId] = useState<string | null>(null);
 
   const timerRef = useRef<any>(null);
   const startRef = useRef(0);
@@ -168,6 +170,21 @@ export default function SecurityTab() {
       if (Array.isArray(res?.schedules)) setSchedules(res.schedules);
     }).catch(() => {});
 
+    // Recent real-time download scans
+    api.getScannerHistory?.().then((res: any) => {
+      if (Array.isArray(res?.history)) setScannerHistory(res.history);
+    }).catch(() => {});
+
+    const cleanupDownloadComplete = api.on?.('download-scanner:scan-complete', () => {
+      api.getScannerHistory?.().then((res: any) => {
+        if (Array.isArray(res?.history)) setScannerHistory(res.history);
+      }).catch(() => {});
+    });
+
+    const cleanupDownloadHistory = api.on?.('download-scanner:history-updated', (items: any) => {
+      if (Array.isArray(items)) setScannerHistory([...items]);
+    });
+
     // Scan & Remediation IPC Events
     const cleanupScan = api.on?.('security:scan-event', (d: any) => {
       if (d?.type === 'scan-progress') {
@@ -210,6 +227,8 @@ export default function SecurityTab() {
 
     return () => {
       cleanupScan?.();
+      cleanupDownloadComplete?.();
+      cleanupDownloadHistory?.();
       clearInterval(timerRef.current);
     };
   }, []);
@@ -1019,6 +1038,143 @@ export default function SecurityTab() {
                     <ExternalLink size={12} /> Test navigateur
                   </button>
                 </div>
+              </div>
+
+              {/* Historique récent des téléchargements & choix "Continuer quand même" */}
+              <div className="card card-p-sm" style={{ padding: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <b style={{ fontSize: 12.5 }}>Activité récente des téléchargements · {scannerHistory.length}</b>
+                    <div className="mut sm" style={{ marginTop: 2 }}>
+                      Vanguard avertit sans bloquer définitivement : vous gardez toujours le choix d’isoler ou de continuer quand même.
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => api?.getScannerHistory?.().then((r: any) => Array.isArray(r?.history) && setScannerHistory(r.history))}
+                  >
+                    <RefreshCw size={12} /> Actualiser
+                  </button>
+                </div>
+
+                {scannerHistory.length === 0 ? (
+                  <div style={{ padding: '12px 14px', background: 'rgba(255,255,255,0.02)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)', fontSize: 11.5, color: 'var(--dim)' }}>
+                    Aucun téléchargement analysé lors de cette session.
+                  </div>
+                ) : (
+                  <div className="list" style={{ gap: 8 }}>
+                    {scannerHistory.slice(0, 10).map((item: any) => {
+                      const scanId = item.scanId || item.id;
+                      const isThreatOrSuspect = (item.status === 'threat' || item.status === 'suspect') && !item.actionTaken;
+                      const isDefenderBlocked = item.status === 'threat_remediated_by_defender';
+                      const isAllowed = item.userAllowed || item.actionTaken === 'allowed';
+                      const chipClass = isAllowed
+                        ? 'chip ok'
+                        : isThreatOrSuspect
+                        ? (item.status === 'threat' ? 'chip bad' : 'chip warn')
+                        : item.status === 'safe'
+                        ? 'chip ok'
+                        : 'chip warn';
+                      const chipLabel = item.actionTaken === 'quarantined'
+                        ? 'En quarantaine'
+                        : item.actionTaken === 'deleted'
+                        ? 'Supprimé'
+                        : isAllowed
+                        ? 'Autorisé par vous'
+                        : item.status === 'threat'
+                        ? 'Dangereux'
+                        : item.status === 'suspect'
+                        ? 'Suspect'
+                        : isDefenderBlocked
+                        ? 'Neutralisé Defender'
+                        : 'Sain';
+
+                      return (
+                        <div className="row" key={scanId} style={{ alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                          <span className={`ico ${isThreatOrSuspect ? 'bad' : 'ok'}`}>
+                            {isThreatOrSuspect ? <ShieldAlert size={15} /> : <CheckCircle2 size={15} />}
+                          </span>
+                          <div className="rt" style={{ minWidth: 180 }}>
+                            <b>{item.fileName}</b>
+                            <small className="truncate">
+                              {item.threatName
+                                ? item.threatName
+                                : isAllowed
+                                ? 'Autorisé manuellement (« Continuer quand même »)'
+                                : item.filePath}
+                            </small>
+                          </div>
+                          <span className={chipClass}>{chipLabel}</span>
+
+                          {isThreatOrSuspect && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                              <button
+                                className="btn btn-ghost btn-xs"
+                                onClick={async () => {
+                                  const r = await api?.quarantineScannedFile?.(scanId);
+                                  setNotice(r?.success ? (r.message || 'Mis en quarantaine.') : (r?.error || 'Échec'));
+                                  api?.getQuarantine?.().then((q: any) => Array.isArray(q?.items) && setQuarantineItems(q.items));
+                                  api?.getScannerHistory?.().then((h: any) => Array.isArray(h?.history) && setScannerHistory(h.history));
+                                }}
+                              >
+                                <Lock size={11} /> Quarantaine
+                              </button>
+                              <button
+                                className="btn btn-ghost btn-xs"
+                                style={{ color: 'var(--bad)' }}
+                                onClick={async () => {
+                                  const r = await api?.deleteScannedFile?.(scanId, true);
+                                  setNotice(r?.success ? (r.message || 'Supprimé.') : (r?.error || 'Échec'));
+                                  api?.getScannerHistory?.().then((h: any) => Array.isArray(h?.history) && setScannerHistory(h.history));
+                                }}
+                              >
+                                <Trash2 size={11} /> Supprimer
+                              </button>
+                              {confirmAllowId === scanId ? (
+                                <button
+                                  className="btn btn-xs"
+                                  onClick={async () => {
+                                    const r = await api?.allowScannedFile?.(scanId);
+                                    setConfirmAllowId(null);
+                                    setNotice(r?.success ? (r.message || 'Fichier autorisé et conservé.') : (r?.error || 'Échec'));
+                                    api?.getScannerHistory?.().then((h: any) => Array.isArray(h?.history) && setScannerHistory(h.history));
+                                  }}
+                                >
+                                  Confirmer : conserver quand même
+                                </button>
+                              ) : (
+                                <button
+                                  className="btn btn-ghost btn-xs"
+                                  onClick={() => setConfirmAllowId(scanId)}
+                                >
+                                  Installer / Continuer quand même
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {isDefenderBlocked && (
+                            <button
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => api?.openDefenderHistory?.()}
+                            >
+                              <ExternalLink size={11} /> Historique Windows Defender
+                            </button>
+                          )}
+
+                          {(isAllowed || (item.status === 'safe' && !item.actionTaken)) && (
+                            <button
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => api?.openScannedFolder?.(scanId)}
+                            >
+                              <Folder size={11} /> Dossier
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}

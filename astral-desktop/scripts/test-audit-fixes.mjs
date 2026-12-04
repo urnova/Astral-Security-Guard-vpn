@@ -563,6 +563,89 @@ await runTest('23. SecurityTab Test navigateur opens https://vanguardcore.astral
   assert.ok(!secSrc.includes('astral-security-guard-vpn.vercel.app'));
 });
 
+await runTest('24. Download allowlist ("Continuer quand même") & quarantine restore never re-block approved files', async () => {
+  const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'vanguard-allow-test-'));
+  const prevAppData = process.env.APPDATA;
+  process.env.APPDATA = tmpAppData;
+  try {
+    const {
+      createScanSession,
+      allowSessionFile,
+      quarantineSessionFile,
+      restoreQuarantinedFile,
+      isFileAllowedByUser,
+      listQuarantinedFiles,
+      clearAllSessionsForTest,
+    } = await import('../src/main/scanSession.ts');
+    const { scanSingleFile } = await import('../src/main/downloadScanner.ts');
+
+    clearAllSessionsForTest();
+    const sampleDir = path.join(tmpAppData, 'Downloads');
+    fs.mkdirSync(sampleDir, { recursive: true });
+
+    // Case A: File detected as suspect/threat -> user chooses "Continuer quand même"
+    const approvedPath = path.join(sampleDir, 'vanguard-user-choice.pdf.exe');
+    fs.writeFileSync(approvedPath, 'Benign payload for user override verification', 'utf-8');
+    const preAllow = await scanSingleFile(approvedPath);
+    assert.strictEqual(preAllow.status, 'suspect', 'Expected double extension before approval to be suspect');
+    assert.ok(preAllow.scanId);
+
+    const allowRes = await allowSessionFile(preAllow.scanId);
+    assert.strictEqual(allowRes.success, true, `allowSessionFile failed: ${allowRes.error}`);
+    assert.strictEqual(isFileAllowedByUser(approvedPath), true, 'Approved file must be persisted in allowlist');
+
+    const postAllow = await scanSingleFile(approvedPath);
+    assert.strictEqual(postAllow.status, 'safe', 'Re-scanning an explicitly approved file must remain safe');
+    assert.strictEqual(postAllow.userAllowed, true, 'userAllowed flag must be set');
+
+    // Case B: File quarantined -> restored -> must stay allowlisted and not re-flag
+    const quarPath = path.join(sampleDir, 'vanguard-restore-check.pdf.exe');
+    fs.writeFileSync(quarPath, 'Benign payload for quarantine restore verification', 'utf-8');
+    const s2 = createScanSession(quarPath, { status: 'suspect', threatName: 'Double extension test' });
+    const qRes = await quarantineSessionFile(s2.scanId);
+    assert.strictEqual(qRes.success, true);
+
+    const items = listQuarantinedFiles();
+    assert.strictEqual(items.length, 1);
+    const rRes = await restoreQuarantinedFile(items[0].id);
+    assert.strictEqual(rRes.success, true, `Restore failed: ${rRes.error}`);
+
+    const postRestore = await scanSingleFile(quarPath);
+    assert.strictEqual(postRestore.status, 'safe', 'Restored file must not enter infinite re-block loop');
+    assert.strictEqual(postRestore.userAllowed, true);
+  } finally {
+    process.env.APPDATA = prevAppData;
+    try { fs.rmSync(tmpAppData, { recursive: true, force: true }); } catch {}
+  }
+});
+
+await runTest('25. DownloadScanner read-only probe + non-blocking UI override in popup, modal & SecurityTab', () => {
+  const scannerSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/downloadScanner.ts'), 'utf8');
+  assert.ok(scannerSrc.includes("fs.openSync(filePath, 'r')"), 'Stabilization must use read-only probe');
+  assert.ok(!scannerSrc.includes("fs.openSync(filePath, 'r+')"), 'Stabilization must never open write handle r+ on downloads');
+  assert.ok(scannerSrc.includes("'download-scanner:allow'"), 'Must expose download-scanner:allow IPC');
+
+  const popupSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/notificationWindow.ts'), 'utf8');
+  assert.ok(popupSrc.includes('vanguard://allow') && popupSrc.includes('Continuer quand même'), 'Popup must offer Continuer quand même');
+
+  const modalSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/DownloadScanModal.tsx'), 'utf8');
+  assert.ok(modalSrc.includes('allowScannedFile') && modalSrc.includes('Installer / Continuer quand même'), 'Modal must offer Installer / Continuer quand même');
+
+  const secSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/SecurityTab.tsx'), 'utf8');
+  assert.ok(secSrc.includes('allowScannedFile') && secSrc.includes('Installer / Continuer quand même'), 'SecurityTab download zone must offer Installer / Continuer quand même');
+});
+
+await runTest('26. Website /test-sentinel serves binary Blobs and vercel.json excludes /downloads/ from HTML fallback', () => {
+  const vercelJson = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, '../../astral-website/vercel.json'), 'utf8'));
+  const rewriteSrc = vercelJson.rewrites?.[0]?.source || '';
+  assert.ok(rewriteSrc.includes('downloads/'), 'vercel.json SPA rewrite must exclude /downloads/ so static paths never return index.html');
+
+  const testPageSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../../astral-website/src/pages/TestSecurityPage.tsx'), 'utf8');
+  assert.ok(!testPageSrc.includes('href="/downloads/'), 'TestSecurityPage must not link to non-existent static /downloads HTML fallback');
+  assert.ok(testPageSrc.includes('URL.createObjectURL') && testPageSrc.includes('60_000'), 'Blob download URLs must remain alive for Chromium');
+  assert.ok(testPageSrc.includes('vanguard-test-heuristique.pdf.exe') && testPageSrc.includes('vanguard-eicar-test.com'), 'Must include non-HTML test downloads');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

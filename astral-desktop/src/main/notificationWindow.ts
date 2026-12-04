@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import { logger } from './logger.ts';
 import { loadPreferences } from './profile.ts';
-import { deleteSessionFile, quarantineSessionFile } from './scanSession.ts';
+import { deleteSessionFile, quarantineSessionFile, allowSessionFile } from './scanSession.ts';
 import { playNotificationTone, type NotificationToneKind } from '../shared/notificationSound.ts';
 
 type ThemeId = 'vanguard-dark' | 'cyber-cyan' | 'midnight-purple' | 'stealth-oled';
@@ -18,6 +18,13 @@ const SEVERITY_ACCENTS = { ok: '#68b894', warn: '#d6ad68', bad: '#df8585', info:
 let popupWin: BrowserWindow | null = null;
 let hideTimer: NodeJS.Timeout | null = null;
 let currentClickFocusCallback: (() => void) | null = null;
+let scanActionObserver: ((scanId: string, action: 'quarantined' | 'deleted' | 'allowed') => void) | null = null;
+
+export function setDownloadNotificationActionObserver(
+  cb: (scanId: string, action: 'quarantined' | 'deleted' | 'allowed') => void
+): void {
+  scanActionObserver = cb;
+}
 
 function getPopupPosition(width = 400, height = 150) {
   if (!screen || typeof screen.getPrimaryDisplay !== 'function') {
@@ -105,7 +112,9 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
         const u = new URL(url);
         const scanId = u.searchParams.get('scanId');
         if (scanId) {
-          deleteSessionFile(scanId, true).catch((e: any) => logger.warn('[DownloadScanner] Erreur deleteSessionFile:', e.message));
+          deleteSessionFile(scanId, true)
+            .then((r) => { if (r?.success) scanActionObserver?.(scanId, 'deleted'); })
+            .catch((e: any) => logger.warn('[DownloadScanner] Erreur deleteSessionFile:', e.message));
         } else {
           const targetPath = decodeURIComponent(u.searchParams.get('file') || '');
           if (targetPath && fs.existsSync(targetPath)) {
@@ -122,7 +131,9 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
         const u = new URL(url);
         const scanId = u.searchParams.get('scanId');
         if (scanId) {
-          quarantineSessionFile(scanId).catch((e: any) => logger.warn('[DownloadScanner] Erreur quarantineSessionFile:', e.message));
+          quarantineSessionFile(scanId)
+            .then((r) => { if (r?.success) scanActionObserver?.(scanId, 'quarantined'); })
+            .catch((e: any) => logger.warn('[DownloadScanner] Erreur quarantineSessionFile:', e.message));
         } else {
           const targetPath = decodeURIComponent(u.searchParams.get('file') || '');
           if (targetPath && fs.existsSync(targetPath)) {
@@ -133,6 +144,19 @@ export function createOrGetNotificationWindow(): BrowserWindow | null {
         }
       } catch (err: any) {
         logger.warn('[DownloadScanner] Erreur mise en quarantaine:', err.message);
+      }
+      if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
+    } else if (url.includes('vanguard://allow')) {
+      try {
+        const u = new URL(url);
+        const scanId = u.searchParams.get('scanId');
+        if (scanId) {
+          allowSessionFile(scanId)
+            .then((r) => { if (r?.success) scanActionObserver?.(scanId, 'allowed'); })
+            .catch((e: any) => logger.warn('[DownloadScanner] Erreur allowSessionFile:', e.message));
+        }
+      } catch (err: any) {
+        logger.warn('[DownloadScanner] Erreur autorisation fichier:', err.message);
       }
       if (popupWin && !popupWin.isDestroyed()) popupWin.hide();
     }
@@ -173,8 +197,8 @@ export function showAvastStyleDownloadScan({
 
   // If discreteMode is mini, use compact dimensions
   const isMini = discreteMode === 'mini';
-  const popupWidth = isMini ? 340 : 420;
-  const popupHeight = isMini ? 110 : ((isThreat || isSuspect) ? 200 : 160);
+  const popupWidth = isMini ? 350 : 450;
+  const popupHeight = isMini ? 132 : ((isThreat || isSuspect) ? 232 : 160);
 
   const win = createOrGetNotificationWindow();
   if (!win) return;
@@ -201,14 +225,14 @@ export function showAvastStyleDownloadScan({
 
   const statusTitle =
     isScanning ? 'Vérification du fichier…' :
-    isThreat ? 'Fichier dangereux bloqué' :
-    isSuspect ? 'Fichier à vérifier' :
+    isThreat ? 'Fichier dangereux détecté' :
+    isSuspect ? 'Fichier suspect détecté' :
     'Fichier sain';
 
   const statusDesc =
     isScanning ? 'Vanguard vérifie ce téléchargement avant son ouverture.' :
-    isThreat ? `Menace détectée : ${threatName || 'fichier malveillant'}` :
-    isSuspect ? `${threatName || 'Éditeur non vérifié ou comportement inhabituel'}` :
+    isThreat ? `${threatName || 'Fichier potentiellement malveillant'} — Voulez-vous l'isoler ou continuer quand même ?` :
+    isSuspect ? `${threatName || 'Éditeur non vérifié'} — Voulez-vous l'isoler ou continuer quand même ?` :
     'Aucun danger détecté dans ce téléchargement.';
 
   const logoUrl = getLogoDataUrl();
@@ -224,19 +248,28 @@ export function showAvastStyleDownloadScan({
 
   const deleteUrl = scanId ? `vanguard://delete?scanId=${encodeURIComponent(scanId)}` : `vanguard://delete?file=${encodeURIComponent(filePath)}`;
   const quarantineUrl = scanId ? `vanguard://quarantine?scanId=${encodeURIComponent(scanId)}` : `vanguard://quarantine?file=${encodeURIComponent(filePath)}`;
+  const allowUrl = scanId ? `vanguard://allow?scanId=${encodeURIComponent(scanId)}` : 'vanguard://close';
 
   const actionButtonsHtml = (isThreat || isSuspect) ? `
-    <div class="action-bar">
-      <button class="btn btn-danger" onclick="window.location.href='${deleteUrl}'">
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-        Supprimer
-      </button>
+    <div class="action-bar" id="action-bar-default">
       <button class="btn btn-warning" onclick="window.location.href='${quarantineUrl}'">
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         Quarantaine
       </button>
-      <button class="btn btn-ghost" onclick="window.location.href='vanguard://close'">
-        Ignorer
+      <button class="btn btn-danger" onclick="window.location.href='${deleteUrl}'">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+        Supprimer
+      </button>
+      <button class="btn btn-ghost" onclick="document.getElementById('action-bar-default').style.display='none';document.getElementById('action-bar-confirm').style.display='flex';">
+        Continuer quand même
+      </button>
+    </div>
+    <div class="action-bar" id="action-bar-confirm" style="display:none">
+      <button class="btn btn-allow" onclick="window.location.href='${allowUrl}'">
+        Confirmer : conserver &amp; autoriser
+      </button>
+      <button class="btn btn-ghost" onclick="document.getElementById('action-bar-confirm').style.display='none';document.getElementById('action-bar-default').style.display='flex';">
+        Retour
       </button>
     </div>
   ` : '';
@@ -400,6 +433,15 @@ export function showAvastStyleDownloadScan({
           }
           .btn-ghost:hover {
             background: rgba(255, 255, 255, 0.1);
+            color: #ffffff;
+          }
+          .btn-allow {
+            background: rgba(56, 189, 248, 0.16);
+            border-color: rgba(56, 189, 248, 0.45);
+            color: #bae6fd;
+          }
+          .btn-allow:hover {
+            background: rgba(56, 189, 248, 0.28);
             color: #ffffff;
           }
           .footer {

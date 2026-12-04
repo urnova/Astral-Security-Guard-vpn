@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import {
   ShieldCheck, ShieldAlert, AlertTriangle,
   FileCode, FileArchive, FileText, File,
-  Trash2, Lock, X, CheckCircle2
+  Trash2, Lock, X, CheckCircle2, ShieldOff, FolderOpen
 } from 'lucide-react';
 
 const api = (window as any).vanguard;
@@ -16,6 +16,7 @@ interface ScanData {
   status:          'scanning' | 'safe' | 'suspect' | 'threat' | 'threat_remediated_by_defender' | 'file_missing';
   threatName?:     string;
   isUnsigned?:     boolean;
+  userAllowed?:    boolean;
   scanDurationMs?: number;
 }
 
@@ -38,12 +39,14 @@ export default function DownloadScanModal() {
   const [scan, setScan]                 = useState<ScanData | null>(null);
   const [autoCloseProgress, setACP]     = useState(100);
   const [actionNotice, setActionNotice] = useState('');
+  const [confirmAllow, setConfirmAllow] = useState(false);
 
   useEffect(() => {
     if (!api?.on) return;
 
     const unsubStart = api.on('download-scanner:scan-start', (d: any) => {
       setActionNotice('');
+      setConfirmAllow(false);
       setACP(100);
       setScan({
         id: Date.now().toString(),
@@ -60,6 +63,8 @@ export default function DownloadScanModal() {
         setScan(null);
         return;
       }
+      setActionNotice('');
+      setConfirmAllow(false);
       setScan({
         id: d.id || Date.now().toString(),
         filePath:       d.filePath,
@@ -69,6 +74,7 @@ export default function DownloadScanModal() {
         status:         d.status,
         threatName:     d.threatName,
         isUnsigned:     d.isUnsigned,
+        userAllowed:    d.userAllowed,
         scanDurationMs: d.scanDurationMs,
       });
     });
@@ -79,10 +85,10 @@ export default function DownloadScanModal() {
     };
   }, []);
 
-  // Auto-dismiss after 3.5s when safe or already remediated by Defender
+  // Auto-dismiss after 3.5s when safe or 7.5s when Defender already remediated
   useEffect(() => {
     if (!scan || (scan.status !== 'safe' && scan.status !== 'threat_remediated_by_defender')) return;
-    const dur = 3500;
+    const dur = scan.status === 'threat_remediated_by_defender' ? 7500 : 3500;
     const step = 50;
     let elapsed = 0;
     const timer = setInterval(() => {
@@ -128,6 +134,22 @@ export default function DownloadScanModal() {
     }
   };
 
+  const handleAllowAnyway = async () => {
+    if (!api || !scan) return;
+    try {
+      const res = await api.allowScannedFile?.(scan.id);
+      if (res?.success) {
+        setConfirmAllow(false);
+        setActionNotice(res.message || 'Fichier conservé et autorisé par votre choix.');
+        setTimeout(() => setScan(null), 2400);
+      } else {
+        setActionNotice(res?.error || 'Autorisation impossible.');
+      }
+    } catch (err: any) {
+      setActionNotice(err.message);
+    }
+  };
+
   const statusConfig = {
     scanning: {
       icon:    <div className="spinner spinner-sm" />,
@@ -138,14 +160,14 @@ export default function DownloadScanModal() {
     },
     safe: {
       icon:    <ShieldCheck size={18} style={{ color: 'var(--ok)' }} />,
-      label:   'Aucune menace détectée',
+      label:   scan.userAllowed ? 'Autorisé par l’utilisateur' : 'Aucune menace détectée',
       color:   'var(--ok)',
       bg:      'rgba(104, 184, 148, 0.08)',
       border:  'rgba(104, 184, 148, 0.20)',
     },
     threat_remediated_by_defender: {
       icon:    <CheckCircle2 size={18} style={{ color: 'var(--ok)' }} />,
-      label:   'Menace neutralisée par Defender',
+      label:   'Intercepté par Windows Defender',
       color:   'var(--ok)',
       bg:      'rgba(104, 184, 148, 0.08)',
       border:  'rgba(104, 184, 148, 0.20)',
@@ -159,14 +181,14 @@ export default function DownloadScanModal() {
     },
     suspect: {
       icon:    <AlertTriangle size={18} style={{ color: 'var(--warn)' }} />,
-      label:   'Fichier suspect non signé',
+      label:   'Fichier suspect — Voulez-vous continuer ?',
       color:   'var(--warn)',
       bg:      'rgba(214, 173, 104, 0.08)',
       border:  'rgba(214, 173, 104, 0.20)',
     },
     threat: {
       icon:    <ShieldAlert size={18} style={{ color: 'var(--bad)' }} />,
-      label:   'Menace malware bloquée',
+      label:   'Fichier dangereux — Voulez-vous continuer ?',
       color:   'var(--bad)',
       bg:      'rgba(223, 133, 133, 0.08)',
       border:  'rgba(223, 133, 133, 0.20)',
@@ -301,22 +323,69 @@ export default function DownloadScanModal() {
 
           {/* Action buttons */}
           {(scan.status === 'threat' || scan.status === 'suspect') && !actionNotice && (
-            <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+            !confirmAllow ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    className="btn s"
+                    onClick={handleQuarantine}
+                    style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                  >
+                    <Lock size={12} />
+                    <span>Quarantaine</span>
+                  </button>
+                  <button
+                    className="btn danger"
+                    onClick={handleDelete}
+                    style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                  >
+                    <Trash2 size={12} />
+                    <span>Supprimer</span>
+                  </button>
+                </div>
+                <button
+                  className="btn btn-ghost"
+                  onClick={() => setConfirmAllow(true)}
+                  style={{ width: '100%', padding: '6px 10px', fontSize: 11, justifyContent: 'center' }}
+                >
+                  <ShieldOff size={12} />
+                  <span>Installer / Continuer quand même</span>
+                </button>
+              </div>
+            ) : (
+              <div style={{ padding: '8px 10px', borderRadius: 'var(--r-sm)', background: 'rgba(var(--a1r), 0.07)', border: '1px solid rgba(var(--a1r), 0.25)', display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+                <div style={{ fontSize: 11, color: 'var(--text)', lineHeight: 1.4 }}>
+                  Voulez-vous vraiment conserver et autoriser ce fichier malgré l’alerte ?
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    className="btn"
+                    onClick={handleAllowAnyway}
+                    style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                  >
+                    <span>Confirmer et conserver</span>
+                  </button>
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => setConfirmAllow(false)}
+                    style={{ padding: '6px 10px', fontSize: 11 }}
+                  >
+                    <span>Annuler</span>
+                  </button>
+                </div>
+              </div>
+            )
+          )}
+
+          {scan.status === 'threat_remediated_by_defender' && !actionNotice && (
+            <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
               <button
-                className="btn danger"
-                onClick={handleDelete}
-                style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
+                className="btn btn-ghost"
+                onClick={() => api?.openDefenderHistory?.()}
+                style={{ flex: 1, padding: '6px 10px', fontSize: 11, justifyContent: 'center' }}
               >
-                <Trash2 size={12} />
-                <span>Supprimer</span>
-              </button>
-              <button
-                className="btn s"
-                onClick={handleQuarantine}
-                style={{ flex: 1, padding: '6px 10px', fontSize: 11 }}
-              >
-                <Lock size={12} />
-                <span>Quarantaine</span>
+                <FolderOpen size={12} />
+                <span>Historique Windows Defender (Restaurer)</span>
               </button>
             </div>
           )}

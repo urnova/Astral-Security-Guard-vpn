@@ -11,6 +11,7 @@ const ALLOWED_EVENT_CHANNELS = new Set([
   'security:scan-complete',
   'download-scanner:scan-start',
   'download-scanner:scan-complete',
+  'download-scanner:history-updated',
   'admin:status',
   'network-event',
   'network:event',
@@ -281,6 +282,10 @@ const api = {
     ipcRenderer.invoke('download-scanner:delete', { scanId, confirmed }),
   quarantineScannedFile: (scanId: string) =>
     ipcRenderer.invoke('download-scanner:quarantine', { scanId }),
+  allowScannedFile: (scanId: string) =>
+    ipcRenderer.invoke('download-scanner:allow', { scanId }),
+  openDefenderHistory: () =>
+    ipcRenderer.invoke('download-scanner:open-defender-history'),
   openScannedFolder: (scanId: string) =>
     ipcRenderer.invoke('download-scanner:open-folder', { scanId }),
   getScannerHistory: () => ipcRenderer.invoke('download-scanner:get-history'),

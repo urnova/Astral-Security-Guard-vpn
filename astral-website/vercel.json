@@ -1,7 +1,7 @@
 {
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/((?!downloads/|assets/|api/|favicon\\.png|vanguard-logo\\.png).*)",
       "destination": "/index.html"
     }
   ],

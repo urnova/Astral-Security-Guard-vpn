@@ -24,6 +24,7 @@ export const TEMP_DOWNLOAD_EXTS = new Set([
   '.tmp',        // Windows / Navigateur Temp
   '.download',   // Générique
   '.partial',    // Générique
+  '.vanguard_quarantine', // Fichier déjà isolé par Vanguard
 ]);
 
 export const DEFAULT_IGNORED_EXTS = [
