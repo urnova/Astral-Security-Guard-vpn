@@ -48,7 +48,7 @@ export interface UpdaterState {
 }
 
 let updaterState: UpdaterState = {
-  currentVersion: app ? app.getVersion() : '0.1.8',
+  currentVersion: app ? app.getVersion() : '1.0.0',
   status: 'idle',
   updateInfo: null,
   progressPercent: 0,
@@ -325,7 +325,7 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
   if (onPrepareForQuit) {
     onPrepareForQuitCallback = onPrepareForQuit;
   }
-  updaterState.currentVersion = app ? app.getVersion() : '0.1.8';
+  updaterState.currentVersion = app ? app.getVersion() : '1.0.0';
 
   // Configure logger for autoUpdater
   autoUpdater.logger = {
@@ -347,8 +347,9 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
   autoUpdater.autoDownload = autoUpdateActive;
   autoUpdater.autoInstallOnAppQuit = true;
 
-  // Prerelease channel enabled by default for preview/beta releases
-  autoUpdater.allowPrerelease = prefs.previewChannel ?? true;
+  // Stable channel by default on >=1.0.0 stable builds; preview channel enabled on 0.x or if explicitly toggled
+  const isStableRelease = !updaterState.currentVersion.includes('-') && !updaterState.currentVersion.startsWith('0.');
+  autoUpdater.allowPrerelease = prefs.previewChannel ?? !isStableRelease;
   logger.info(`[AutoUpdater] Canal préversion (bêta) : ${autoUpdater.allowPrerelease ? 'ACTIVÉ' : 'DÉSACTIVÉ'}`);
   logger.info(`[AutoUpdater] Mises à jour automatiques : ${autoUpdateActive ? 'ACTIVÉES' : 'DÉSACTIVÉES'}`);
 

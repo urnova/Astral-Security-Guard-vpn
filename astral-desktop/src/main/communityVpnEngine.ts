@@ -506,25 +506,50 @@ export class CommunityVpnEngine {
     } catch {}
   }
 
+  private async fetchIpFromUrl(targetUrl: string, extractor: (body: string) => string | null): Promise<string | null> {
+    return new Promise((resolve) => {
+      const req = https.get(
+        targetUrl,
+        { timeout: 3500, family: 4, headers: { 'User-Agent': 'VanguardCore/1.0' } },
+        (res) => {
+          if (res.statusCode && (res.statusCode < 200 || res.statusCode >= 300)) {
+            res.resume();
+            return resolve(null);
+          }
+          let text = '';
+          res.on('data', (c) => (text += c));
+          res.on('end', () => {
+            const ip = extractor(text);
+            if (ip && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+              resolve(ip);
+            } else {
+              resolve(null);
+            }
+          });
+        }
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+    });
+  }
+
   /**
-   * Vérifie l'adresse IP publique actuelle via Cloudflare Trace
+   * Vérifie l'adresse IP publique IPv4 actuelle (Cloudflare Trace puis relais de secours IPv4)
    */
   public async getPublicIp(): Promise<string | null> {
     if (this.customIpFetcher) {
       return await this.customIpFetcher();
     }
-    return new Promise(async (resolve) => {
-      const req = https.get('https://speed.cloudflare.com/cdn-cgi/trace', { timeout: 4000 }, (res) => {
-        let text = '';
-        res.on('data', (c) => (text += c));
-        res.on('end', () => {
-          const match = text.match(/ip=([^\r\n]+)/);
-          resolve(match ? match[1].trim() : null);
-        });
-      });
-      req.on('error', () => resolve(null));
-      req.on('timeout', () => { req.destroy(); resolve(null); });
+    const traceIp = await this.fetchIpFromUrl('https://speed.cloudflare.com/cdn-cgi/trace', (text) => {
+      const m = text.match(/ip=([^\r\n]+)/);
+      return m ? m[1].trim() : null;
     });
+    if (traceIp) return traceIp;
+
+    const ipifyIp = await this.fetchIpFromUrl('https://api.ipify.org?format=text', (text) => text.trim());
+    if (ipifyIp) return ipifyIp;
+
+    return await this.fetchIpFromUrl('https://checkip.amazonaws.com/', (text) => text.trim());
   }
 
   /**
@@ -1481,6 +1506,8 @@ export class CommunityVpnEngine {
     this.currentIpv6Qualification = null;
     this.bytesReceived = null;
     this.bytesSent = null;
+    // Une fois le processus OpenVPN, les sockets et le profil temporaire libérés, aucune modification active ne bloque l'arrêt
+    this.pendingNetworkModifications = false;
   }
 
   /**
@@ -1505,10 +1532,15 @@ export class CommunityVpnEngine {
       this.connectionResolver = null;
     }
 
-    // 0bis. Si aucun tunnel n'a été ouvert et qu'aucune modification réseau n'est en attente
+    // 0bis. Si aucun processus ou socket tunnel n'est actuellement actif, la fermeture est immédiatement sûre
     const wasTunnelActive = Boolean(this.mgmtClient || this.activeProcess || this.activePid || this.connectionState === 'connected');
-    if (!this.hasHadVpnSession && !this.pendingNetworkModifications && !wasTunnelActive) {
-      logger.info('[VPN] Aucun tunnel ni session VPN préalable, aucune restauration nécessaire.');
+    if (!wasTunnelActive) {
+      if (this.hasHadVpnSession || this.pendingNetworkModifications) {
+        await this.cleanupResources();
+      }
+      this.hasHadVpnSession = false;
+      this.pendingNetworkModifications = false;
+      logger.info('[VPN] Aucun tunnel actif à fermer, fermeture autorisée.');
       this.connectionState = 'disconnected';
       this.statusMessage = 'Déconnecté.';
       this.lastRestorationStatus = 'aucune_restauration_requise';

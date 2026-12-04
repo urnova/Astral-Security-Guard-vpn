@@ -219,8 +219,16 @@ export class LifecycleOrchestrator {
       }
     }
 
+    const allOk = schedulerStopped && scannerStopped && vpnDisconnected && vaultClosed && gamingRestored;
+    if (!allOk && options.skipAppQuit) {
+      // Ne pas verrouiller indéfiniment isShutdownInProgress si une préparation annulable a échoué
+      this.isShutdownInProgress = false;
+      this.isShutdownDone = false;
+      this.isQuitting = false;
+    }
+
     return {
-      success: schedulerStopped && scannerStopped && vpnDisconnected && vaultClosed && gamingRestored,
+      success: allOk,
       schedulerStopped,
       scannerStopped,
       vpnDisconnected,

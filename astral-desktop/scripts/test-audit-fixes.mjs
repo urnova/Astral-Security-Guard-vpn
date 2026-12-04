@@ -533,6 +533,30 @@ await runTest('20. CommunityVpnEngine.normalizeRouteEntries maps PascalCase Powe
   assert.strictEqual(evalRes.physicalDefault0Preserved, true);
 });
 
+await runTest('21. CommunityVpnEngine.disconnect() permits clean updater shutdown when no tunnel process is active', async () => {
+  const { lifecycleOrchestrator } = await import('../src/main/lifecycle.ts');
+  lifecycleOrchestrator.resetForTesting();
+  communityVpnEngine.setSessionActiveForTesting(true, true);
+
+  const res = await communityVpnEngine.disconnect();
+  assert.strictEqual(res.stoppedGracefully, true, 'Must succeed when no live tunnel process remains');
+  assert.strictEqual(res.closurePermitted, true);
+
+  // Also ensure failed skippable shutdown resets re-entrancy guard for retries
+  lifecycleOrchestrator.registerHandlers({
+    disconnectVpn: async () => ({ stoppedGracefully: false, restorationStatus: 'restauration_non_confirmee', closurePermitted: false }),
+  });
+  const failShutdown = await lifecycleOrchestrator.gracefulShutdown({ skipAppQuit: true, forceExitTimeoutMs: 2000 });
+  assert.strictEqual(failShutdown.success, false);
+  assert.strictEqual(lifecycleOrchestrator.isShuttingDown(), false, 'Failed skippable shutdown must release lock for retry');
+  lifecycleOrchestrator.resetForTesting();
+});
+
+await runTest('22. AppTitlebar hides BÊTA PRÉ-RELEASE chip on stable releases (>=1.0.0)', () => {
+  const tbSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/AppTitlebar.tsx'), 'utf8');
+  assert.ok(tbSrc.includes("appVersion.includes('-') || appVersion.startsWith('0.')"), 'Titlebar must hide beta badge on stable versions');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
