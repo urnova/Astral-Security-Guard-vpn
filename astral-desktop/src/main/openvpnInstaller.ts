@@ -160,7 +160,7 @@ export class OpenVpnInstaller {
    * et le service interactif isolé VanguardOpenVPNService (-instance interactive _Vanguard),
    * indispensable sous OpenVPN 2.6 Windows pour disposer des privilèges SYSTEM sur Wintun.
    */
-  public async ensureVanguardTunnelRuntime(): Promise<VanguardTunnelRuntimeResult> {
+  public async ensureVanguardTunnelRuntime(opts?: { hasAdmin?: boolean }): Promise<VanguardTunnelRuntimeResult> {
     const configDir = this.getVanguardConfigDir();
     if (process.platform !== 'win32') {
       return { ready: false, adapterName: null, serviceRunning: false, configDir, details: 'Windows uniquement.' };
@@ -226,7 +226,20 @@ export class OpenVpnInstaller {
       } catch {}
     }
 
-    // 2. Enregistrer et démarrer le service interactif isolé VanguardOpenVPNService
+    // Avec les droits administrateur et l'adaptateur "Vanguard Core Wintun" créé, OpenVPN 2.6 ouvre Wintun directement en <100ms
+    if (opts?.hasAdmin && wintunAdapter) {
+      const details = `Adaptateur '${wintunAdapter.name}' (wintun) prêt en mode administrateur direct.`;
+      logger.info(`[VPN Runtime] ${details}`);
+      return {
+        ready: true,
+        adapterName: wintunAdapter.name,
+        serviceRunning: false,
+        configDir,
+        details,
+      };
+    }
+
+    // 2. Sinon (session standard), tenter d'enregistrer/démarrer le service interactif isolé OpenVPNServiceInteractive_Vanguard
     let serviceRunning = false;
     const servExe = path.join(binDir, 'openvpnserv.exe');
     if (fs.existsSync(servExe)) {
@@ -247,67 +260,12 @@ export class OpenVpnInstaller {
         }
       };
 
-      let regSynced = false;
-      try {
-        const rq = cp.spawnSync('reg.exe', ['query', 'HKLM\\SOFTWARE\\OpenVPN_Vanguard', '/v', 'exe_path'], {
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: 2000,
-        });
-        if (rq.status === 0 && (rq.stdout || '').toLowerCase().includes(openvpnExe.toLowerCase())) {
-          regSynced = true;
-        }
-      } catch {}
-
-      let status = checkQuery();
-      if (!status.installed || !status.running || !regSynced) {
-        const esc = (p: string) => p.replace(/'/g, "''");
-        const setupPs = `
-          $regPath = 'HKLM:\\SOFTWARE\\OpenVPN_Vanguard'
-          if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
-          $adminSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
-          $adminName = ($adminSid.Translate([System.Security.Principal.NTAccount]).Value -split '\\\\')[-1]
-          Set-ItemProperty -Path $regPath -Name 'exe_path' -Value '${esc(openvpnExe)}' -Force
-          Set-ItemProperty -Path $regPath -Name 'config_dir' -Value '${esc(configDir)}' -Force
-          Set-ItemProperty -Path $regPath -Name 'config_ext' -Value 'ovpn' -Force
-          Set-ItemProperty -Path $regPath -Name 'log_dir' -Value '${esc(logDir)}' -Force
-          Set-ItemProperty -Path $regPath -Name 'ovpn_admin_group' -Value $adminName -Force
-          $binVal = '"${esc(servExe)}" -instance interactive _Vanguard'
-          $svc = Get-Service -Name 'VanguardOpenVPNService' -ErrorAction SilentlyContinue
-          if (-not $svc) {
-            sc.exe create VanguardOpenVPNService binPath= $binVal start= demand DisplayName= "Vanguard Core VPN Service" | Out-Null
-          } else {
-            sc.exe config VanguardOpenVPNService binPath= $binVal | Out-Null
-          }
-          $svc = Get-Service -Name 'VanguardOpenVPNService' -ErrorAction SilentlyContinue
-          if ($svc -and $svc.Status -ne 'Running') {
-            Start-Service -Name 'VanguardOpenVPNService' -ErrorAction SilentlyContinue
-          }
-        `;
-        try {
-          cp.spawnSync(
-            'powershell.exe',
-            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', setupPs],
-            { windowsHide: true, encoding: 'utf8', timeout: 10000 }
-          );
-        } catch (e: any) {
-          logger.warn('[VPN Runtime] Erreur configuration VanguardOpenVPNService:', e?.message);
-        }
-
-        // Attendre brièvement que le service passe à RUNNING
-        for (let attempt = 0; attempt < 15; attempt++) {
-          status = checkQuery();
-          if (status.running) break;
-          await new Promise((r) => setTimeout(r, 200));
-        }
-      }
+      const status = checkQuery();
       serviceRunning = status.running;
     }
 
     const ready = Boolean(wintunAdapter) && serviceRunning;
-    const details = ready
-      ? `Adaptateur '${wintunAdapter!.name}' (wintun) et VanguardOpenVPNService actifs.`
-      : `Wintun: ${wintunAdapter ? wintunAdapter.name : 'absent'}, Service: ${serviceRunning ? 'actif' : 'arrêté'}.`;
+    const details = `Wintun: ${wintunAdapter ? wintunAdapter.name : 'absent'}, Service: ${serviceRunning ? 'actif' : 'inactif'}.`;
     logger.info(`[VPN Runtime] ${details}`);
     return {
       ready,

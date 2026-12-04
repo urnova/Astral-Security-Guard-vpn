@@ -118,7 +118,7 @@ export interface VpnSessionStatus {
   };
 }
 
-class CommunityVpnEngine {
+export class CommunityVpnEngine {
   private cacheFilePath: string;
   private cachedServers: CommunityServer[] = [];
   private lastCacheTime = 0;
@@ -150,6 +150,7 @@ class CommunityVpnEngine {
   private autoFallbackInTest = false;
   private connectionResolver: ((val: { success: boolean; message: string; error?: string; authFailed?: boolean; retryable?: boolean }) => void) | null = null;
   private activePid: number | null = null;
+  private activeAdapterName: string | null = null;
 
   // Crochets d'injection pour tests automatisés hors réseau
   private customSpawn: typeof cp.spawn | null = null;
@@ -538,8 +539,28 @@ class CommunityVpnEngine {
       await resolver.resolve4('cloudflare.com');
       return true;
     } catch {
-      return false;
+      try {
+        await dns.promises.lookup('cloudflare.com', { family: 4 });
+        return true;
+      } catch {
+        return false;
+      }
     }
+  }
+
+  /**
+   * Normalise les entrées brutes Get-NetRoute (PascalCase PowerShell -> camelCase RouteEntry)
+   */
+  public static normalizeRouteEntries(rawEntries: any[]): RouteEntry[] {
+    return rawEntries
+      .map((r: any) => ({
+        destinationPrefix: r?.destinationPrefix ?? r?.DestinationPrefix ?? '',
+        interfaceAlias: r?.interfaceAlias ?? r?.InterfaceAlias ?? '',
+        interfaceIndex: r?.interfaceIndex ?? r?.InterfaceIndex,
+        nextHop: r?.nextHop ?? r?.NextHop,
+        routeMetric: r?.routeMetric ?? r?.RouteMetric,
+      }))
+      .filter((r: RouteEntry) => Boolean(r.destinationPrefix));
   }
 
   /**
@@ -548,7 +569,7 @@ class CommunityVpnEngine {
   public async evaluateObservedRoutes(): Promise<RoutingEvaluation> {
     if (this.customRoutesFetcher) {
       const routes = await this.customRoutesFetcher();
-      return VpnRoutingEngine.evaluateTargetRouting(routes, { alias: 'VanguardTun0' });
+      return VpnRoutingEngine.evaluateTargetRouting(routes, { alias: this.activeAdapterName || 'Vanguard Core Wintun' });
     }
 
     try {
@@ -557,14 +578,19 @@ class CommunityVpnEngine {
           $_.DestinationPrefix -match '^(0\\.0\\.0\\.0/(0|1)|128\\.0\\.0\\.0/1)'
         } | Select-Object DestinationPrefix, InterfaceAlias, InterfaceIndex, NextHop, RouteMetric | ConvertTo-Json -Compress
       `;
-      const res = await runPowerShell(script, { asJson: true, timeout: 3000 });
+      const res = await runPowerShell(script, { asJson: true, timeout: 3500 });
       let routes: RouteEntry[] = [];
       if (res.success && res.data) {
-        routes = Array.isArray(res.data) ? res.data : [res.data];
+        const rawArr = Array.isArray(res.data) ? res.data : [res.data];
+        routes = CommunityVpnEngine.normalizeRouteEntries(rawArr);
       }
-      return VpnRoutingEngine.evaluateTargetRouting(routes, { alias: 'VanguardTun0' });
+      const detectedVanguardAlias =
+        this.activeAdapterName ||
+        routes.find((r) => /vanguard|wintun|tap|tun/i.test(r.interfaceAlias || ''))?.interfaceAlias ||
+        'Vanguard Core Wintun';
+      return VpnRoutingEngine.evaluateTargetRouting(routes, { alias: detectedVanguardAlias });
     } catch {
-      return VpnRoutingEngine.evaluateTargetRouting(null, { alias: 'VanguardTun0' });
+      return VpnRoutingEngine.evaluateTargetRouting(null, { alias: this.activeAdapterName || 'Vanguard Core Wintun' });
     }
   }
 
@@ -909,8 +935,9 @@ class CommunityVpnEngine {
 
     const useManagedBinary = openVpnInstaller.isManagedVanguardBinary(openVpnBin) && !this.customSpawn && !this.customInteractiveClient;
     const vanguardRuntime = useManagedBinary
-      ? await openVpnInstaller.ensureVanguardTunnelRuntime()
+      ? await openVpnInstaller.ensureVanguardTunnelRuntime({ hasAdmin: process.platform === 'win32' ? isAdmin(true) : false })
       : null;
+    this.activeAdapterName = vanguardRuntime?.adapterName || null;
     if (this.currentAttemptId !== attemptId) return { success: false, message: 'Tentative annulée.' };
 
     // Initialisation du client de gestion local
@@ -1202,15 +1229,39 @@ class CommunityVpnEngine {
 
               // Transition 3 : Vérification formelle du tunnel (IP, DNS, Routage et IPv6 réels)
               this.connectionState = 'verifying_tunnel';
-              this.statusMessage = 'Tunnel établi. Qualification des routes, de l\'IP publique, du DNS et d\'IPv6…';
+              this.statusMessage = 'Tunnel établi. Vérification de l\'IP, du DNS et du routage…';
               if (onStateChange) onStateChange(this.getStatus());
 
-              const newIp = await this.getPublicIp();
+              // Laisser à Windows ~1s pour stabiliser l'adaptateur Wintun, les routes /1 et le résolveur DNS
+              if (!this.customIpFetcher && !this.customDnsTester) {
+                await new Promise((r) => setTimeout(r, 1000));
+                if (this.currentAttemptId !== attemptId) return;
+              }
+
+              let newIp = await this.getPublicIp();
+              if (!this.customIpFetcher && (!newIp || (this.publicIpBefore && newIp === this.publicIpBefore))) {
+                for (let retry = 0; retry < 2; retry++) {
+                  await new Promise((r) => setTimeout(r, 800));
+                  if (this.currentAttemptId !== attemptId) return;
+                  const probe = await this.getPublicIp();
+                  if (probe && probe !== this.publicIpBefore) {
+                    newIp = probe;
+                    break;
+                  }
+                  if (probe && !newIp) newIp = probe;
+                }
+              }
               if (this.currentAttemptId !== attemptId) return;
               this.publicIpAfter = newIp;
               this.publicIpVerified = newIp !== null && (this.publicIpBefore === null || newIp !== this.publicIpBefore);
 
-              this.dnsVerified = await this.testDnsResolution();
+              let dnsOk = await this.testDnsResolution();
+              if (!dnsOk && !this.customDnsTester) {
+                await new Promise((r) => setTimeout(r, 700));
+                if (this.currentAttemptId !== attemptId) return;
+                dnsOk = await this.testDnsResolution();
+              }
+              this.dnsVerified = dnsOk;
               if (this.currentAttemptId !== attemptId) return;
 
               // Évaluation du routage effectif (support direct de redirect-gateway def1 et /1 pairs)
@@ -1275,7 +1326,7 @@ class CommunityVpnEngine {
               logger.info(`[VPN LOG] ${trimmed}`);
             }
           }
-          if (rawLog.includes('Initialization Sequence Completed') && this.connectionState !== 'connected' && this.connectionState !== 'verifying_tunnel') {
+          if (!this.mgmtClient && rawLog.includes('Initialization Sequence Completed') && this.connectionState !== 'connected' && this.connectionState !== 'verifying_tunnel') {
             clearTimeout(connectionTimeout);
             this.connectionState = 'connected';
             this.connectedSince = Date.now();
@@ -1319,9 +1370,11 @@ class CommunityVpnEngine {
           });
         };
 
-        this.mgmtClient?.on('log', (msg: string) => {
-          handleOpenVpnLogChunk(msg);
-        });
+        if (!this.activeProcess) {
+          this.mgmtClient?.on('log', (msg: string) => {
+            handleOpenVpnLogChunk(msg);
+          });
+        }
 
         // Détection de secours sur le flux stdout (si processus enfant direct disponible)
         if (this.activeProcess) {
@@ -1419,6 +1472,7 @@ class CommunityVpnEngine {
     }
 
     this.activeServer = null;
+    this.activeAdapterName = null;
     this.connectedSince = null;
     this.publicIpAfter = null;
     this.publicIpVerified = false;

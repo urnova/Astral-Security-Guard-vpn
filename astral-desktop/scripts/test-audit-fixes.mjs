@@ -520,6 +520,19 @@ await runTest('19. VpnTab uses flat country cards and runtime provisions Vanguar
   assert.ok(nsh.includes('VanguardOpenVPNService') && nsh.includes('Vanguard Core Wintun'), 'Uninstaller must clean up dedicated service and adapter on full uninstall');
 });
 
+await runTest('20. CommunityVpnEngine.normalizeRouteEntries maps PascalCase PowerShell fields for Wintun def1 routing', async () => {
+  const { CommunityVpnEngine } = await import('../src/main/communityVpnEngine.ts');
+  const normalized = CommunityVpnEngine.normalizeRouteEntries([
+    { DestinationPrefix: '0.0.0.0/1', InterfaceAlias: 'Vanguard Core Wintun', InterfaceIndex: 33, NextHop: '10.211.1.38', RouteMetric: 0 },
+    { DestinationPrefix: '128.0.0.0/1', InterfaceAlias: 'Vanguard Core Wintun', InterfaceIndex: 33, NextHop: '10.211.1.38', RouteMetric: 0 },
+    { DestinationPrefix: '0.0.0.0/0', InterfaceAlias: 'Ethernet', InterfaceIndex: 9, NextHop: '192.168.1.254', RouteMetric: 0 },
+  ]);
+  const evalRes = VpnRoutingEngine.evaluateTargetRouting(normalized, { alias: 'Vanguard Core Wintun' });
+  assert.strictEqual(evalRes.pattern, 'def1_pair');
+  assert.strictEqual(evalRes.isCovered, true);
+  assert.strictEqual(evalRes.physicalDefault0Preserved, true);
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
