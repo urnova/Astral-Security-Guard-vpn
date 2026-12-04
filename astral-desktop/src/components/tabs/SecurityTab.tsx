@@ -1014,7 +1014,7 @@ export default function SecurityTab() {
                   </button>
                   <button
                     className="btn btn-ghost btn-xs"
-                    onClick={() => api?.openExternal?.('https://astral-security-guard-vpn.vercel.app/test-sentinel')}
+                    onClick={() => api?.openExternal?.('https://vanguardcore.astraltechnologie.fr/test-sentinel')}
                   >
                     <ExternalLink size={12} /> Test navigateur
                   </button>

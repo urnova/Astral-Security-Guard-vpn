@@ -557,6 +557,12 @@ await runTest('22. AppTitlebar hides BÊTA PRÉ-RELEASE chip on stable releases 
   assert.ok(tbSrc.includes("appVersion.includes('-') || appVersion.startsWith('0.')"), 'Titlebar must hide beta badge on stable versions');
 });
 
+await runTest('23. SecurityTab Test navigateur opens https://vanguardcore.astraltechnologie.fr/test-sentinel', () => {
+  const secSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/SecurityTab.tsx'), 'utf8');
+  assert.ok(secSrc.includes('https://vanguardcore.astraltechnologie.fr/test-sentinel'));
+  assert.ok(!secSrc.includes('astral-security-guard-vpn.vercel.app'));
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
