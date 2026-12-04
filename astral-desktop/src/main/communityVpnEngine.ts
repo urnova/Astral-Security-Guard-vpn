@@ -34,7 +34,7 @@ import type {
   ManagementStateEvent,
   ManagementBytecountEvent,
 } from './openvpnManagement.ts';
-import { openvpnInteractiveClient, OpenVpnInteractiveClient } from './openvpnInteractiveClient.ts';
+import { openvpnInteractiveClient, vanguardInteractiveClient, OpenVpnInteractiveClient } from './openvpnInteractiveClient.ts';
 
 export type VpnConnectionState =
   | 'disconnected'
@@ -682,7 +682,36 @@ class CommunityVpnEngine {
   }
 
   /**
-   * Connexion sécurisée à un relais communautaire avec basculement automatique en cas de relais saturé (AUTH_FAILED)
+   * Classe les relais d'un même pays par stabilité et performance attendue
+   * (relais actifs non saturés en priorité, faible latence, bon débit et disponibilité)
+   */
+  public rankCountryRelays(servers: CommunityServer[]): CommunityServer[] {
+    return [...servers].sort((a, b) => {
+      const tier = (s: CommunityServer) => {
+        if (s.sessions > 0 && s.sessions < 120) return 0;
+        if (s.sessions >= 120 && s.sessions < 200) return 1;
+        return 2; // 0 session (souvent injoignable) ou très saturé (>= 200)
+      };
+      const ta = tier(a);
+      const tb = tier(b);
+      if (ta !== tb) return ta - tb;
+
+      const scoreA =
+        Math.min(300, a.speedMbps || 0) * 0.6 -
+        Math.min(300, a.pingMs || 150) * 1.1 -
+        Math.min(200, a.sessions || 0) * 0.35 +
+        Math.min(48, a.uptimeHours || 0) * 0.25;
+      const scoreB =
+        Math.min(300, b.speedMbps || 0) * 0.6 -
+        Math.min(300, b.pingMs || 150) * 1.1 -
+        Math.min(200, b.sessions || 0) * 0.35 +
+        Math.min(48, b.uptimeHours || 0) * 0.25;
+      return scoreB - scoreA;
+    });
+  }
+
+  /**
+   * Connexion sécurisée par pays ou relais avec sélection automatique du meilleur serveur et basculement transparent
    */
   public async connect(
     serverId: string,
@@ -701,13 +730,13 @@ class CommunityVpnEngine {
     }
 
     const rawId = typeof serverId === 'string' ? serverId.trim() : '';
-    if (!rawId || /[\s/\\;"'`]|^-/.test(rawId)) {
+    if (!rawId || /[\s/\\;"'`]|^-/.test(rawId.replace(/^country:/i, ''))) {
       this.connectionState = 'error';
-      this.statusMessage = 'Identifiant de relais introuvable.';
+      this.statusMessage = 'Identifiant de pays ou de relais introuvable.';
       if (onStateChange) onStateChange(this.getStatus());
       return {
         success: false,
-        message: 'Relais introuvable : identifiant invalide.',
+        message: 'Destination introuvable : identifiant invalide.',
       };
     }
 
@@ -737,25 +766,34 @@ class CommunityVpnEngine {
     }
 
     const cleanId = rawId;
-    let server = this.cachedServers.find(
-      (s) =>
-        s.id === cleanId ||
-        s.ip === cleanId ||
-        (cleanId && s.ip && cleanId.includes(s.ip)) ||
-        (cleanId && s.hostname && cleanId.includes(s.hostname))
-    );
+    const isCountryRequest = /^country:/i.test(cleanId);
+    const countryQuery = isCountryRequest ? cleanId.slice(8).trim().toLowerCase() : cleanId.toLowerCase();
 
+    let server: CommunityServer | undefined = undefined;
+    if (!isCountryRequest) {
+      server = this.cachedServers.find(
+        (s) =>
+          s.id === cleanId ||
+          s.ip === cleanId ||
+          (cleanId && s.ip && cleanId.includes(s.ip)) ||
+          (cleanId && s.hostname && cleanId.includes(s.hostname))
+      );
+    }
+
+    let countryMatches: CommunityServer[] = [];
     if (!server && this.cachedServers.length > 0) {
-      const lower = cleanId.toLowerCase();
-      server =
-        this.cachedServers.find(
-          (s) =>
-            (s.country && lower.includes(s.country.toLowerCase())) ||
-            (s.countryCode && lower.includes(s.countryCode.toLowerCase()))
-        ) || this.cachedServers[0];
+      countryMatches = this.cachedServers.filter(
+        (s) =>
+          (s.countryCode && s.countryCode.toLowerCase() === countryQuery) ||
+          (s.country && s.country.toLowerCase() === countryQuery) ||
+          (s.country && countryQuery.includes(s.country.toLowerCase())) ||
+          (s.countryCode && countryQuery.includes(s.countryCode.toLowerCase()))
+      );
+      const rankedCountry = this.rankCountryRelays(countryMatches.length > 0 ? countryMatches : this.cachedServers);
+      server = rankedCountry[0];
 
       if (server) {
-        logger.info(`[VPN] Serveur demandé [${cleanId}] résolu vers le relais actif disponible [${server.country} - ${server.ip}]`);
+        logger.info(`[VPN] Pays demandé [${cleanId}] : meilleur relais auto-sélectionné [${server.country} - ${server.ip}, ${server.pingMs} ms, ${server.speedMbps} Mbps, ${server.sessions} actifs]`);
       }
     }
 
@@ -771,25 +809,15 @@ class CommunityVpnEngine {
 
     const candidates: CommunityServer[] = [server];
     if (allowFallback) {
-      const sameCountryAlternates = this.cachedServers
-        .filter(
+      const sameCountryAlternates = this.rankCountryRelays(
+        this.cachedServers.filter(
           (s) =>
             s.id !== server!.id &&
             s.ip !== server!.ip &&
             ((s.countryCode && server!.countryCode && s.countryCode === server!.countryCode) ||
               (s.country && server!.country && s.country === server!.country))
         )
-        .sort((a, b) => {
-          // Privilégier les relais actifs (sessions > 0) et non saturés (< 140), puis charge & ping
-          const aEmpty = a.sessions <= 0 ? 1 : 0;
-          const bEmpty = b.sessions <= 0 ? 1 : 0;
-          if (aEmpty !== bEmpty) return aEmpty - bEmpty;
-          const aSat = a.sessions >= 140 ? 1 : 0;
-          const bSat = b.sessions >= 140 ? 1 : 0;
-          if (aSat !== bSat) return aSat - bSat;
-          return (a.sessions - b.sessions) || ((a.pingMs || 999) - (b.pingMs || 999));
-        })
-        .slice(0, 3);
+      ).slice(0, 5);
       candidates.push(...sameCountryAlternates);
     }
 
@@ -807,8 +835,8 @@ class CommunityVpnEngine {
         this.connectionState = 'preparing';
         this.activeServer = candidate;
         this.statusMessage = lastRes.authFailed
-          ? `Relais ${candidates[idx - 1].ip} saturé — essai automatique de ${candidate.ip} (${candidate.country})…`
-          : `Relais ${candidates[idx - 1].ip} ne répond pas — essai automatique de ${candidate.ip} (${candidate.country})…`;
+          ? `Relais ${candidates[idx - 1].ip} saturé — basculement vers un autre relais (${candidate.country})…`
+          : `Relais ${candidates[idx - 1].ip} indisponible — basculement automatique (${candidate.country})…`;
         if (onStateChange) onStateChange(this.getStatus());
       }
 
@@ -879,6 +907,12 @@ class CommunityVpnEngine {
     this.publicIpBefore = await this.getPublicIp();
     if (this.currentAttemptId !== attemptId) return { success: false, message: 'Tentative annulée.' };
 
+    const useManagedBinary = openVpnInstaller.isManagedVanguardBinary(openVpnBin) && !this.customSpawn && !this.customInteractiveClient;
+    const vanguardRuntime = useManagedBinary
+      ? await openVpnInstaller.ensureVanguardTunnelRuntime()
+      : null;
+    if (this.currentAttemptId !== attemptId) return { success: false, message: 'Tentative annulée.' };
+
     // Initialisation du client de gestion local
     this.mgmtClient = new OpenVpnManagementClient();
     let mgmtPrep: { port: number; passwordPath?: string; stdinPayload?: string; args: string[] };
@@ -891,9 +925,12 @@ class CommunityVpnEngine {
       return { success: false, message: err.message };
     }
 
-    // Écriture du fichier de configuration assaini dans le dossier temporaire avec attemptId
-    const tempDir = os.tmpdir();
-    this.activeTempConfigPath = path.join(tempDir, `vanguard_vpn_${attemptId}_${Date.now()}.ovpn`);
+    // Écriture du fichier de configuration assaini (dans config_dir si service interactif Vanguard utilisé)
+    const configDir = vanguardRuntime?.serviceRunning && vanguardRuntime.configDir
+      ? vanguardRuntime.configDir
+      : os.tmpdir();
+    try { fs.mkdirSync(configDir, { recursive: true }); } catch {}
+    this.activeTempConfigPath = path.join(configDir, `vanguard_vpn_${attemptId}_${Date.now()}.ovpn`);
     fs.writeFileSync(this.activeTempConfigPath, parsed.sanitizedConfig, 'utf8');
 
     // Si ce serveur est un profil importé, injecter les credentials comme stdinPayload
@@ -908,10 +945,15 @@ class CommunityVpnEngine {
       let resolved = false;
       let authFailed = false;
       let wintunBusy = false;
+      let pidWatchTimer: ReturnType<typeof setInterval> | null = null;
 
       const safeResolve = (val: { success: boolean; message: string; error?: string; authFailed?: boolean; retryable?: boolean }) => {
         if (!resolved) {
           resolved = true;
+          if (pidWatchTimer) {
+            clearInterval(pidWatchTimer);
+            pidWatchTimer = null;
+          }
           this.connectionResolver = null;
           resolve(val);
         }
@@ -939,7 +981,7 @@ class CommunityVpnEngine {
       try {
         // Transition 2 : Lancement du processus
         this.connectionState = 'connecting';
-        this.statusMessage = `Lancement du processus OpenVPN vers ${server.ip}...`;
+        this.statusMessage = `Connexion au relais ${server.ip} (${server.country})…`;
         if (onStateChange) onStateChange(this.getStatus());
 
         logger.info(`[VPN] Lancement OpenVPN CLI pour ${server.ip} (Attempt #${attemptId}, Port ${mgmtPrep.port})...`);
@@ -974,8 +1016,42 @@ class CommunityVpnEngine {
             }
             await this.cleanupResources();
           });
-        } else if (openVpnInstaller.isManagedVanguardBinary(openVpnBin) && !this.customInteractiveClient) {
-          // Moteur intégré Vanguard Core (exécution autonome sans service externe)
+        } else if (useManagedBinary && vanguardRuntime?.serviceRunning) {
+          // Parcours privilégié via VanguardOpenVPNService (LocalSystem requis par Wintun sous OpenVPN 2.6)
+          vanguardInteractiveClient.resetCancellation();
+          const quoteArg = (a: string) => (/[\s"]/g.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+          const devNodePart = vanguardRuntime.adapterName ? ` --dev-node "${vanguardRuntime.adapterName}"` : '';
+          const mgmtArgsQuoted = mgmtPrep.args.map(quoteArg).join(' ');
+          const optionsStr = `--config "${this.activeTempConfigPath}" --windows-driver wintun${devNodePart} ${mgmtArgsQuoted} --verb 3`;
+
+          const launchRes = await vanguardInteractiveClient.startProcess({
+            directory: path.dirname(this.activeTempConfigPath!),
+            options: optionsStr,
+            stdInput: mgmtPrep.stdinPayload || '',
+            timeoutMs: 8000,
+          });
+
+          if (this.currentAttemptId !== attemptId) {
+            if (launchRes.success && launchRes.pid) {
+              try { process.kill(launchRes.pid, 'SIGTERM'); } catch {}
+            }
+            return;
+          }
+
+          if (!launchRes.success) {
+            clearTimeout(connectionTimeout);
+            await this.cleanupResources();
+            this.connectionState = 'error';
+            const friendlyMsg = launchRes.errorMessage || 'Échec du démarrage du service tunnel Vanguard VPN.';
+            this.statusMessage = friendlyMsg;
+            if (onStateChange) onStateChange(this.getStatus());
+            return safeResolve({ success: false, message: friendlyMsg });
+          }
+
+          this.activePid = launchRes.pid ?? null;
+          logger.info(`[VPN Vanguard Service] openvpn.exe démarré avec privilèges SYSTEM/Wintun (PID: ${this.activePid}, adaptateur: ${vanguardRuntime.adapterName || 'auto'})`);
+        } else if (useManagedBinary) {
+          // Moteur intégré Vanguard Core sans service actif (repli direct administrateur)
           if (process.platform === 'win32' && !isAdmin(true)) {
             clearTimeout(connectionTimeout);
             await this.cleanupResources();
@@ -987,7 +1063,16 @@ class CommunityVpnEngine {
           }
 
           const hasStdinPayload = Boolean(mgmtPrep.stdinPayload);
-          const args = ['--config', this.activeTempConfigPath!, '--windows-driver', 'wintun', ...mgmtPrep.args, '--verb', '3'];
+          const args = [
+            '--config',
+            this.activeTempConfigPath!,
+            '--windows-driver',
+            'wintun',
+            ...(vanguardRuntime?.adapterName ? ['--dev-node', vanguardRuntime.adapterName] : []),
+            ...mgmtPrep.args,
+            '--verb',
+            '3',
+          ];
           this.activeProcess = cp.spawn(openVpnBin, args, {
             cwd: path.dirname(openVpnBin),
             windowsHide: true,
@@ -1012,10 +1097,11 @@ class CommunityVpnEngine {
             safeResolve({ success: false, message: `Erreur moteur VPN : ${procErr.message}` });
           });
 
-          logger.info(`[VPN Vanguard] Moteur interne démarré (${openVpnBin})`);
+          logger.info(`[VPN Vanguard] Moteur interne démarré en mode direct (${openVpnBin})`);
         } else {
           // Parcours officiel via le Service Interactif OpenVPN (iservice)
           const interactiveClient = this.customInteractiveClient || openvpnInteractiveClient;
+          interactiveClient.resetCancellation();
           const optionsStr = `--config "${this.activeTempConfigPath}" ${mgmtPrep.args.join(' ')} --verb 3`;
 
           const launchRes = await interactiveClient.startProcess({
@@ -1173,32 +1259,74 @@ class CommunityVpnEngine {
           }
         });
 
+        // Détection unifiée des logs OpenVPN (via stdout direct ou flux >LOG du canal de gestion)
+        const handleOpenVpnLogChunk = async (rawLog: string) => {
+          if (this.currentAttemptId !== attemptId) return;
+          if (/AUTH_FAILED/i.test(rawLog)) {
+            authFailed = true;
+          }
+          if (/All wintun adapters on this system are currently in use or disabled/i.test(rawLog)) {
+            wintunBusy = true;
+          }
+          for (const line of rawLog.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            if (/Options error|TLS Error|TLS key negotiation|AUTH_FAILED|Exiting due to fatal error|Opening .* adapter|Wintun.*opened|wintun|MANAGEMENT: CMD|Need hold release|PUSH: Received|Initialization Sequence|ROUTE_GATEWAY|RESOLVE: Cannot|Connection refused|reset, restarting|All wintun adapters|Wintun requires SYSTEM/i.test(trimmed)) {
+              logger.info(`[VPN LOG] ${trimmed}`);
+            }
+          }
+          if (rawLog.includes('Initialization Sequence Completed') && this.connectionState !== 'connected' && this.connectionState !== 'verifying_tunnel') {
+            clearTimeout(connectionTimeout);
+            this.connectionState = 'connected';
+            this.connectedSince = Date.now();
+            this.statusMessage = `Connecté au serveur [${server.country}].`;
+            if (onStateChange) onStateChange(this.getStatus());
+            safeResolve({ success: true, message: `Connecté au serveur [${server.country}].` });
+          }
+        };
+
+        const handleUnexpectedExit = async (code: number | null) => {
+          if (this.currentAttemptId !== attemptId) return;
+          clearTimeout(connectionTimeout);
+          if (pidWatchTimer) {
+            clearInterval(pidWatchTimer);
+            pidWatchTimer = null;
+          }
+          logger.info(`[VPN] Processus OpenVPN terminé avec code ${code} (Attempt #${attemptId})`);
+          const wasConnected = this.connectionState === 'connected';
+          const wasInProgress = inProgressStates.includes(this.connectionState);
+          await this.cleanupResources();
+
+          if (wasConnected || (wasInProgress && !resolved)) {
+            this.connectionState = 'error';
+            this.statusMessage = wintunBusy
+              ? 'Le pilote réseau Wintun est occupé ou indisponible.'
+              : authFailed
+                ? `Relais ${server.ip} saturé ou accès refusé par le serveur public.`
+                : `Liaison interrompue inopinément (OpenVPN code ${code ?? 'exit'}).`;
+            if (onStateChange) onStateChange(this.getStatus());
+          }
+
+          safeResolve({
+            success: false,
+            message: wintunBusy
+              ? 'L\'adaptateur réseau Wintun est occupé ou désactivé. Fermez tout autre VPN actif puis réessayez.'
+              : authFailed
+                ? `Authentification refusée par le relais ${server.ip} (serveur saturé).`
+                : `Échec de session OpenVPN (code de sortie ${code ?? 'exit'}).`,
+            authFailed,
+            retryable: !wintunBusy && !wasConnected && !resolved,
+          });
+        };
+
+        this.mgmtClient?.on('log', (msg: string) => {
+          handleOpenVpnLogChunk(msg);
+        });
+
         // Détection de secours sur le flux stdout (si processus enfant direct disponible)
         if (this.activeProcess) {
-          this.activeProcess.stdout?.on('data', async (chunk: Buffer) => {
-            if (this.currentAttemptId !== attemptId) return;
-            const log = chunk.toString('utf8');
-            if (/AUTH_FAILED/i.test(log)) {
-              authFailed = true;
-            }
-            if (/All wintun adapters on this system are currently in use or disabled/i.test(log)) {
-              wintunBusy = true;
-            }
-            for (const line of log.split(/\r?\n/)) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
-              if (/Options error|TLS Error|TLS key negotiation|AUTH_FAILED|Exiting due to fatal error|Opening .* adapter|wintun|MANAGEMENT: CMD|Need hold release|PUSH: Received|Initialization Sequence|ROUTE_GATEWAY|RESOLVE: Cannot|Connection refused|reset, restarting|All wintun adapters/i.test(trimmed)) {
-                logger.info(`[VPN STDOUT] ${trimmed}`);
-              }
-            }
-            if (log.includes('Initialization Sequence Completed') && this.connectionState !== 'connected' && this.connectionState !== 'verifying_tunnel') {
-              clearTimeout(connectionTimeout);
-              this.connectionState = 'connected';
-              this.connectedSince = Date.now();
-              this.statusMessage = `Connecté au serveur [${server.country}].`;
-              if (onStateChange) onStateChange(this.getStatus());
-              safeResolve({ success: true, message: `Connecté au serveur [${server.country}].` });
-            }
+          this.activeProcess.stdout?.on('data', (chunk: Buffer) => {
+            handleOpenVpnLogChunk(chunk.toString('utf8'));
           });
 
           this.activeProcess.stderr?.on('data', (errChunk: Buffer) => {
@@ -1206,35 +1334,29 @@ class CommunityVpnEngine {
             logger.warn(`[VPN STDERR] ${errChunk.toString('utf8')}`);
           });
 
-          this.activeProcess.on('exit', async (code) => {
-            if (this.currentAttemptId !== attemptId) return;
-            clearTimeout(connectionTimeout);
-            logger.info(`[VPN] Processus OpenVPN terminé avec code ${code} (Attempt #${attemptId})`);
-            const wasConnected = this.connectionState === 'connected';
-            const wasInProgress = inProgressStates.includes(this.connectionState);
-            await this.cleanupResources();
-
-            if (wasConnected || (wasInProgress && !resolved)) {
-              this.connectionState = 'error';
-              this.statusMessage = wintunBusy
-                ? 'Le pilote réseau Wintun est occupé par un autre tunnel actif.'
-                : authFailed
-                  ? `Relais ${server.ip} saturé ou accès refusé par le serveur public.`
-                  : `Liaison interrompue inopinément (OpenVPN code ${code}).`;
-              if (onStateChange) onStateChange(this.getStatus());
+          this.activeProcess.on('exit', handleUnexpectedExit);
+        } else if (this.activePid) {
+          // Surveillance du PID lancé par le service interactif
+          const watchedPid = this.activePid;
+          pidWatchTimer = setInterval(() => {
+            if (this.currentAttemptId !== attemptId || this.activePid !== watchedPid) {
+              if (pidWatchTimer) {
+                clearInterval(pidWatchTimer);
+                pidWatchTimer = null;
+              }
+              return;
             }
-
-            safeResolve({
-              success: false,
-              message: wintunBusy
-                ? 'L\'adaptateur réseau Wintun est occupé ou désactivé. Fermez tout autre VPN actif puis réessayez.'
-                : authFailed
-                  ? `Authentification refusée par le relais ${server.ip} (serveur saturé).`
-                  : `Échec de session OpenVPN (code de sortie ${code}).`,
-              authFailed,
-              retryable: !wintunBusy && !wasConnected && !resolved,
-            });
-          });
+            let alive = false;
+            try {
+              process.kill(watchedPid, 0);
+              alive = true;
+            } catch {
+              alive = false;
+            }
+            if (!alive) {
+              handleUnexpectedExit(authFailed ? 0 : 1);
+            }
+          }, 350);
         }
       } catch (err: any) {
         if (this.currentAttemptId !== attemptId) return;
@@ -1253,6 +1375,7 @@ class CommunityVpnEngine {
    */
   private async cleanupResources(): Promise<void> {
     const proc = this.activeProcess;
+    const pid = this.activePid;
     if (this.mgmtClient) {
       const client = this.mgmtClient;
       this.mgmtClient = null;
@@ -1263,6 +1386,8 @@ class CommunityVpnEngine {
       // Laisser à OpenVPN un court délai pour fermer Wintun et restaurer les routes proprement
       if (signalSent && proc && proc.exitCode === null && proc.signalCode === null) {
         await this.waitForProcessExit(proc, 1200);
+      } else if (signalSent && pid) {
+        await this.waitForPidExit(pid, 1200);
       }
       try {
         client.disconnect();
@@ -1270,6 +1395,7 @@ class CommunityVpnEngine {
     }
 
     (this.customInteractiveClient || openvpnInteractiveClient).cancel();
+    vanguardInteractiveClient.cancel();
 
     if (this.activeProcess) {
       try {

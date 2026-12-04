@@ -1,178 +1,154 @@
 import { useState, useEffect, useMemo } from 'react';
 import {
-  Power, RefreshCw, ChevronDown, Lock,
+  Power, RefreshCw, Lock,
   AlertTriangle, CheckCircle2, ArrowDown, ArrowUp, X, Check, Download, Upload, Search
 } from 'lucide-react';
 
 const api = (window as any).vanguard;
 
-interface VpnNode {
-  id?: string;
-  name: string;
-  speed: string;
-  speedMbps: number;
-  protocolBadge: string;
-  ip: string;
-  ping: number;
-  sessions: number;
-}
-
-interface Country {
+interface CountryOption {
+  id: string; // "country:JP"
   cc: string;
   name: string;
   latency: number;
-  nodes: VpnNode[];
+  maxSpeedMbps: number;
+  relayCount: number;
+  activeSessionsTotal: number;
 }
 
-type SortCriteria = 'ping' | 'speed' | 'sessions' | 'name';
+type SortCriteria = 'ping' | 'speed' | 'name';
 
-function CountryRow({
+function scoreCountryBestPing(nodes: Array<{ ping: number; sessions: number; speedMbps: number }>): {
+  bestPing: number;
+  maxSpeedMbps: number;
+  activeSessionsTotal: number;
+} {
+  let bestPing = 999;
+  let maxSpeedMbps = 0;
+  let activeSessionsTotal = 0;
+  for (const n of nodes) {
+    if (n.ping > 0 && n.ping < bestPing) bestPing = n.ping;
+    if (n.speedMbps > maxSpeedMbps) maxSpeedMbps = n.speedMbps;
+    activeSessionsTotal += Math.max(0, n.sessions || 0);
+  }
+  return { bestPing, maxSpeedMbps, activeSessionsTotal };
+}
+
+function CountryCard({
   country,
-  isOpen,
-  onToggle,
-  selectedNode,
-  onSelectNode,
+  isSelected,
+  onSelect,
   connected,
 }: {
-  country: Country;
-  isOpen: boolean;
-  onToggle: () => void;
-  selectedNode: string;
-  onSelectNode: (node: VpnNode) => void;
+  country: CountryOption;
+  isSelected: boolean;
+  onSelect: (country: CountryOption) => void;
   connected: boolean;
 }) {
+  const isActiveConnected = isSelected && connected;
   return (
-    <div style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-      <div
-        onClick={onToggle}
+    <button
+      type="button"
+      onClick={() => onSelect(country)}
+      style={{
+        width: '100%',
+        textAlign: 'left',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        padding: '12px 14px',
+        borderRadius: 'var(--r-md)',
+        cursor: 'pointer',
+        border: isActiveConnected
+          ? '1px solid rgba(104,184,148,0.65)'
+          : isSelected
+            ? '1px solid var(--a1)'
+            : '1px solid rgba(255,255,255,0.06)',
+        background: isActiveConnected
+          ? 'rgba(104,184,148,0.1)'
+          : isSelected
+            ? 'rgba(var(--a1r),0.12)'
+            : 'rgba(255,255,255,0.02)',
+        transition: 'all 0.16s ease',
+      }}
+    >
+      <span
         style={{
-          display: 'flex',
+          fontSize: 11.5,
+          fontWeight: 800,
+          minWidth: 36,
+          height: 28,
+          borderRadius: 7,
+          background: isActiveConnected
+            ? 'rgba(104,184,148,0.18)'
+            : isSelected
+              ? 'rgba(var(--a1r),0.22)'
+              : 'rgba(var(--a1r),0.1)',
+          border: isActiveConnected
+            ? '1px solid rgba(104,184,148,0.4)'
+            : '1px solid rgba(var(--a1r),0.24)',
+          color: isActiveConnected ? 'var(--ok)' : 'var(--a1)',
+          display: 'inline-flex',
           alignItems: 'center',
-          gap: 12,
-          padding: '12px 16px',
-          cursor: 'pointer',
-          background: isOpen ? 'rgba(var(--a1r),0.06)' : 'transparent',
-          transition: 'background 0.15s ease',
+          justifyContent: 'center',
+          flexShrink: 0,
         }}
       >
-        <span
-          style={{
-            fontSize: 11.5,
-            fontWeight: 700,
-            minWidth: 32,
-            height: 24,
-            borderRadius: 6,
-            background: 'rgba(var(--a1r),0.12)',
-            border: '1px solid rgba(var(--a1r),0.22)',
-            color: 'var(--a1)',
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          {country.cc}
-        </span>
+        {country.cc}
+      </span>
 
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>{country.name}</b>
-            <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-              {country.nodes.length} serveur{country.nodes.length > 1 ? 's' : ''}
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <b style={{ fontSize: 13.5, color: 'var(--fg-1)' }}>{country.name}</b>
+          {country.relayCount > 1 && (
+            <span
+              style={{
+                fontSize: 10,
+                fontWeight: 600,
+                padding: '1px 6px',
+                borderRadius: 999,
+                background: 'rgba(255,255,255,0.06)',
+                color: 'var(--fg-2)',
+              }}
+            >
+              Auto · {country.relayCount} relais
             </span>
-          </div>
+          )}
         </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 3, fontSize: 11, color: 'var(--muted)' }}>
+          <span>{country.maxSpeedMbps > 0 ? `Jusqu’à ${country.maxSpeedMbps} Mbps` : 'Débit adaptatif'}</span>
+          <span>·</span>
+          <span>{country.relayCount > 1 ? 'Meilleur serveur auto' : 'Relais dédié'}</span>
+        </div>
+      </div>
 
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
         <span
-          className={`chip${country.latency > 120 ? ' warn' : ''}`}
-          style={{ fontSize: 11 }}
+          className={`chip${country.latency >= 140 ? ' warn' : country.latency > 0 && country.latency <= 50 ? ' ok' : ''}`}
+          style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}
         >
           {country.latency > 0 && country.latency < 999 ? `${country.latency} ms` : '—'}
         </span>
 
-        <span
-          style={{
-            transform: isOpen ? 'rotate(180deg)' : 'none',
-            transition: 'transform 0.2s ease',
-            color: 'var(--muted)',
-            display: 'inline-flex',
-          }}
-        >
-          <ChevronDown size={15} />
-        </span>
+        {isSelected && (
+          <span
+            style={{
+              fontSize: 10.5,
+              fontWeight: 700,
+              color: connected ? 'var(--ok)' : 'var(--a1)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              minWidth: 74,
+              justifyContent: 'flex-end',
+            }}
+          >
+            <Check size={13} />
+            {connected ? 'CONNECTÉ' : 'CHOISI'}
+          </span>
+        )}
       </div>
-
-      {isOpen && (
-        <div style={{ padding: '6px 14px 12px', background: 'rgba(0,0,0,0.2)' }}>
-          {country.nodes.map((node) => {
-            const isSelected = selectedNode === node.name;
-            return (
-              <div
-                key={node.name}
-                onClick={() => onSelectNode(node)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '10px 14px',
-                  margin: '4px 0',
-                  borderRadius: 'var(--r-sm)',
-                  cursor: 'pointer',
-                  border: isSelected ? '1px solid var(--a1)' : '1px solid var(--line)',
-                  background: isSelected ? 'rgba(var(--a1r),0.12)' : 'rgba(255,255,255,0.02)',
-                  transition: 'all 0.15s ease',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <div
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: '50%',
-                      background:
-                        isSelected && connected ? 'var(--ok)' : isSelected ? 'var(--a1)' : 'rgba(255,255,255,0.2)',
-                    }}
-                  />
-                  <div>
-                    <b style={{ fontSize: 12.5, color: isSelected ? 'var(--fg-1)' : 'var(--fg-2)' }}>{node.name}</b>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 3 }}>
-                      <span style={{ fontSize: 11, color: 'var(--muted)' }}>{node.speed}</span>
-                      {node.sessions > 0 && (
-                        <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
-                          · {node.sessions} actif{node.sessions > 1 ? 's' : ''}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  {node.ping > 0 && (
-                    <span style={{ fontSize: 11, color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
-                      {node.ping} ms
-                    </span>
-                  )}
-                  {isSelected && (
-                    <span
-                      style={{
-                        fontSize: 10.5,
-                        fontWeight: 700,
-                        color: connected ? 'var(--ok)' : 'var(--a1)',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                      }}
-                    >
-                      <Check size={13} />
-                      {connected ? 'CONNECTÉ' : 'CHOISI'}
-                    </span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
+    </button>
   );
 }
 
@@ -180,11 +156,12 @@ export default function VpnTab() {
   const [connected, setConnected] = useState(false);
   const [vpnState, setVpnState] = useState<string>('disconnected');
   const [statusMessage, setStatusMessage] = useState('');
-  const [countries, setCountries] = useState<Country[]>([]);
+  const [countries, setCountries] = useState<CountryOption[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
-  const [selectedNode, setSelectedNode] = useState('');
-  const [selectedNodeData, setSelectedNodeData] = useState<VpnNode | null>(null);
+  const [selectedTargetId, setSelectedTargetId] = useState('');
+  const [selectedLabel, setSelectedLabel] = useState('');
+  const [activeRelayIp, setActiveRelayIp] = useState('');
   const [realPublicIp, setRealPublicIp] = useState('');
   const [publicIpVerified, setPublicIpVerified] = useState(false);
   const [dnsVerified, setDnsVerified] = useState(false);
@@ -201,7 +178,6 @@ export default function VpnTab() {
     percent: 0,
     message: '',
   });
-  const [openCountry, setOpenCountry] = useState<string | null>(null);
   const [routingMode, setRoutingMode] = useState<string>('none');
   const [ipv6Qualification, setIpv6Qualification] = useState<any>({
     state: 'unsupported_by_engine',
@@ -247,40 +223,38 @@ export default function VpnTab() {
     try {
       const res = await api.vpnFetchServers(forceRefresh);
       if (res?.success && Array.isArray(res.servers) && res.servers.length > 0) {
-        const map = new Map<string, Country>();
+        const grouped = new Map<string, { cc: string; name: string; nodes: Array<{ ping: number; sessions: number; speedMbps: number }> }>();
         for (const s of res.servers) {
           const cc = (s.countryCode || 'UN').toUpperCase();
           const name = s.country || cc;
-          if (!map.has(cc)) {
-            map.set(cc, {
-              cc,
-              name,
-              latency: s.ping || 999,
-              nodes: [],
-            });
+          if (!grouped.has(cc)) {
+            grouped.set(cc, { cc, name, nodes: [] });
           }
-          const c = map.get(cc)!;
-          if (s.ping && s.ping < c.latency) {
-            c.latency = s.ping;
-          }
-          c.nodes.push({
-            id: s.id,
-            name: `${name} · ${s.ip}`,
-            speed: s.speedMbps > 0 ? `${s.speedMbps} Mbps` : 'Débit variable',
-            speedMbps: s.speedMbps || 0,
-            protocolBadge: 'Chiffré',
-            ip: s.ip,
+          grouped.get(cc)!.nodes.push({
             ping: s.ping || 0,
             sessions: s.sessions || 0,
+            speedMbps: s.speedMbps || 0,
           });
         }
-        const list = Array.from(map.values());
+
+        const list: CountryOption[] = Array.from(grouped.values()).map((g) => {
+          const stats = scoreCountryBestPing(g.nodes);
+          return {
+            id: `country:${g.cc}`,
+            cc: g.cc,
+            name: g.name,
+            latency: stats.bestPing,
+            maxSpeedMbps: stats.maxSpeedMbps,
+            relayCount: g.nodes.length,
+            activeSessionsTotal: stats.activeSessionsTotal,
+          };
+        });
         setCountries(list);
 
-        if (list.length > 0 && list[0].nodes.length > 0) {
-          setSelectedNode((prev) => prev || list[0].nodes[0].name);
-          setSelectedNodeData((prev) => prev || list[0].nodes[0]);
-          setOpenCountry((prev) => prev || list[0].cc);
+        if (list.length > 0) {
+          const byPing = [...list].sort((a, b) => a.latency - b.latency);
+          setSelectedTargetId((prev) => prev || byPing[0].id);
+          setSelectedLabel((prev) => prev || byPing[0].name);
         }
       } else {
         setCountries([]);
@@ -316,7 +290,11 @@ export default function VpnTab() {
           if (st.verificationDetails?.routingMode) setRoutingMode(st.verificationDetails.routingMode);
           if (st.verificationDetails?.ipv6Qualification) setIpv6Qualification(st.verificationDetails.ipv6Qualification);
           if (st.activeServer) {
-            setSelectedNode(`${st.activeServer.country} · ${st.activeServer.ip}`);
+            if (st.activeServer.countryCode && st.activeServer.countryCode !== 'XX') {
+              setSelectedTargetId(`country:${st.activeServer.countryCode.toUpperCase()}`);
+            }
+            setSelectedLabel(st.activeServer.country || '');
+            setActiveRelayIp(st.activeServer.ip || '');
           }
         }
       }).catch(() => {});
@@ -330,22 +308,13 @@ export default function VpnTab() {
         if (st.state === 'connected') setError('');
         if (st.statusMessage) setStatusMessage(st.statusMessage);
         if (st.activeServer?.ip) {
-          const activeName = `${st.activeServer.country} · ${st.activeServer.ip}`;
-          setSelectedNode(activeName);
-          setSelectedNodeData((prev) =>
-            prev?.ip === st.activeServer.ip
-              ? prev
-              : {
-                  id: st.activeServer.id,
-                  name: activeName,
-                  speed: st.activeServer.speedMbps > 0 ? `${st.activeServer.speedMbps} Mbps` : 'Débit variable',
-                  speedMbps: st.activeServer.speedMbps || 0,
-                  protocolBadge: 'Chiffré',
-                  ip: st.activeServer.ip,
-                  ping: st.activeServer.pingMs || 0,
-                  sessions: st.activeServer.sessions || 0,
-                }
-          );
+          setActiveRelayIp(st.activeServer.ip);
+          if (st.activeServer.countryCode && st.activeServer.countryCode !== 'XX') {
+            setSelectedTargetId(`country:${st.activeServer.countryCode.toUpperCase()}`);
+          }
+          if (st.activeServer.country) {
+            setSelectedLabel(st.activeServer.country);
+          }
         }
         if (st.publicIp) setRealPublicIp(st.publicIp);
         if (typeof st.publicIpVerified === 'boolean') setPublicIpVerified(st.publicIpVerified);
@@ -365,6 +334,7 @@ export default function VpnTab() {
         setVpnState('disconnected');
         setStatusMessage('Déconnecté.');
         setRealPublicIp('');
+        setActiveRelayIp('');
         setPublicIpVerified(false);
         setDnsVerified(false);
         setRoutingMode('none');
@@ -461,6 +431,7 @@ export default function VpnTab() {
         setVpnState('disconnected');
         setStatusMessage('Déconnecté.');
         setRealPublicIp('');
+        setActiveRelayIp('');
       } catch (err: any) {
         setError(err.message || 'Erreur lors de la déconnexion.');
         setVpnState('disconnected');
@@ -473,11 +444,12 @@ export default function VpnTab() {
       return;
     }
 
-    if (!selectedNodeData) {
-      setError('Choisissez un pays ou un serveur dans la liste à droite.');
+    if (!selectedTargetId) {
+      setError('Choisissez un pays dans la liste à droite.');
       return;
     }
 
+    setActiveRelayIp('');
     setVpnState('preparing');
     try {
       const coex = await api?.vpnGetCoexistenceStatus?.();
@@ -487,8 +459,7 @@ export default function VpnTab() {
         return;
       }
 
-      const targetId = selectedNodeData.id || selectedNodeData.ip;
-      const res = await api?.vpnConnect?.(targetId);
+      const res = await api?.vpnConnect?.(selectedTargetId);
       if (res?.success) {
         setConnected(true);
         setVpnState('connected');
@@ -503,29 +474,29 @@ export default function VpnTab() {
     }
   };
 
-  const handleSelectNode = async (node: VpnNode) => {
-    setSelectedNode(node.name);
-    setSelectedNodeData(node);
+  const handleSelectCountry = async (country: CountryOption) => {
+    setSelectedTargetId(country.id);
+    setSelectedLabel(country.name);
+    setError('');
 
     if (connected) {
       setVpnState('disconnecting');
-      setError('');
+      setActiveRelayIp('');
       try {
         await api?.vpnDisconnect?.();
         await new Promise((r) => setTimeout(r, 600));
         setVpnState('preparing');
-        const targetId = node.id || node.ip;
-        const res = await api?.vpnConnect?.(targetId);
+        const res = await api?.vpnConnect?.(country.id);
         if (res?.success) {
           setConnected(true);
           setVpnState('connected');
         } else {
-          setError(res?.message || `Impossible de basculer vers ${node.name}.`);
+          setError(res?.message || `Impossible de basculer vers ${country.name}.`);
           setConnected(false);
           setVpnState('error');
         }
       } catch (err: any) {
-        setError(err?.message || `Impossible de basculer vers ${node.name}.`);
+        setError(err?.message || `Impossible de basculer vers ${country.name}.`);
         setConnected(false);
         setVpnState('error');
       }
@@ -534,33 +505,17 @@ export default function VpnTab() {
 
   const sortedCountries = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const filtered = countries
-      .map((c) => {
-        const matched = c.nodes.filter(
-          (n) =>
-            !q ||
-            n.name.toLowerCase().includes(q) ||
-            n.ip.includes(q) ||
-            c.name.toLowerCase().includes(q) ||
-            c.cc.toLowerCase().includes(q)
-        );
-        return { ...c, nodes: matched };
-      })
-      .filter((c) => c.nodes.length > 0);
+    const filtered = countries.filter(
+      (c) =>
+        !q ||
+        c.name.toLowerCase().includes(q) ||
+        c.cc.toLowerCase().includes(q)
+    );
 
     return filtered.sort((a, b) => {
       if (sortMode === 'ping') return a.latency - b.latency;
       if (sortMode === 'name') return a.name.localeCompare(b.name);
-      if (sortMode === 'speed') {
-        const maxA = Math.max(...a.nodes.map((n) => n.speedMbps), 0);
-        const maxB = Math.max(...b.nodes.map((n) => n.speedMbps), 0);
-        return maxB - maxA;
-      }
-      if (sortMode === 'sessions') {
-        const sumA = a.nodes.reduce((acc, n) => acc + n.sessions, 0);
-        const sumB = b.nodes.reduce((acc, n) => acc + n.sessions, 0);
-        return sumA - sumB;
-      }
+      if (sortMode === 'speed') return b.maxSpeedMbps - a.maxSpeedMbps;
       return 0;
     });
   }, [countries, query, sortMode]);
@@ -747,11 +702,16 @@ export default function VpnTab() {
           >
             <div style={{ textAlign: 'center', width: '100%' }}>
               <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.06em', color: 'var(--muted)', textTransform: 'uppercase' }}>
-                Serveur sélectionné
+                {importedServerId && selectedTargetId === importedServerId ? 'Profil importé' : 'Pays sélectionné'}
               </div>
-              <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--fg-1)', marginTop: 4 }}>
-                {selectedNode || 'Aucun serveur choisi'}
+              <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--fg-1)', marginTop: 4 }}>
+                {selectedLabel || 'Aucune localisation choisie'}
               </div>
+              {activeRelayIp && (connected || isTransitioning) && (
+                <div style={{ fontSize: 11, color: 'var(--a1)', marginTop: 2, fontFamily: 'ui-monospace, monospace' }}>
+                  Relais auto : {activeRelayIp}
+                </div>
+              )}
               {statusMessage && (
                 <div style={{ fontSize: 11.5, color: connected ? 'var(--ok)' : 'var(--muted)', marginTop: 4 }}>
                   {statusMessage}
@@ -962,15 +922,14 @@ export default function VpnTab() {
                 </div>
               ) : (
                 sortedCountries.map((country) => (
-                  <CountryRow
-                    key={country.cc}
-                    country={country}
-                    isOpen={openCountry === country.cc}
-                    onToggle={() => setOpenCountry((prev) => (prev === country.cc ? null : country.cc))}
-                    selectedNode={selectedNode}
-                    onSelectNode={handleSelectNode}
-                    connected={connected}
-                  />
+                  <div key={country.cc} style={{ padding: '4px 10px' }}>
+                    <CountryCard
+                      country={country}
+                      isSelected={selectedTargetId === country.id}
+                      onSelect={handleSelectCountry}
+                      connected={connected}
+                    />
+                  </div>
                 ))
               )}
             </div>
@@ -1115,17 +1074,8 @@ export default function VpnTab() {
                         if (res?.success) {
                           setImportedServerId(res.serverId);
                           setImportSuccess(`Profil prêt : ${res.label}. Cliquez sur « Se connecter ».`);
-                          setSelectedNode(res.label);
-                          setSelectedNodeData({
-                            id: res.serverId,
-                            name: res.label,
-                            speed: '—',
-                            speedMbps: 0,
-                            protocolBadge: String(res.protocol || 'ovpn').toUpperCase(),
-                            ip: res.remoteHost || '',
-                            ping: 0,
-                            sessions: 0,
-                          });
+                          setSelectedTargetId(res.serverId);
+                          setSelectedLabel(res.label);
                           fetchCatalog(false);
                         } else {
                           setImportError(res?.message || 'Ce profil ne peut pas être utilisé.');

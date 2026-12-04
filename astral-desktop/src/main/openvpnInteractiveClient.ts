@@ -14,6 +14,8 @@ import cp from 'node:child_process';
 import { logger } from './logger.ts';
 
 export const OPENVPN_INTERACTIVE_PIPE = '\\\\.\\pipe\\openvpn\\service';
+export const VANGUARD_OPENVPN_SERVICE_NAME = 'VanguardOpenVPNService';
+export const VANGUARD_OPENVPN_INTERACTIVE_PIPE = '\\\\.\\pipe\\openvpn_Vanguard\\service';
 export const MAX_STARTUP_DATA_BYTES = 8192; // 4096 WCHARs selon interactive.c
 
 export type ServiceErrorType =
@@ -143,12 +145,19 @@ export class InteractiveResponseParser {
 }
 
 export class OpenVpnInteractiveClient {
+  private readonly serviceName: string;
+  private readonly pipePath: string;
   private customConnector: ((pipePath: string) => net.Socket) | null = null;
   private customServiceChecker: (() => Promise<{ installed: boolean; running: boolean }>) | null = null;
   private customRegistryReader: (() => Promise<InteractiveConfigSettings>) | null = null;
 
   private currentSocket: net.Socket | null = null;
   private pendingCancellation = false;
+
+  constructor(opts?: { serviceName?: string; pipePath?: string }) {
+    this.serviceName = opts?.serviceName || 'OpenVPNServiceInteractive';
+    this.pipePath = opts?.pipePath || OPENVPN_INTERACTIVE_PIPE;
+  }
 
   /**
    * Permet d'injecter des bouchons de test pour simuler le tube nommé sans dépendance OS
@@ -182,7 +191,7 @@ export class OpenVpnInteractiveClient {
     }
 
     return new Promise((resolve) => {
-      cp.exec('sc.exe query OpenVPNServiceInteractive', { timeout: 3000, windowsHide: true }, (err, stdout) => {
+      cp.exec(`sc.exe query "${this.serviceName}"`, { timeout: 3000, windowsHide: true }, (err, stdout) => {
         if (err || !stdout) {
           return resolve({ installed: false, running: false });
         }
@@ -328,9 +337,9 @@ export class OpenVpnInteractiveClient {
       let socket: net.Socket;
       try {
         if (this.customConnector) {
-          socket = this.customConnector(OPENVPN_INTERACTIVE_PIPE);
+          socket = this.customConnector(this.pipePath);
         } else {
-          socket = net.connect(OPENVPN_INTERACTIVE_PIPE);
+          socket = net.connect(this.pipePath);
         }
       } catch (err: any) {
         return safeResolve({
@@ -469,3 +478,7 @@ export class OpenVpnInteractiveClient {
 }
 
 export const openvpnInteractiveClient = new OpenVpnInteractiveClient();
+export const vanguardInteractiveClient = new OpenVpnInteractiveClient({
+  serviceName: VANGUARD_OPENVPN_SERVICE_NAME,
+  pipePath: VANGUARD_OPENVPN_INTERACTIVE_PIPE,
+});

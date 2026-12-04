@@ -230,7 +230,7 @@ await runTest('13. OpenVpnManagementClient answers ENTER PASSWORD prompt without
 
   try {
     await client.connect(3000);
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 160));
     const joined = receivedCommands.join('');
     assert.ok(joined.includes('test_secret_xyz\n'), `Expected secret reply, got: ${JSON.stringify(joined)}`);
     assert.ok(joined.includes('state on\n'), 'Expected state on command');
@@ -343,8 +343,11 @@ await runTest('16. OpenVpnManagementClient sends state/bytecount/hold strictly i
       if (cmd === 'lockstep_pw') {
         sock.write('SUCCESS: password is correct\r\n>HOLD:Waiting for hold release:0\r\n');
       } else if (cmd === 'state on') {
-        assert.strictEqual(receivedOrder.includes('bytecount 2'), false, 'bytecount 2 must NOT be pipelined before state on ack');
+        assert.strictEqual(receivedOrder.includes('log on'), false, 'log on must NOT be pipelined before state on ack');
         sock.write('SUCCESS: real-time state notification set to ON\r\n');
+      } else if (cmd === 'log on') {
+        assert.strictEqual(receivedOrder.includes('bytecount 2'), false, 'bytecount 2 must NOT be pipelined before log on ack');
+        sock.write('SUCCESS: real-time log notification set to ON\r\n');
       } else if (cmd === 'bytecount 2') {
         assert.strictEqual(receivedOrder.includes('hold release'), false, 'hold release must NOT be pipelined before bytecount 2 ack');
         sock.write('SUCCESS: bytecount interval changed\r\n');
@@ -361,8 +364,8 @@ await runTest('16. OpenVpnManagementClient sends state/bytecount/hold strictly i
 
   try {
     await client.connect(3000);
-    await new Promise((r) => setTimeout(r, 60));
-    assert.deepStrictEqual(receivedOrder, ['lockstep_pw', 'state on', 'bytecount 2', 'hold release']);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepStrictEqual(receivedOrder, ['lockstep_pw', 'state on', 'log on', 'bytecount 2', 'hold release']);
   } finally {
     client.disconnect();
     if (serverSocket) serverSocket.destroy();
@@ -439,6 +442,82 @@ await runTest('17. CommunityVpnEngine auto-fails over to next live relay when fi
     communityVpnEngine.setTestHooks({});
     for (const s of mockServers) s.close();
   }
+});
+
+await runTest('18. CommunityVpnEngine.connect(country:JP) selects best stable active relay over 0-session or saturated relays', async () => {
+  const { EventEmitter } = await import('node:events');
+  const net = await import('node:net');
+
+  const mkCfg = (ip) => Buffer.from(
+    `client\ndev tun\nproto tcp\nremote ${ip} 443\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n</ca>\n`,
+    'utf8'
+  ).toString('base64');
+
+  communityVpnEngine.setCachedServersForTest([
+    { id: 'jp-dead', hostname: 'jp0', ip: '192.0.2.30', country: 'Japan', countryCode: 'JP', pingMs: 5, speedMbps: 300, sessions: 0, uptimeHours: 1, qualityScore: 95, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.30') },
+    { id: 'jp-sat', hostname: 'jpS', ip: '192.0.2.31', country: 'Japan', countryCode: 'JP', pingMs: 8, speedMbps: 250, sessions: 220, uptimeHours: 40, qualityScore: 90, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.31') },
+    { id: 'jp-best', hostname: 'jpB', ip: '192.0.2.32', country: 'Japan', countryCode: 'JP', pingMs: 12, speedMbps: 240, sessions: 35, uptimeHours: 24, qualityScore: 92, badges: [], disclaimer: '', lastTested: Date.now(), configBase64: mkCfg('192.0.2.32') },
+  ]);
+
+  const mockServers = [];
+  communityVpnEngine.setTestHooks({
+    findBinary: () => 'C:\\OpenVPN\\bin\\openvpn.exe',
+    ipFetcher: async () => '203.0.113.32',
+    dnsTester: async () => true,
+    routesFetcher: async () => [],
+    ipv6Qualifier: async () => ({ state: 'unsupported_by_engine', leakConfirmed: false, riskWarning: false, details: 'ok' }),
+    spawn: (_bin, args) => {
+      const port = parseInt(args[args.indexOf('--management') + 2], 10);
+      const proc = new EventEmitter();
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.stdin = null;
+      proc.kill = () => {};
+      const srv = net.createServer((sock) => {
+        sock.on('error', () => {});
+        sock.write('ENTER PASSWORD:');
+        sock.on('data', (d) => {
+          const t = d.toString('utf8');
+          if (t.includes('signal SIGTERM')) {
+            sock.write('SUCCESS: signal SIGTERM thrown\n');
+            setImmediate(() => proc.emit('exit', 0));
+            return;
+          }
+          if (!sock.authed) {
+            sock.authed = true;
+            sock.write('SUCCESS: password is correct\r\n');
+            setImmediate(() => sock.write('>STATE:1730000003,CONNECTED,SUCCESS,10.8.0.2,192.0.2.32\n'));
+          }
+        });
+      });
+      srv.listen(port, '127.0.0.1');
+      mockServers.push(srv);
+      return proc;
+    },
+  });
+
+  try {
+    const res = await communityVpnEngine.connect('country:JP');
+    assert.strictEqual(res.success, true, `Expected country:JP connect to succeed, got: ${res.message}`);
+    assert.strictEqual(communityVpnEngine.getStatus().activeServer?.ip, '192.0.2.32', 'Should automatically choose healthy active relay jp-best');
+  } finally {
+    await communityVpnEngine.disconnect();
+    communityVpnEngine.setTestHooks({});
+    for (const s of mockServers) s.close();
+  }
+});
+
+await runTest('19. VpnTab uses flat country cards and runtime provisions VanguardOpenVPNService + Wintun adapter', () => {
+  const vpnTab = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/VpnTab.tsx'), 'utf8');
+  assert.ok(vpnTab.includes('CountryCard') && vpnTab.includes('country:${g.cc}'), 'VpnTab must use country-level selector cards');
+  assert.ok(!vpnTab.includes('CountryRow') && !vpnTab.includes('ChevronDown'), 'VpnTab must not render collapsible IP dropdown rows');
+
+  const instSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/openvpnInstaller.ts'), 'utf8');
+  assert.ok(instSrc.includes('ensureVanguardTunnelRuntime'), 'OpenVpnInstaller must provide ensureVanguardTunnelRuntime');
+  assert.ok(instSrc.includes('Vanguard Core Wintun') && instSrc.includes('VanguardOpenVPNService'), 'Runtime must provision dedicated Wintun adapter and VanguardOpenVPNService');
+
+  const nsh = fs.readFileSync(path.resolve(import.meta.dirname, '../build/installer.nsh'), 'utf8');
+  assert.ok(nsh.includes('VanguardOpenVPNService') && nsh.includes('Vanguard Core Wintun'), 'Uninstaller must clean up dedicated service and adapter on full uninstall');
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);

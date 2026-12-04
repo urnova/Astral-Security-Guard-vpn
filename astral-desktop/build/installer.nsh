@@ -65,6 +65,10 @@
     DeleteRegValue HKCU "SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\Astral Vanguard.exe"
 
     DetailPrint "Suppression du moteur VPN intégré..."
+    nsExec::Exec 'sc stop VanguardOpenVPNService'
+    nsExec::Exec 'sc delete VanguardOpenVPNService'
+    DeleteRegKey HKLM "SOFTWARE\OpenVPN_Vanguard"
+    nsExec::Exec '"$APPDATA\vanguard-core\vpn-engine\OpenVPN\bin\tapctl.exe" delete "Vanguard Core Wintun"'
     RMDir /r "$INSTDIR\resources\bin\openvpn"
     RMDir /r "$APPDATA\Vanguard Core\vpn-engine"
     RMDir /r "$APPDATA\Astral Vanguard\vpn-engine"

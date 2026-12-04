@@ -412,6 +412,7 @@ export class OpenVpnManagementClient extends EventEmitter {
         // back-to-back avant la réponse SUCCESS d'OpenVPN 2.6 déclenche un bug du parseur
         // management qui répète 'state on' et avale 'bytecount 2' / 'hold release'.
         this.enqueueCommand('state on');
+        this.enqueueCommand('log on');
         this.enqueueCommand('bytecount 2');
         this.enqueueCommand('hold release');
         if (onAuthenticated) onAuthenticated();
@@ -501,6 +502,11 @@ export class OpenVpnManagementClient extends EventEmitter {
       this.handleStateLine(line.substring(7));
     } else if (line.startsWith('>BYTECOUNT:')) {
       this.handleBytecountLine(line.substring(11));
+    } else if (line.startsWith('>LOG:')) {
+      const firstComma = line.indexOf(',', 5);
+      const secondComma = firstComma >= 0 ? line.indexOf(',', firstComma + 1) : -1;
+      const msg = secondComma >= 0 ? line.substring(secondComma + 1) : line.substring(5);
+      this.emit('log', msg);
     } else if (line.startsWith('>HOLD:')) {
       this.emit('message', line);
       if (this.isAuthenticated && /Waiting for hold release/i.test(line) && !this.commandQueue.includes('hold release') && !this.holdReleased) {
