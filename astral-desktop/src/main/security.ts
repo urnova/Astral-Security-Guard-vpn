@@ -22,7 +22,7 @@ import { clamAvEngine, ClamAvStatus, ClamAvScanResult } from './clamavEngine';
 import { localSecurityDiagnostics, SecurityDiagnosis } from './aiDiagnostics';
 import { multiEngineReportAggregator, MultiEngineScanReport } from './multiEngineReport';
 import { getTopProcesses } from './telemetry';
-import { dailyBriefEngine } from './dailyBriefEngine';
+import { dailyBriefEngine, DEFAULT_AI_BRIEF_MODEL } from './dailyBriefEngine';
 import { userProfileManager } from './profile';
 import { listQuarantinedFiles, restoreQuarantinedFile, deleteQuarantinedFile } from './scanSession';
 
@@ -426,7 +426,7 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
     return {
       consent: profile.aiBriefConsent || 'unprompted',
       provider: 'OVHcloud AI Endpoints',
-      model: 'Mistral-Nemo-Instruct-2407',
+      model: DEFAULT_AI_BRIEF_MODEL,
       endpoint: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
       quota: '2 requêtes par minute par IP',
       minimizedFields: [
@@ -436,6 +436,7 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
         'Statut antivirus Defender (booléen)',
         'Protection temps réel (booléen)',
         'Nombre de menaces actives (entier)',
+        'États Performance / VPN / Maintenance (booléens)',
         'Latence réseau vers 1.1.1.1 (ms)',
       ],
       excludedFields: [
@@ -454,7 +455,15 @@ export function setupSecurityIPC(win: BrowserWindow, notifyFn?: (title: string, 
       return { success: false, error: 'Consentement invalide' };
     }
     userProfileManager.saveProfile({ aiBriefConsent: consent as 'granted' | 'declined' });
+    if (consent === 'declined') {
+      dailyBriefEngine.revokeConsent();
+    }
     dailyBriefEngine.clearCache();
+    BrowserWindow.getAllWindows().forEach((w) => {
+      if (!w.isDestroyed()) {
+        w.webContents.send('daily-brief:consent-changed', { consent });
+      }
+    });
     return { success: true, consent };
   });
 

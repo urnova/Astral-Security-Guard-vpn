@@ -423,18 +423,39 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
                 <div
                   style={{
                     display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '10px 14px',
+                    flexDirection: 'column',
+                    gap: 10,
+                    padding: '12px 14px',
                     background: 'rgba(104, 184, 148, 0.08)',
-                    border: '1px solid rgba(104, 184, 148, 0.20)',
+                    border: '1px solid rgba(104, 184, 148, 0.24)',
                     borderRadius: 'var(--r-sm)',
                     fontSize: 12,
                     color: 'var(--ok)',
                   }}
                 >
-                  <CheckCircle2 size={15} />
-                  <span>Mise à jour téléchargée et certifiée (SHA-512 valide). Prête à être installée.</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
+                    <span>Mise à jour téléchargée et certifiée (SHA-512 valide). Prête à être installée.</span>
+                  </div>
+
+                  {typeof updaterState?.autoInstallCountdown === 'number' && updaterState.autoInstallCountdown > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--text)' }}>
+                        <span>Redémarrage et installation automatique dans</span>
+                        <b className="mono" style={{ color: 'var(--a1)' }}>{updaterState.autoInstallCountdown} s</b>
+                      </div>
+                      <div style={{ height: 5, background: 'rgba(0,0,0,0.35)', borderRadius: 3, overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            height: '100%',
+                            width: `${Math.min(100, Math.max(4, Math.round(((30 - updaterState.autoInstallCountdown) / 30) * 100)))}%`,
+                            background: 'linear-gradient(90deg, var(--a1), var(--ok))',
+                            transition: 'width 0.85s linear',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -529,7 +550,7 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
 
               {!isDownloaded ? (
                 <button
-                  className="btn"
+                  className="btn btn-primary"
                   onClick={handleStartDownload}
                   disabled={downloading}
                   style={{ display: 'flex', alignItems: 'center', gap: 8 }}
@@ -539,7 +560,7 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
                 </button>
               ) : (
                 <button
-                  className="btn"
+                  className="btn btn-primary"
                   onClick={handleInstallNow}
                   disabled={installing}
                   style={{ display: 'flex', alignItems: 'center', gap: 8 }}

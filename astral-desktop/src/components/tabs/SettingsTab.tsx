@@ -824,8 +824,29 @@ export default function SettingsTab({
                   <span>Transparence & Confidentialité des données</span>
                 </div>
                 <p style={{ color: 'var(--muted)', lineHeight: 1.5, margin: '0 0 12px' }}>
-                  Lorsque le Brief IA est activé, Vanguard interroge <strong>OVHcloud AI Endpoints</strong> (modèle <em>Mistral-Nemo-Instruct-2407</em>) en accès direct sans compte utilisateur ni clé API requise. Le quota public est de <strong>2 requêtes par minute par adresse IP</strong>.
+                  Lorsque le Brief IA est activé, Vanguard interroge <strong>OVHcloud AI Endpoints</strong> (modèle <em>Mistral-Small-3.2-24B-Instruct-2506</em>) en accès direct sans compte utilisateur ni clé API requise. Le quota public est de <strong>2 requêtes par minute par adresse IP</strong>.
                 </p>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                  <span className={`chip ${aiConsent === 'granted' ? 'ok' : 'idle'}`} style={{ fontSize: 11 }}>
+                    Statut actuel : {aiConsent === 'granted' ? 'Brief intelligent OVHcloud actif' : 'Analyse locale hors-ligne active'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={async () => {
+                      const res = await api?.getDailyBrief?.(true);
+                      if (res?.brief?.source === 'generated') {
+                        showToast(`Synthèse IA active (${res.brief.modelName || 'OVHcloud'})`);
+                      } else if (res?.brief?.errorMessage) {
+                        showToast(res.brief.errorMessage);
+                      } else {
+                        showToast('Synthèse locale générée');
+                      }
+                    }}
+                  >
+                    Tester / actualiser le Bilan maintenant
+                  </button>
+                </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginTop: 10 }}>
                   <div style={{ background: 'rgba(34,197,94,0.06)', border: '1px solid rgba(34,197,94,0.2)', borderRadius: 'var(--r-sm)', padding: 12 }}>

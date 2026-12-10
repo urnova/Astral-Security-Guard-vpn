@@ -46,6 +46,7 @@ const ALLOWED_EVENT_CHANNELS = new Set([
   'theme:changed',
   'vault:status-changed',
   'vault:progress',
+  'daily-brief:consent-changed',
 ]);
 
 const api = {

@@ -27,10 +27,25 @@ export interface ObservationDimension {
 }
 
 export interface BriefObservations {
-  protection: ObservationDimension;
-  storage:    ObservationDimension;
-  workload:   ObservationDimension;
-  network:    ObservationDimension;
+  protection:   ObservationDimension;
+  storage:      ObservationDimension;
+  workload:     ObservationDimension;
+  network:      ObservationDimension;
+  performance?: ObservationDimension;
+  maintenance?: ObservationDimension;
+  vault?:       ObservationDimension;
+}
+
+export interface SystemModuleContext {
+  gamingBoostActive?: boolean;
+  activeGameName?: string | null;
+  hudOpen?: boolean;
+  vpnActive?: boolean;
+  vpnNode?: string | null;
+  vaultOpen?: boolean;
+  vaultConfigured?: boolean;
+  maintenanceScheduled?: boolean;
+  maintenanceFrequency?: string;
 }
 
 export interface ContextualAction {
@@ -72,6 +87,9 @@ export interface SafeBriefPayload {
   realtimeActive: boolean | null;
   threatsCount: number;
   networkLatencyMs: number | null;
+  gamingBoostActive?: boolean;
+  vpnActive?: boolean;
+  maintenanceScheduled?: boolean;
 }
 
 export interface DailyBriefEngineHooks {
@@ -85,6 +103,9 @@ export interface DailyBriefEngineHooks {
   pingFetcher?: () => Promise<number | null>;
 }
 
+export const DEFAULT_AI_BRIEF_MODEL = 'Mistral-Small-3.2-24B-Instruct-2506';
+const FALLBACK_AI_BRIEF_MODEL = 'Meta-Llama-3_3-70B-Instruct';
+
 export class DailyBriefEngine {
   private cache: DailyBriefResult | null = null;
   private inFlightPromise: Promise<DailyBriefResult> | null = null;
@@ -95,9 +116,14 @@ export class DailyBriefEngine {
   private readonly MIN_COOLDOWN_MS = 60 * 1000;   // Cooldown minimal d'1 minute entre appels distants
 
   private hooks: DailyBriefEngineHooks | null = null;
+  private contextProvider: (() => SystemModuleContext) | null = null;
 
   public setTestHooks(hooks: DailyBriefEngineHooks | null) {
     this.hooks = hooks;
+  }
+
+  public setSystemContextProvider(provider: (() => SystemModuleContext) | null) {
+    this.contextProvider = provider;
   }
 
   private getNow(): number {
@@ -195,6 +221,27 @@ export class DailyBriefEngine {
       }
     }
 
+    const ctx: SystemModuleContext = (() => {
+      try {
+        return this.contextProvider ? (this.contextProvider() || {}) : {};
+      } catch {
+        return {};
+      }
+    })();
+
+    let maintenanceScheduled = Boolean(ctx.maintenanceScheduled);
+    let maintenanceFreq = ctx.maintenanceFrequency || 'hebdomadaire';
+    if (ctx.maintenanceScheduled === undefined) {
+      try {
+        const p: any = userProfileManager.getProfile();
+        if (p?.maintenanceSchedule) {
+          maintenanceScheduled = Boolean(p.maintenanceSchedule.enabled);
+          const freqMap: Record<string, string> = { daily: 'quotidienne', weekly: 'hebdomadaire', monthly: 'mensuelle' };
+          maintenanceFreq = freqMap[p.maintenanceSchedule.frequency] || 'hebdomadaire';
+        }
+      } catch {}
+    }
+
     const telemetry: SafeBriefPayload = {
       osUptimeHours,
       ramTotalGB,
@@ -207,6 +254,9 @@ export class DailyBriefEngine {
       realtimeActive,
       threatsCount,
       networkLatencyMs,
+      gamingBoostActive: Boolean(ctx.gamingBoostActive),
+      vpnActive: Boolean(ctx.vpnActive),
+      maintenanceScheduled,
     };
 
     // Construction déterministe des observations multi-dimensions
@@ -224,18 +274,18 @@ export class DailyBriefEngine {
       protDetail = 'Statut Windows Defender indisponible.';
     }
 
-    // Stockage
+    // Stockage : seuils proportionnés (24 Go libres sur 250 Go reste tout à fait sain)
     let storStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
     let storDetail = `${diskFreeGB} Go libres sur C: (${diskUsedPercent}% utilisé).`;
-    if (diskUsedPercent >= 92 || diskFreeGB < 15) {
+    if (diskFreeGB < 8 || (diskUsedPercent >= 96 && diskFreeGB < 15)) {
       storStatus = 'alert';
       storDetail = `Disque C: saturé (${diskFreeGB} Go libres, ${diskUsedPercent}%).`;
-    } else if (diskUsedPercent >= 80 || diskFreeGB < 30) {
+    } else if (diskFreeGB < 15 || (diskUsedPercent >= 94 && diskFreeGB < 20)) {
       storStatus = 'warning';
       storDetail = `Espace disque réduit sur C: (${diskFreeGB} Go restants).`;
     }
 
-    // Charge
+    // Charge & Performance
     let workStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
     let workDetail = `Mémoire stable : ${ramUsedGB} Go utilisés sur ${ramTotalGB} Go (${ramPercent}%).`;
     if (ramPercent >= 90) {
@@ -243,17 +293,39 @@ export class DailyBriefEngine {
       workDetail = `Mémoire très sollicitée (${ramPercent}%, ${ramUsedGB} / ${ramTotalGB} Go).`;
     }
 
-    // Réseau
+    // Réseau & VPN
     let netStatus: 'ok' | 'warning' | 'alert' | 'unknown' = 'ok';
-    let netDetail = networkLatencyMs !== null
-      ? `Connexion réactive (${networkLatencyMs} ms).`
-      : 'Connexion active.';
+    let netDetail = ctx.vpnActive
+      ? `VPN Astral actif${ctx.vpnNode ? ` (${ctx.vpnNode})` : ''}${networkLatencyMs !== null ? ` · ${networkLatencyMs} ms` : ''}.`
+      : networkLatencyMs !== null
+      ? `Connexion directe réactive (${networkLatencyMs} ms).`
+      : 'Connexion directe active.';
+
+    // Performance & Boost Jeu
+    const perfDetail = ctx.gamingBoostActive
+      ? `Boost session actif${ctx.activeGameName ? ` (${ctx.activeGameName})` : ''}${ctx.hudOpen ? ' · HUD FPS affiché' : ''}.`
+      : `Mode standard (${ramPercent}% RAM)${ctx.hudOpen ? ' · HUD FPS ouvert' : ''}.`;
+
+    // Maintenance
+    const maintDetail = maintenanceScheduled
+      ? `Maintenance automatique planifiée (${maintenanceFreq}).`
+      : 'Nettoyage manuel prêt sur vos lecteurs.';
+
+    // Coffre-fort (strictement local — jamais transmis au modèle distant)
+    const vaultDetail = ctx.vaultOpen
+      ? 'Coffre local déverrouillé en session active.'
+      : ctx.vaultConfigured
+      ? 'Coffre local verrouillé et chiffré.'
+      : 'Coffre local prêt à être configuré.';
 
     const observations: BriefObservations = {
-      protection: { status: protStatus, label: 'Sécurité', detail: protDetail },
-      storage:    { status: storStatus, label: 'Disque C:', detail: storDetail },
-      workload:   { status: workStatus, label: 'Mémoire RAM', detail: workDetail },
-      network:    { status: netStatus, label: 'Connexion', detail: netDetail },
+      protection:  { status: protStatus, label: 'Sécurité', detail: protDetail },
+      storage:     { status: storStatus, label: 'Disque C:', detail: storDetail },
+      workload:    { status: workStatus, label: 'Mémoire RAM', detail: workDetail },
+      network:     { status: netStatus, label: 'Réseau & VPN', detail: netDetail },
+      performance: { status: 'ok', label: 'Performance & Boost', detail: perfDetail },
+      maintenance: { status: 'ok', label: 'Maintenance', detail: maintDetail },
+      vault:       { status: 'ok', label: 'Coffre-fort', detail: vaultDetail },
     };
 
     // Actions contextuelles décidées par le code
@@ -266,7 +338,10 @@ export class DailyBriefEngine {
     }
     if (actions.length === 0) {
       actions.push({ id: 'security-scan', label: 'Analyser le PC', tabTarget: 'security' });
-      actions.push({ id: 'maintenance-center', label: 'Optimiser & nettoyer', tabTarget: 'performance' });
+      actions.push({ id: 'maintenance-center', label: 'Nettoyer & optimiser', tabTarget: 'performance' });
+      if (!ctx.vpnActive) {
+        actions.push({ id: 'vpn-connect', label: 'Activer le VPN', tabTarget: 'vpn' });
+      }
     }
 
     return { telemetry, observations, actions };
@@ -295,7 +370,9 @@ export class DailyBriefEngine {
     const parts: string[] = [];
     parts.push(obs.protection.detail);
     parts.push(obs.storage.detail);
-    parts.push(obs.workload.detail);
+    if (obs.performance?.detail) parts.push(obs.performance.detail);
+    parts.push(obs.network.detail);
+    if (obs.maintenance?.detail) parts.push(obs.maintenance.detail);
 
     const summary = parts.join(' ');
     return { headline, summary };
@@ -304,22 +381,16 @@ export class DailyBriefEngine {
   /**
    * Exécution de l'appel HTTP distant sécurisé vers OVHcloud AI Endpoints
    */
-  private async executeOvhRequest(payload: SafeBriefPayload): Promise<{ content: string; rateLimitRemaining?: number; retryAfter?: number }> {
-    const prompt = `Rédige un point court et naturel en français (2 phrases simples, sans jargon technique, ton humain et clair, comme pour un particulier) sur l'état actuel du PC à partir de ces données :
+  private async executeOvhRequest(payload: SafeBriefPayload): Promise<{ content: string; modelUsed: string; rateLimitRemaining?: number; retryAfter?: number }> {
+    const prompt = `Rédige un rapport synthétique naturel et utile en français (3 phrases maximum, ton clair et humain) couvrant l'état global du PC à partir de ces indicateurs :
 - Protection antivirus : ${payload.antivirusActive ? 'Active' : 'Arrêtée'}, Menaces détectées : ${payload.threatsCount}
 - Disque C: : ${payload.diskUsedPercent}% utilisé (${payload.diskFreeGB} Go libres sur ${payload.diskTotalGB} Go)
 - Mémoire vive (RAM) : ${payload.ramPercent}% (${payload.ramUsedGB} Go sur ${payload.ramTotalGB} Go)
-- Allumé depuis : ${payload.osUptimeHours}h
-Pas de liste, pas de formule robotique. Signale simplement ce qui va bien ou ce qu'il faut vérifier.`;
-
-    const requestBody = JSON.stringify({
-      model: 'Mistral-Nemo-Instruct-2407',
-      messages: [
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: 150,
-      temperature: 0.2,
-    });
+- Mode Performance / Boost jeu : ${payload.gamingBoostActive ? 'Activé' : 'En veille'}
+- Tunnel VPN : ${payload.vpnActive ? 'Connecté et chiffré' : 'Direct (non activé)'}
+- Maintenance automatique : ${payload.maintenanceScheduled ? 'Planifiée' : 'Manuelle'}
+- Latence réseau : ${payload.networkLatencyMs !== null ? `${payload.networkLatencyMs} ms` : 'Standard'} · Allumé depuis ${payload.osUptimeHours}h
+Signale clairement ce qui est sain, ce qui est actif (Boost, VPN, Maintenance) et une éventuelle piste d'action si utile.`;
 
     const url = 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions';
     const headers: Record<string, string> = {
@@ -327,84 +398,104 @@ Pas de liste, pas de formule robotique. Signale simplement ce qui va bien ou ce 
       'Accept': 'application/json',
     };
 
-    const abortCtrl = new AbortController();
-    this.activeAbortController = abortCtrl;
+    const callModel = async (modelId: string): Promise<{ content: string; modelUsed: string; rateLimitRemaining?: number }> => {
+      const requestBody = JSON.stringify({
+        model: modelId,
+        messages: [
+          { role: 'user', content: prompt }
+        ],
+        max_tokens: 220,
+        temperature: 0.25,
+      });
 
-    if (this.hooks?.httpPost) {
-      try {
-        const res = await this.hooks.httpPost(url, requestBody, headers, abortCtrl.signal);
-        if (res.statusCode === 429) {
-          const retry = parseInt(res.headers['retry-after'] || '60', 10);
-          const err: any = new Error('Rate limit exceeded (HTTP 429)');
-          err.statusCode = 429;
-          err.retryAfter = isNaN(retry) ? 60 : retry;
-          throw err;
-        }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const err: any = new Error(`HTTP Error ${res.statusCode}`);
-          err.statusCode = res.statusCode;
-          throw err;
-        }
-        const data = JSON.parse(res.body);
-        const content = data.choices?.[0]?.message?.content?.trim() || '';
-        const rem = parseInt(res.headers['ratelimit-remaining'] || res.headers['x-ratelimit-remaining-minute'] || '0', 10);
-        return { content, rateLimitRemaining: rem };
-      } finally {
-        if (this.activeAbortController === abortCtrl) {
-          this.activeAbortController = null;
-        }
-      }
-    }
+      const abortCtrl = new AbortController();
+      this.activeAbortController = abortCtrl;
 
-    // Implémentation native via node:https avec signal d'annulation
-    return new Promise<{ content: string; rateLimitRemaining?: number; retryAfter?: number }>((resolve, reject) => {
-      const req = https.request(url, {
-        method: 'POST',
-        headers,
-        timeout: 8000,
-        signal: abortCtrl.signal,
-      }, (res) => {
-        let raw = '';
-        res.on('data', (c) => { raw += c; });
-        res.on('end', () => {
-          const rem = parseInt(String(res.headers['ratelimit-remaining'] || res.headers['x-ratelimit-remaining-minute'] || '0'), 10);
+      if (this.hooks?.httpPost) {
+        try {
+          const res = await this.hooks.httpPost(url, requestBody, headers, abortCtrl.signal);
           if (res.statusCode === 429) {
-            const retry = parseInt(String(res.headers['retry-after'] || '60'), 10);
+            const retry = parseInt(res.headers['retry-after'] || '60', 10);
             const err: any = new Error('Rate limit exceeded (HTTP 429)');
             err.statusCode = 429;
             err.retryAfter = isNaN(retry) ? 60 : retry;
-            return reject(err);
+            throw err;
           }
-          if (res.statusCode && (res.statusCode < 200 || res.statusCode >= 300)) {
-            const err: any = new Error(`HTTP Error ${res.statusCode}: ${raw.slice(0, 100)}`);
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            const err: any = new Error(`HTTP Error ${res.statusCode}`);
             err.statusCode = res.statusCode;
-            return reject(err);
+            throw err;
           }
-          try {
-            const data = JSON.parse(raw);
-            const content = data.choices?.[0]?.message?.content?.trim() || '';
-            resolve({ content, rateLimitRemaining: isNaN(rem) ? 0 : rem });
-          } catch (e: any) {
-            reject(new Error(`Réponse JSON invalide: ${e.message}`));
+          const data = JSON.parse(res.body);
+          const content = data.choices?.[0]?.message?.content?.trim() || '';
+          const rem = parseInt(res.headers['ratelimit-remaining'] || res.headers['x-ratelimit-remaining-minute'] || '0', 10);
+          return { content, modelUsed: modelId, rateLimitRemaining: rem };
+        } finally {
+          if (this.activeAbortController === abortCtrl) {
+            this.activeAbortController = null;
           }
-        });
-      });
-
-      req.on('timeout', () => {
-        req.destroy(new Error('Délai d\'attente dépassé (timeout 8s)'));
-      });
-
-      req.on('error', (err) => {
-        reject(err);
-      });
-
-      req.write(requestBody);
-      req.end();
-    }).finally(() => {
-      if (this.activeAbortController === abortCtrl) {
-        this.activeAbortController = null;
+        }
       }
-    });
+
+      return new Promise<{ content: string; modelUsed: string; rateLimitRemaining?: number }>((resolve, reject) => {
+        const req = https.request(url, {
+          method: 'POST',
+          headers,
+          timeout: 9000,
+          signal: abortCtrl.signal,
+        }, (res) => {
+          let raw = '';
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => {
+            const rem = parseInt(String(res.headers['ratelimit-remaining'] || res.headers['x-ratelimit-remaining-minute'] || '0'), 10);
+            if (res.statusCode === 429) {
+              const retry = parseInt(String(res.headers['retry-after'] || '60'), 10);
+              const err: any = new Error('Rate limit exceeded (HTTP 429)');
+              err.statusCode = 429;
+              err.retryAfter = isNaN(retry) ? 60 : retry;
+              return reject(err);
+            }
+            if (res.statusCode && (res.statusCode < 200 || res.statusCode >= 300)) {
+              const err: any = new Error(`HTTP Error ${res.statusCode}: ${raw.slice(0, 120)}`);
+              err.statusCode = res.statusCode;
+              return reject(err);
+            }
+            try {
+              const data = JSON.parse(raw);
+              const content = data.choices?.[0]?.message?.content?.trim() || '';
+              resolve({ content, modelUsed: modelId, rateLimitRemaining: isNaN(rem) ? 0 : rem });
+            } catch (e: any) {
+              reject(new Error(`Réponse JSON invalide: ${e.message}`));
+            }
+          });
+        });
+
+        req.on('timeout', () => {
+          req.destroy(new Error('Délai d\'attente dépassé (timeout 9s)'));
+        });
+
+        req.on('error', (err) => {
+          reject(err);
+        });
+
+        req.write(requestBody);
+        req.end();
+      }).finally(() => {
+        if (this.activeAbortController === abortCtrl) {
+          this.activeAbortController = null;
+        }
+      });
+    };
+
+    try {
+      return await callModel(DEFAULT_AI_BRIEF_MODEL);
+    } catch (err: any) {
+      if (err?.statusCode === 404 && !this.hooks?.httpPost) {
+        logger.warn(`[DailyBrief] Modèle ${DEFAULT_AI_BRIEF_MODEL} indisponible (404), repli sur ${FALLBACK_AI_BRIEF_MODEL}...`);
+        return await callModel(FALLBACK_AI_BRIEF_MODEL);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -522,7 +613,7 @@ Pas de liste, pas de formule robotique. Signale simplement ce qui va bien ou ce 
     // Tentative d'appel distant vers OVHcloud AI Endpoints
     this.lastRequestTimestamp = now;
     try {
-      const { content, rateLimitRemaining } = await this.executeOvhRequest(telemetry);
+      const { content, modelUsed, rateLimitRemaining } = await this.executeOvhRequest(telemetry);
 
       // Contrôle post-réponse : vérifier si le profil ou le consentement a changé pendant la requête
       const currentProfileCheck = userProfileManager.getProfile();
@@ -570,7 +661,7 @@ Pas de liste, pas de formule robotique. Signale simplement ce qui va bien ou ce 
         source: 'generated',
         profileId,
         providerName: 'OVHcloud AI Endpoints',
-        modelName: 'Mistral-Nemo-Instruct-2407',
+        modelName: modelUsed || DEFAULT_AI_BRIEF_MODEL,
         headline,
         summary: cleanContent || this.generateDeterministicSummary(observations, telemetry).summary,
         observations,

@@ -46,6 +46,9 @@ export interface BriefObservations {
   storage: ObservationDimension;
   workload: ObservationDimension;
   network: ObservationDimension;
+  performance?: ObservationDimension;
+  maintenance?: ObservationDimension;
+  vault?: ObservationDimension;
 }
 
 export interface ContextualAction {
@@ -137,7 +140,7 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
 
   // Load Daily AI Brief (sans polling génératif permanent)
   const refreshBrief = useCallback(async (force: boolean = false) => {
-    if (!api || loadingBrief) return;
+    if (!api) return;
     setLoadingBrief(true);
     try {
       const res = await api.getDailyBrief?.(force);
@@ -150,7 +153,7 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
     } finally {
       setLoadingBrief(false);
     }
-  }, [loadingBrief]);
+  }, []);
 
   // Cooldown timer pour le bouton de rafraîchissement manuel (60s)
   useEffect(() => {
@@ -248,13 +251,17 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
     };
     loadRecentEvents();
     const cleanupNotifs = api?.on?.('notifications:updated', () => { loadRecentEvents(); });
+    const cleanupConsent = api?.on?.('daily-brief:consent-changed', () => {
+      refreshBrief(false);
+    });
 
     return () => {
       clearInterval(pingTimer);
       cleanupPing?.();
       cleanupNotifs?.();
+      cleanupConsent?.();
     };
-  }, []);
+  }, [refreshBrief]);
 
   // Compute live metrics
   const cpu = Math.round(metrics?.cpuPercent ?? 0);
@@ -461,27 +468,38 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
             <h3 style={{ fontSize: 16, fontWeight: 700, color: hasAlert ? 'var(--bad)' : hasWarning ? 'var(--warn)' : 'var(--text)', marginBottom: 6, letterSpacing: '-0.01em' }}>
               {brief?.headline || 'Vérification de votre ordinateur en cours…'}
             </h3>
-            <p style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.55, marginBottom: 14, maxWidth: 860 }}>
-              {brief?.summary || 'Collecte des informations de sécurité, disque et mémoire…'}
+            <p style={{ fontSize: 12.5, color: 'var(--muted)', lineHeight: 1.55, marginBottom: brief?.errorMessage ? 8 : 14, maxWidth: 880 }}>
+              {brief?.summary || 'Collecte des informations de sécurité, disque, performance, réseau et maintenance…'}
             </p>
+            {brief?.errorMessage && (
+              <div style={{ fontSize: 11, color: 'var(--warn)', marginBottom: 12 }}>
+                Note : {brief.errorMessage}
+              </div>
+            )}
 
-            {/* 4 Tuiles de statut en direct */}
+            {/* 6 Tuiles de rapport multi-modules en direct (cliquables) */}
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
                 gap: 10,
                 marginBottom: 14,
               }}
             >
               {[
-                { label: 'Sécurité', status: obs?.protection?.status, val: obs?.protection?.detail || 'Protection Windows active' },
-                { label: 'Disque C:', status: obs?.storage?.status, val: obs?.storage?.detail || `${metrics.diskFreeGB || 0} Go libres sur ${diskTotalGB} Go` },
-                { label: 'Mémoire RAM', status: obs?.workload?.status, val: obs?.workload?.detail || `RAM ${ram}% · CPU ${cpu}%` },
-                { label: 'Connexion', status: obs?.network?.status, val: obs?.network?.detail || (ping > 0 ? `${ping} ms` : 'Connexion active') },
+                { label: 'Sécurité', tab: 'security', status: obs?.protection?.status, val: obs?.protection?.detail || 'Protection Windows active' },
+                { label: 'Disque C:', tab: 'performance', status: obs?.storage?.status, val: obs?.storage?.detail || `${metrics.diskFreeGB || 0} Go libres sur ${diskTotalGB} Go` },
+                { label: 'Performance & Boost', tab: 'gaming', status: obs?.performance?.status || (gamingActive ? 'ok' : obs?.workload?.status), val: gamingActive ? `Boost actif${currentGame ? ` (${currentGame})` : ''} · RAM ${ram}%` : (obs?.performance?.detail || `RAM ${ram}% · CPU ${cpu}%`) },
+                { label: 'Réseau & VPN', tab: 'vpn', status: obs?.network?.status, val: vpnConnected ? `VPN Astral (${vpnNode || 'Connecté'})${ping > 0 ? ` · ${ping} ms` : ''}` : (obs?.network?.detail || (ping > 0 ? `Connexion directe · ${ping} ms` : 'Connexion active')) },
+                { label: 'Maintenance', tab: 'performance', status: obs?.maintenance?.status || 'ok', val: obs?.maintenance?.detail || 'Nettoyage & disques prêts' },
+                { label: 'Coffre-fort', tab: 'vault', status: obs?.vault?.status || 'ok', val: obs?.vault?.detail || 'Coffre local chiffré' },
               ].map((item) => (
                 <div
                   key={item.label}
+                  onClick={() => onTabChange(item.tab)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => e.key === 'Enter' && onTabChange(item.tab)}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -490,6 +508,7 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
                     borderRadius: 'var(--r-sm)',
                     background: 'var(--bg)',
                     border: '1px solid var(--line)',
+                    cursor: 'pointer',
                   }}
                 >
                   {renderDimensionIcon(item.status)}

@@ -87,8 +87,52 @@ export function registerQuitPreparer(cb: () => Promise<QuitPreparerResult> | Qui
 }
 
 let autoInstallTimer: NodeJS.Timeout | null = null;
+let autoInstallTicker: NodeJS.Timeout | null = null;
 let autoInstallDelayMs = 30000; // 30 secondes d'avertissement avec possibilité de report
 let isAutoInstallPending = false;
+
+function clearAutoInstallTimers() {
+  if (autoInstallTimer) {
+    clearTimeout(autoInstallTimer);
+    autoInstallTimer = null;
+  }
+  if (autoInstallTicker) {
+    clearInterval(autoInstallTicker);
+    autoInstallTicker = null;
+  }
+}
+
+function resolveSplashLogoForTemp(): string | null {
+  try {
+    const candidates: string[] = [
+      path.join(__dirname, '../../dist/logo.png'),
+      path.join(__dirname, '../../public/logo.png'),
+      path.join(__dirname, '../../src/assets/vanguard-logo.png'),
+      path.join(process.resourcesPath || '', 'app.asar/dist/logo.png'),
+      path.join(process.resourcesPath || '', 'dist/logo.png'),
+    ];
+    for (const assetsDir of [
+      path.join(__dirname, '../../dist/assets'),
+      path.join(process.resourcesPath || '', 'app.asar/dist/assets'),
+      path.join(process.resourcesPath || '', 'dist/assets'),
+    ]) {
+      try {
+        if (fs.existsSync(assetsDir)) {
+          const hit = fs.readdirSync(assetsDir).find((f) => /^vanguard-logo.*\.png$/i.test(f));
+          if (hit) candidates.unshift(path.join(assetsDir, hit));
+        }
+      } catch {}
+    }
+    for (const src of candidates) {
+      if (src && fs.existsSync(src)) {
+        const dest = path.join(os.tmpdir(), 'vanguard_splash_logo.png');
+        fs.copyFileSync(src, dest);
+        return dest;
+      }
+    }
+  } catch {}
+  return null;
+}
 
 export function setAutoInstallDelayMsForTesting(delayMs: number) {
   autoInstallDelayMs = delayMs;
@@ -99,10 +143,7 @@ export function setAutoInstallDelayMsForTesting(delayMs: number) {
  */
 export function deferAutoUpdate(): { success: boolean; deferred: boolean } {
   logger.info('[AutoUpdater] Demande de report de la mise à jour...');
-  if (autoInstallTimer) {
-    clearTimeout(autoInstallTimer);
-    autoInstallTimer = null;
-  }
+  clearAutoInstallTimers();
   isAutoInstallPending = false;
   updaterState.autoInstallCountdown = null;
   updaterState.isDeferred = true;
@@ -182,6 +223,12 @@ export function spawnStreamlabsUpdateSplash(installerPath: string, targetVersion
     const scriptPath = path.join(os.tmpdir(), 'vanguard_update_splash.ps1');
     const vbsPath = path.join(os.tmpdir(), 'vanguard_update_splash.vbs');
     const logPath = path.join(os.tmpdir(), 'vanguard_update_splash.log');
+    const logoTempPath = resolveSplashLogoForTemp() || '';
+    let sizeMBStr = '';
+    try {
+      const sz = fs.statSync(installerPath).size;
+      if (sz > 0) sizeMBStr = `${(sz / (1024 * 1024)).toFixed(1)} Mo`;
+    } catch {}
 
     const psScript = `
 $ErrorActionPreference = 'Continue'
@@ -195,6 +242,8 @@ $installer = $env:VANGUARD_UPDATER_INSTALLER
 $version = $env:VANGUARD_UPDATER_VERSION
 $appExe = $env:VANGUARD_UPDATER_EXE
 $vbsFile = $env:VANGUARD_UPDATER_VBS
+$logoFile = $env:VANGUARD_UPDATER_LOGO
+$pkgSize = $env:VANGUARD_UPDATER_SIZE
 
 Write-Log "Splash started | installer=$installer | version=$version | appExe=$appExe"
 
@@ -210,11 +259,11 @@ Add-Type -AssemblyName System.Drawing
 $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = 'None'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(430, 174)
+$form.Size = New-Object System.Drawing.Size(450, 214)
 $form.BackColor = [System.Drawing.Color]::FromArgb(11, 16, 27)
 $form.TopMost = $true
 $form.ShowInTaskbar = $true
-$form.Text = 'Mise à jour — Vanguard Core'
+$form.Text = 'Vanguard Core — Mise à jour'
 
 $panel = New-Object System.Windows.Forms.Panel
 $panel.Dock = 'Fill'
@@ -222,60 +271,96 @@ $panel.BackColor = [System.Drawing.Color]::FromArgb(14, 20, 34)
 $panel.BorderStyle = 'FixedSingle'
 $form.Controls.Add($panel)
 
+$picBox = New-Object System.Windows.Forms.PictureBox
+$picBox.Location = New-Object System.Drawing.Point(22, 22)
+$picBox.Size = New-Object System.Drawing.Size(48, 48)
+$picBox.SizeMode = 'Zoom'
+$picBox.BackColor = [System.Drawing.Color]::Transparent
+try {
+  if ($logoFile -and (Test-Path -LiteralPath $logoFile)) {
+    $picBox.Image = [System.Drawing.Image]::FromFile($logoFile)
+  } elseif ($appExe -and (Test-Path -LiteralPath $appExe)) {
+    $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($appExe)
+    if ($ico) { $picBox.Image = $ico.ToBitmap() }
+  }
+} catch {}
+$panel.Controls.Add($picBox)
+
 $titleLbl = New-Object System.Windows.Forms.Label
 $titleLbl.Text = if ($version) { "Vanguard Core · Mise à jour v$version" } else { "Vanguard Core · Mise à jour" }
 $titleLbl.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $titleLbl.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
-$titleLbl.Location = New-Object System.Drawing.Point(24, 24)
-$titleLbl.Size = New-Object System.Drawing.Size(382, 26)
+$titleLbl.Location = New-Object System.Drawing.Point(82, 22)
+$titleLbl.Size = New-Object System.Drawing.Size(344, 24)
 $panel.Controls.Add($titleLbl)
 
 $statusLbl = New-Object System.Windows.Forms.Label
-$statusLbl.Text = 'Fermeture propre de l''application…'
+$statusLbl.Text = 'Étape 1/3 · Fermeture propre de l''application…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
 $statusLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
-$statusLbl.Location = New-Object System.Drawing.Point(24, 58)
-$statusLbl.Size = New-Object System.Drawing.Size(382, 22)
+$statusLbl.Location = New-Object System.Drawing.Point(82, 50)
+$statusLbl.Size = New-Object System.Drawing.Size(344, 20)
 $panel.Controls.Add($statusLbl)
 
+$statsLbl = New-Object System.Windows.Forms.Label
+$statsLbl.Text = if ($pkgSize) { "Progression : 8 %   •   Paquet vérifié ($pkgSize)   •   0 s" } else { "Progression : 8 %   •   0 s" }
+$statsLbl.ForeColor = [System.Drawing.Color]::FromArgb(125, 211, 252)
+$statsLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Bold)
+$statsLbl.Location = New-Object System.Drawing.Point(22, 92)
+$statsLbl.Size = New-Object System.Drawing.Size(404, 18)
+$panel.Controls.Add($statsLbl)
+
 $bar = New-Object System.Windows.Forms.ProgressBar
-$bar.Location = New-Object System.Drawing.Point(24, 98)
-$bar.Size = New-Object System.Drawing.Size(382, 16)
-$bar.Style = 'Marquee'
-$bar.MarqueeAnimationSpeed = 28
+$bar.Location = New-Object System.Drawing.Point(22, 118)
+$bar.Size = New-Object System.Drawing.Size(404, 18)
+$bar.Style = 'Continuous'
+$bar.Minimum = 0
+$bar.Maximum = 100
+$bar.Value = 8
 $panel.Controls.Add($bar)
 
 $hintLbl = New-Object System.Windows.Forms.Label
-$hintLbl.Text = 'Ne fermez pas cette fenêtre, Vanguard Core redémarrera automatiquement.'
+$hintLbl.Text = 'Installation silencieuse en cours — Vanguard Core redémarrera automatiquement.'
 $hintLbl.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
 $hintLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8)
-$hintLbl.Location = New-Object System.Drawing.Point(24, 128)
-$hintLbl.Size = New-Object System.Drawing.Size(382, 20)
+$hintLbl.Location = New-Object System.Drawing.Point(22, 154)
+$hintLbl.Size = New-Object System.Drawing.Size(404, 34)
 $panel.Controls.Add($hintLbl)
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+function Update-Stats([int]$pct) {
+  $sec = [int]$sw.Elapsed.TotalSeconds
+  if ($pct -ge 0 -and $pct -le 100) { $bar.Value = $pct }
+  $statsLbl.Text = if ($pkgSize) { "Progression : $pct %   •   Paquet ($pkgSize)   •   $($sec)s écoulées" } else { "Progression : $pct %   •   $($sec)s écoulées" }
+  [System.Windows.Forms.Application]::DoEvents()
+}
 
 $form.Show()
 $form.Activate()
-[System.Windows.Forms.Application]::DoEvents()
+Update-Stats 10
 Write-Log "Form shown visible=$($form.Visible)"
 
 # 1. Attendre que Vanguard Core.exe libère complètement ses fichiers (max 20s)
 for ($i = 0; $i -lt 100; $i++) {
   $running = Get-Process -Name 'Vanguard Core' -ErrorAction SilentlyContinue
   if (-not $running) { break }
+  Update-Stats ([Math]::Min(20, 10 + [int]($i / 4)))
   Start-Sleep -Milliseconds 200
-  [System.Windows.Forms.Application]::DoEvents()
 }
 
 # 2. Exécuter l'installateur NSIS en mode silencieux
-$statusLbl.Text = 'Installation de la mise à jour en cours…'
+$statusLbl.Text = 'Étape 2/3 · Installation et mise à jour des binaires…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(96, 165, 250)
-[System.Windows.Forms.Application]::DoEvents()
+Update-Stats 25
 Write-Log 'Launching installer /S'
 
 $proc = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru
+$ticks = 0
 while (-not $proc.HasExited) {
-  Start-Sleep -Milliseconds 120
-  [System.Windows.Forms.Application]::DoEvents()
+  $ticks++
+  $pct = [Math]::Min(92, 25 + [int]($ticks * 1.1))
+  Update-Stats $pct
+  Start-Sleep -Milliseconds 150
 }
 Write-Log "Installer exited code=$($proc.ExitCode)"
 
@@ -289,9 +374,9 @@ if ($proc.ExitCode -ne 0) {
 }
 
 # 3. Relancer Vanguard Core mis à jour automatiquement
-$statusLbl.Text = 'Mise à jour installée — Redémarrage de Vanguard Core…'
+$statusLbl.Text = 'Étape 3/3 · Mise à jour terminée — Ouverture de Vanguard Core…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
-[System.Windows.Forms.Application]::DoEvents()
+Update-Stats 100
 
 $candidates = @($appExe, (Join-Path $env:LOCALAPPDATA 'Programs\\Vanguard Core\\Vanguard Core.exe'), (Join-Path $env:ProgramFiles 'Vanguard Core\\Vanguard Core.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
 $targetExe = $candidates | Select-Object -First 1
@@ -302,8 +387,10 @@ if ($targetExe) {
   Write-Log 'WARNING: No Vanguard Core.exe found to relaunch'
 }
 
-Start-Sleep -Milliseconds 900
+Start-Sleep -Milliseconds 1000
+try { if ($picBox.Image) { $picBox.Image.Dispose() } } catch {}
 $form.Close()
+if ($logoFile) { Remove-Item -LiteralPath $logoFile -Force -ErrorAction SilentlyContinue }
 if ($vbsFile) { Remove-Item -LiteralPath $vbsFile -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 Write-Log 'Splash completed cleanly'
@@ -328,6 +415,8 @@ Write-Log 'Splash completed cleanly'
           VANGUARD_UPDATER_EXE: appExePath,
           VANGUARD_UPDATER_LOG: logPath,
           VANGUARD_UPDATER_VBS: vbsPath,
+          VANGUARD_UPDATER_LOGO: logoTempPath,
+          VANGUARD_UPDATER_SIZE: sizeMBStr,
         },
       }
     );
@@ -485,13 +574,29 @@ export function handleUpdateDownloaded(info: UpdateInfo) {
       actionTarget: { tab: 'settings' },
     });
 
-    if (autoInstallTimer) {
-      clearTimeout(autoInstallTimer);
+    clearAutoInstallTimers();
+
+    if (autoInstallDelayMs >= 2000) {
+      autoInstallTicker = setInterval(() => {
+        if (!isAutoInstallPending) {
+          if (autoInstallTicker) { clearInterval(autoInstallTicker); autoInstallTicker = null; }
+          return;
+        }
+        const cur = typeof updaterState.autoInstallCountdown === 'number' ? updaterState.autoInstallCountdown : 0;
+        if (cur > 1) {
+          updaterState.autoInstallCountdown = cur - 1;
+          broadcastState();
+        }
+      }, 1000);
+      if (autoInstallTicker && typeof (autoInstallTicker as any).unref === 'function') {
+        (autoInstallTicker as any).unref();
+      }
     }
 
     autoInstallTimer = setTimeout(async () => {
       if (!isAutoInstallPending) return;
       logger.info('[AutoUpdater] Échéance du compte à rebours : déclenchement automatique de l\'installation...');
+      clearAutoInstallTimers();
       isAutoInstallPending = false;
       updaterState.autoInstallCountdown = null;
       updaterState.status = 'installing';
@@ -680,11 +785,9 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
 
   ipcMain.handle('updater:install', async () => {
     logger.info('[AutoUpdater] User confirmed installation manually, checking sensitive operations');
-    if (autoInstallTimer) {
-      clearTimeout(autoInstallTimer);
-      autoInstallTimer = null;
-    }
+    clearAutoInstallTimers();
     isAutoInstallPending = false;
+    updaterState.autoInstallCountdown = null;
 
     updaterState.installStage = 'preparing';
     updaterState.status = 'installing';
@@ -789,5 +892,14 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
       logger.info('[AutoUpdater] Vérification périodique des mises à jour en arrière-plan...');
       autoUpdater.checkForUpdates().catch((e: any) => logger.debug('[AutoUpdater] Periodic check error:', e?.message));
     }, 30 * 60 * 1000);
+  }
+}
+
+export async function triggerManualUpdateCheck(): Promise<void> {
+  try {
+    logger.info('[AutoUpdater] Tray triggered update check...');
+    await autoUpdater.checkForUpdates();
+  } catch (err: any) {
+    logger.debug('[AutoUpdater] Tray update check note:', err?.message);
   }
 }

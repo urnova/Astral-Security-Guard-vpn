@@ -102,7 +102,7 @@ await runTest('2. Réponse IA valide : extraction, longueur bornée et assainiss
   const res = await dailyBriefEngine.getDailyBrief(true);
   assert.strictEqual(res.source, 'generated');
   assert.strictEqual(res.providerName, 'OVHcloud AI Endpoints');
-  assert.strictEqual(res.modelName, 'Mistral-Nemo-Instruct-2407');
+  assert.strictEqual(res.modelName, 'Mistral-Small-3.2-24B-Instruct-2506');
   assert(!res.summary.includes('<script>'), 'Les balises HTML doivent être assainies');
   assert(!res.summary.includes('<b>'), 'Les balises HTML doivent être retirées');
   assert(res.summary.includes('Votre disque C: nécessite un nettoyage'));

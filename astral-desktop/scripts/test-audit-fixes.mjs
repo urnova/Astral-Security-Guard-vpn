@@ -939,6 +939,39 @@ await runTest('34. v1.0.9 fixes: wscript splash updater with autoInstallOnAppQui
   }
 });
 
+await runTest('35. v1.0.10 fixes: UpdateModal countdown, logo splash stats, modern Tray menu, proportional C: threshold & multi-module AI Brief', async () => {
+  const updSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/updater.ts'), 'utf8');
+  for (const marker of ['autoInstallTicker', 'resolveSplashLogoForTemp', 'VANGUARD_UPDATER_LOGO', 'VANGUARD_UPDATER_SIZE', 'triggerManualUpdateCheck']) {
+    assert.ok(updSrc.includes(marker), `updater.ts missing v1.0.10 marker: ${marker}`);
+  }
+
+  const modalSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/UpdateModal.tsx'), 'utf8');
+  assert.ok(modalSrc.includes('autoInstallCountdown') && modalSrc.includes('Redémarrage et installation automatique dans'), 'UpdateModal must show live auto-install countdown & progress bar');
+
+  const idxSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/index.ts'), 'utf8');
+  for (const marker of ['Performance & Jeux', 'Bibliothèque Jeux', 'Maintenance & Disques', 'Vérifier les mises à jour', 'setSystemContextProvider']) {
+    assert.ok(idxSrc.includes(marker), `index.ts Tray/Context missing marker: ${marker}`);
+  }
+
+  const dashSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/Dashboard.tsx'), 'utf8');
+  for (const marker of ['Performance & Boost', 'Réseau & VPN', 'Maintenance', 'Coffre-fort', 'daily-brief:consent-changed']) {
+    assert.ok(dashSrc.includes(marker), `Dashboard.tsx missing multi-module brief report marker: ${marker}`);
+  }
+
+  // Test fonctionnel sur 24 Go libres / 250 Go : doit être sain ('ok'), jamais 'warning'
+  const { DailyBriefEngine } = await import('../src/main/dailyBriefEngine.ts');
+  const engine = new DailyBriefEngine();
+  engine.setSystemContextProvider(() => ({ gamingBoostActive: true, activeGameName: 'Fortnite', vpnActive: true, vpnNode: 'Japan', vaultConfigured: true }));
+  engine.setTestHooks({
+    diskTelemetryFetcher: async () => ({ totalGB: 250, freeGB: 24, usedPercent: 90 }),
+    pingFetcher: async () => 14,
+  });
+  const obsRes = await engine.getLiveObservations();
+  assert.strictEqual(obsRes.observations.storage.status, 'ok', '24 GB free on 250 GB C: drive must be classified as ok (not warning)');
+  assert.ok(obsRes.observations.performance?.detail.includes('Fortnite'), 'Performance observation must reflect active Boost');
+  assert.ok(obsRes.observations.network.detail.includes('Japan'), 'Network observation must reflect active VPN');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

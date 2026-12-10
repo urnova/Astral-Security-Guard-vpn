@@ -4,10 +4,11 @@ import path from 'path';
 import fs from 'fs';
 import { logger } from './logger';
 import { isAdmin, getWindowsBuildInfo, relaunchElevated, ensurePersistentAdminTask, getAdminPrivilegeRecord } from './adminHelper';
-import { setupAutoUpdater } from './updater';
+import { setupAutoUpdater, triggerManualUpdateCheck } from './updater';
 import { setupSecurityIPC } from './security';
+import { dailyBriefEngine } from './dailyBriefEngine';
 import { setupVpnIPC, performVpnConnect, performVpnDisconnect, isVpnConnected, getActiveVpnNodeName } from './vpn';
-import { setupPerformanceIPC } from './performance';
+import { trimSystemMemoryWorkingSets, setupPerformanceIPC } from './performance';
 import { setupNetworkIPC } from './network';
 import { setupGamingIPC, startGameDetection } from './gaming';
 import { gamingManager } from './gamingManager';
@@ -224,6 +225,21 @@ function createMainWindow() {
   setupDownloadScannerIPC(mainWin);
   setupProfileIPC();
   registerVaultIpc(vaultManager);
+
+  // Fournir le contexte en direct des modules pour le rapport Vue d'ensemble (zéro secret transmis à l'IA)
+  dailyBriefEngine.setSystemContextProvider(() => {
+    const gStat = gamingManager.getStatus();
+    const vStatus = vaultManager.getStatus();
+    return {
+      gamingBoostActive: Boolean(trayGamingActive || gStat.isGamingActive),
+      activeGameName: gStat.activeGameName || null,
+      hudOpen: Boolean(hudEnabled || (overlayWin && !overlayWin.isDestroyed())),
+      vpnActive: Boolean(trayVpnConnected || isVpnConnected()),
+      vpnNode: trayVpnNodeName || getActiveVpnNodeName() || null,
+      vaultOpen: Boolean(vStatus?.isOpen),
+      vaultConfigured: Boolean(vStatus?.vaultRoot),
+    };
+  });
 
   // M2: Start the automated maintenance scheduler after all IPC handlers are registered
   startMaintenanceScheduler(mainWin, notifyUser);
@@ -492,9 +508,18 @@ export function updateTrayState(opts: {
 
   const currentAppVersion = app.getVersion();
 
+  const navTo = (tab: string) => {
+    showAndFocus();
+    mainWin?.webContents.send('navigation:go-to', tab);
+  };
+
+  const gameMgrStatus = gamingManager.getStatus();
+  const isGamingLive = trayGamingActive || gameMgrStatus.isGamingActive;
+  const liveGameTitle = gameMgrStatus.activeGameName;
+
   const menu = Menu.buildFromTemplate([
     {
-      label: `⚡ Vanguard Core v${currentAppVersion}`,
+      label: `Vanguard Core v${currentAppVersion}`,
       enabled: false,
     },
     {
@@ -503,32 +528,104 @@ export function updateTrayState(opts: {
     },
     { type: 'separator' },
     {
-      label: '🛡️ Sécurité & Antivirus',
+      label: 'Vue d\'ensemble & Bilan',
+      click: () => navTo('overview'),
+    },
+    {
+      label: 'Sécurité & Boucliers',
       submenu: [
         {
-          label: `Protection Defender : ${trayRealTimeShield ? 'Active' : 'Attention requise'}`,
+          label: `Protection Windows : ${trayRealTimeShield ? 'Active' : 'Attention requise'}`,
           enabled: false,
         },
         { type: 'separator' },
         {
-          label: '🔍 Lancer une analyse rapide',
+          label: 'Lancer une analyse rapide',
           click: () => {
-            showAndFocus();
-            mainWin?.webContents.send('navigation:go-to', 'security');
+            navTo('security');
             mainWin?.webContents.send('action:trigger-scan');
           },
         },
         {
           label: 'Ouvrir le module Sécurité',
+          click: () => navTo('security'),
+        },
+      ],
+    },
+    {
+      label: 'Performance & Jeux',
+      submenu: [
+        {
+          label: `Boost session : ${isGamingLive ? `Actif${liveGameTitle ? ` (${liveGameTitle})` : ''}` : 'En veille'}`,
+          enabled: false,
+        },
+        {
+          label: isGamingLive ? 'Arrêter le Boost' : 'Activer le Boost',
           click: () => {
             showAndFocus();
-            mainWin?.webContents.send('navigation:go-to', 'security');
+            mainWin?.webContents.send('gaming:toggle-manual');
+          },
+        },
+        { type: 'separator' },
+        {
+          label: 'Bibliothèque Jeux',
+          click: () => navTo('library'),
+        },
+        {
+          label: `Compteur FPS (HUD) : ${hudEnabled ? 'Affiché' : 'Masqué'} (Ctrl+Shift+O)`,
+          click: () => toggleOverlay(),
+        },
+        {
+          label: 'Ouvrir Performance & Boost',
+          click: () => navTo('gaming'),
+        },
+      ],
+    },
+    {
+      label: 'Maintenance & Disques',
+      submenu: [
+        {
+          label: 'Ouvrir Maintenance & Matériel',
+          click: () => navTo('performance'),
+        },
+        {
+          label: 'Libérer la mémoire vive (RAM)',
+          click: async () => {
+            try {
+              const res = await trimSystemMemoryWorkingSets();
+              notifyUser('Mémoire vive optimisée', res?.message || 'Mémoire libérée en arrière-plan.');
+            } catch {}
           },
         },
       ],
     },
     {
-      label: '🔒 Vanguard Vault',
+      label: 'Réseau & VPN Astral',
+      submenu: [
+        {
+          label: `VPN : ${trayVpnConnected ? `Connecté (${trayVpnNodeName || 'Relais actif'})` : 'Déconnecté'}`,
+          enabled: false,
+        },
+        { type: 'separator' },
+        {
+          label: 'Ouvrir le module VPN',
+          click: () => navTo('vpn'),
+        },
+        {
+          label: 'Déconnecter le VPN',
+          enabled: trayVpnConnected,
+          click: () => {
+            performVpnDisconnect(mainWin ?? undefined);
+          },
+        },
+        {
+          label: 'Diagnostics Réseau & DNS',
+          click: () => navTo('network'),
+        },
+      ],
+    },
+    {
+      label: 'Coffre-fort (Vault)',
       submenu: [
         {
           label: `Statut : ${trayVaultOpen ? 'Coffre déverrouillé' : (trayVaultConfigured ? 'Coffre verrouillé' : 'Aucun coffre actif')}`,
@@ -537,13 +634,10 @@ export function updateTrayState(opts: {
         { type: 'separator' },
         {
           label: 'Ouvrir Vanguard Vault',
-          click: () => {
-            showAndFocus();
-            mainWin?.webContents.send('navigation:go-to', 'vault');
-          },
+          click: () => navTo('vault'),
         },
         ...(trayVaultOpen ? [{
-          label: '🔒 Verrouiller le Coffre',
+          label: 'Verrouiller le Coffre',
           click: async () => {
             try {
               await vaultManager.lockVault();
@@ -554,48 +648,17 @@ export function updateTrayState(opts: {
         }] : []),
       ],
     },
-    {
-      label: '🌐 Vanguard VPN',
-      submenu: [
-        {
-          label: `Statut : ${trayVpnConnected ? `Connecté (${trayVpnNodeName || 'Relais actif'})` : 'Déconnecté'}`,
-          enabled: false,
-        },
-        { type: 'separator' },
-        {
-          label: 'Ouvrir le module VPN',
-          click: () => {
-            showAndFocus();
-            mainWin?.webContents.send('navigation:go-to', 'vpn');
-          },
-        },
-        {
-          label: '🔴 Déconnecter le VPN',
-          enabled: trayVpnConnected,
-          click: () => {
-            performVpnDisconnect(mainWin ?? undefined);
-          },
-        },
-      ],
-    },
-    {
-      label: '🚀 Centre de Maintenance',
-      click: () => {
-        showAndFocus();
-        mainWin?.webContents.send('navigation:go-to', 'performance');
-      },
-    },
-    {
-      label: `🎮 Afficher / masquer le HUD : ${hudEnabled ? 'Affiché' : 'Masqué'} (Ctrl+Shift+O)`,
-      click: () => toggleOverlay(),
-    },
     { type: 'separator' },
     {
-      label: '⚙️ Paramètres',
+      label: 'Vérifier les mises à jour',
       click: () => {
-        showAndFocus();
-        mainWin?.webContents.send('navigation:go-to', 'settings');
+        navTo('settings');
+        triggerManualUpdateCheck();
       },
+    },
+    {
+      label: 'Paramètres',
+      click: () => navTo('settings'),
     },
     {
       label: 'Quitter Vanguard Core',
@@ -606,7 +669,7 @@ export function updateTrayState(opts: {
   ]);
 
   tray.setContextMenu(menu);
-  tray.setToolTip('Vanguard Core');
+  tray.setToolTip(`Vanguard Core v${currentAppVersion}${isGamingLive ? ' · Boost actif' : ''}${trayVpnConnected ? ' · VPN actif' : ''}`);
 }
 
 function createTray() {
@@ -615,6 +678,10 @@ function createTray() {
     tray = new Tray(icon);
 
     updateTrayState({});
+
+    tray.on('right-click', () => {
+      updateTrayState({});
+    });
 
     tray.on('click', () => {
       if (mainWin) {
