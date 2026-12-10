@@ -13,7 +13,6 @@ import {
   ExternalLink,
   Calendar,
   Clock,
-  X,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
@@ -152,7 +151,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   const { metrics } = useSystem();
   const [subTab, setSubTab] = useState<MaintSubTab>('nettoyage');
 
-  const [cleanItems, setCleanItems] = useState<CleanItem[]>([]);
   const [startupApps, setStartupApps] = useState<StartupApp[]>([]);
   const [physicalDisks, setPhysicalDisks] = useState<PhysicalDisk[]>([]);
   const [primaryDisk, setPrimaryDisk] = useState<{
@@ -171,11 +169,12 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   const setNotice = (text: string, tone?: Tone) =>
     setNoticeState({ text, tone: tone ?? (/^(Erreur|Échec|Impossible)/.test(text) ? 'bad' : 'ok') });
   const [emptyBinConfirmed, setEmptyBinConfirmed] = useState(false);
-  const [diskEmptyBin, setDiskEmptyBin] = useState(false);
+  const [includeRecycleBin, setIncludeRecycleBin] = useState(false);
+  const [selectedDriveLetters, setSelectedDriveLetters] = useState<string[]>([]);
   const [selectedTotal, setSelectedTotal] = useState('0 Mo');
   const [startupSearch, setStartupSearch] = useState('');
   const [loadingDisks, setLoadingDisks] = useState(true);
-  const [loadingClean, setLoadingClean] = useState(true);
+  const [loadingHardware, setLoadingHardware] = useState(true);
   const [maintLogs, setMaintLogs] = useState<string[]>([]);
   const [showMaintLogs, setShowMaintLogs] = useState(false);
   const [lastReport, setLastReport] = useState<any | null>(null);
@@ -216,14 +215,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
 
   const [gpuInstalling, setGpuInstalling] = useState(false);
 
-  const [showDiskOptModal, setShowDiskOptModal] = useState(false);
-  const [selectedDiskForOpt, setSelectedDiskForOpt] = useState<PhysicalDisk | null>(null);
-  const [diskJunkScanResult, setDiskJunkScanResult] = useState<any | null>(null);
-  const [diskJunkScanning, setDiskJunkScanning] = useState(false);
-  const [diskJunkCleaning, setDiskJunkCleaning] = useState(false);
-  const [diskJunkNotice, setDiskJunkNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
-
-  const diskJunkCleaningRef = useRef(false);
   const maintainingRef = useRef(false);
   const confirmPanelRef = useRef<HTMLDivElement>(null);
   const maintTerminalRef = useRef<HTMLDivElement>(null);
@@ -283,10 +274,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
 
   const loadCleanupData = () => {
     if (!api) return;
-    setLoadingClean(true);
     api.getCleanupItems?.()
       .then((items: any[]) => {
-        setLoadingClean(false);
         if (Array.isArray(items) && items.length > 0) {
           const mapped: CleanItem[] = items.map((i) => ({
             id: i.id,
@@ -299,16 +288,12 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
             inaccessible: Boolean(i.inaccessible),
             warning: i.warning,
           }));
-          setCleanItems(mapped);
           updateTotal(mapped);
         } else {
-          setCleanItems([]);
           setSelectedTotal('0 Mo');
         }
       })
       .catch(() => {
-        setLoadingClean(false);
-        setCleanItems([]);
         setSelectedTotal('0 Mo');
       });
   };
@@ -336,14 +321,29 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     } catch {}
   };
 
-  const loadDisksData = () => {
+  const loadDisksData = (isRetry = false) => {
     if (!api) return;
     setLoadingDisks(true);
     api.getDiskHealth?.()
       .then((res: any) => {
         setLoadingDisks(false);
         if (res?.success && Array.isArray(res.disks)) {
-          setPhysicalDisks([...res.disks]);
+          const list = [...res.disks];
+          setPhysicalDisks(list);
+          const validLetters = list.map(driveLetterOf).filter(Boolean) as string[];
+          if (validLetters.length > 0) {
+            setSelectedDriveLetters((prev) => {
+              const kept = prev.filter((l) => validLetters.includes(l));
+              if (kept.length > 0) return kept;
+              const bootDisk = list.find((d) => d.isSystemDisk);
+              const bootLetter = bootDisk ? driveLetterOf(bootDisk) : null;
+              return [bootLetter || validLetters[0]];
+            });
+          } else if (!isRetry) {
+            setTimeout(() => loadDisksData(true), 1800);
+          }
+        } else if (!isRetry) {
+          setTimeout(() => loadDisksData(true), 1800);
         }
       })
       .catch(() => setLoadingDisks(false));
@@ -364,13 +364,15 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const loadHardwareData = () => {
+    setLoadingHardware(true);
     api?.getHardwareInfo?.()
       .then((res: any) => {
         if (res?.success && res.hardware) {
           setHardware(res.hardware);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setLoadingHardware(false));
   };
 
   const loadScheduleData = async () => {
@@ -397,7 +399,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const updateTotal = (items: CleanItem[]) => {
-    const bytes = items.filter((i) => i.selected && !i.inaccessible).reduce((s, i) => s + i.bytes, 0);
+    const bytes = items
+      .filter((i) => !i.inaccessible && (i.id === 'userTemp' || i.id === 'winTemp' || (includeRecycleBin && i.id === 'recycleBin')))
+      .reduce((s, i) => s + i.bytes, 0);
     if (bytes === 0) {
       setSelectedTotal('0 Mo');
     } else if (bytes < 1e9) {
@@ -407,43 +411,41 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     }
   };
 
-  const toggleItem = (i: number) => {
-    setCleanItems((prev) => {
-      const n = prev.map((item, idx) => {
-        if (idx === i) {
-          if (item.inaccessible) return item;
-          return { ...item, selected: !item.selected };
-        }
-        return item;
-      });
-      updateTotal(n);
-      return n;
-    });
+  const toggleDriveSelection = (letter: string) => {
+    if (maintaining) return;
+    setSelectedDriveLetters((prev) =>
+      prev.includes(letter) ? prev.filter((l) => l !== letter) : [...prev, letter]
+    );
   };
 
-  const toggleAllCleanup = (val: boolean) => {
-    setCleanItems((prev) => {
-      const n = prev.map((item) => (item.inaccessible ? item : { ...item, selected: val }));
-      updateTotal(n);
-      return n;
-    });
+  const toggleAllDrives = (val: boolean) => {
+    if (maintaining) return;
+    if (!val) {
+      setSelectedDriveLetters([]);
+      return;
+    }
+    const all = physicalDisks.map(driveLetterOf).filter(Boolean) as string[];
+    setSelectedDriveLetters(all);
   };
 
   const handleLaunchCleanupClick = () => {
-    if (!api || maintaining || maintainingRef.current || diskJunkCleaningRef.current) return;
+    if (!api || maintaining || maintainingRef.current) return;
     if (gamingActive) {
       setNotice('Nettoyage mis en pause pendant votre partie en cours.', 'warn');
       setTimeout(() => setNotice(''), 4000);
       return;
     }
-    const selected = cleanItems.filter((i) => i.selected && !i.inaccessible);
-    if (selected.length === 0) {
-      setNotice('Sélectionnez au moins un élément à nettoyer.', 'warn');
+    if (selectedDriveLetters.length === 0) {
+      setNotice('Sélectionnez au moins un disque à nettoyer.', 'warn');
       setTimeout(() => setNotice(''), 3000);
       return;
     }
-    setEmptyBinConfirmed(false);
-    setShowConfirmModal(true);
+    if (includeRecycleBin) {
+      setEmptyBinConfirmed(false);
+      setShowConfirmModal(true);
+      return;
+    }
+    executeCleanup();
   };
 
   const handleCheckGpuUpdate = async () => {
@@ -523,47 +525,97 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const executeCleanup = async () => {
-    if (maintainingRef.current || diskJunkCleaningRef.current) return;
-    const selectedIds = cleanItems.filter((i) => i.selected && !i.inaccessible).map((i) => i.id);
-    if (selectedIds.length === 0 || (selectedIds.includes('recycleBin') && !emptyBinConfirmed)) return;
+    if (maintainingRef.current) return;
+    if (selectedDriveLetters.length === 0 || (includeRecycleBin && !emptyBinConfirmed)) return;
 
     maintainingRef.current = true;
     setShowConfirmModal(false);
     setMaintaining(true);
-    setCleanProgress(5);
-    setCleanMsg('Préparation du nettoyage…');
+    setCleanProgress(8);
+    setCleanMsg('Préparation du nettoyage des disques…');
     setLastReport(null);
     const nowStr = () => new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    setMaintLogs([`[${nowStr()}] Démarrage du nettoyage`]);
+    setMaintLogs([`[${nowStr()}] Démarrage du nettoyage (${selectedDriveLetters.join(', ')})`]);
+
+    const formatFreed = (bytes: number) =>
+      bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} Go` : `${(bytes / 1e6).toFixed(1)} Mo`;
 
     try {
-      const report = await api.runCleanup?.({ items: selectedIds });
-      setCleanProgress(100);
-      if (report && !report.error && typeof report.deletedFilesCount === 'number') {
-        setLastReport(report);
-        const freed = report.freedDisplay || '0 Mo';
-        const problems: string[] = Array.isArray(report.errors) ? report.errors : [];
-        const incomplete = !report.success || report.partial;
-        setCleanMsg(incomplete ? `Nettoyage partiel — ${freed} libérés` : `Nettoyage terminé — ${freed} libérés`);
-        setNotice(
-          `${incomplete ? (reportTone(report) === 'bad' ? 'Nettoyage bloqué' : 'Nettoyage partiel') : 'Nettoyage terminé'} : ${report.deletedFilesCount} fichier(s) supprimé(s), ${freed}.`,
-          reportTone(report)
-        );
-        setMaintLogs((prev) => [
-          ...prev,
-          `[${nowStr()}] [${incomplete ? 'PARTIEL' : 'OK'}] ${report.deletedFilesCount} fichier(s) nettoyé(s) (${freed}).`,
-          `[${nowStr()}] Éléments ignorés (en cours d'utilisation) : ${report.skippedFilesCount || 0}.`,
-          ...problems.map((p) => `[${nowStr()}] [INFO] ${p}`),
-        ]);
-        loadCleanupData();
-        loadDisksData();
-      } else {
-        const message = report?.error || 'Aucun fichier n’a pu être nettoyé.';
-        setCleanMsg(message);
-        setLastReport(null);
-        setMaintLogs((prev) => [...prev, `[${nowStr()}] [ERREUR] ${message}`]);
-        setNotice(message, 'bad');
+      const bootDisk = physicalDisks.find((d) => d.isSystemDisk);
+      const bootLetter = (bootDisk ? driveLetterOf(bootDisk) : null) || 'C:';
+
+      let totalDeleted = 0;
+      let totalBytes = 0;
+      let totalSkipped = 0;
+      let allErrors: string[] = [];
+      let anySuccess = false;
+      let anyPartial = false;
+
+      const totalSteps = selectedDriveLetters.length + (selectedDriveLetters.includes(bootLetter) ? 1 : 0);
+      let completedSteps = 0;
+
+      if (selectedDriveLetters.includes(bootLetter)) {
+        setCleanMsg(`Nettoyage des fichiers temporaires (${bootLetter})…`);
+        const sysIds = includeRecycleBin ? ['userTemp', 'winTemp', 'recycleBin'] : ['userTemp', 'winTemp'];
+        const sysReport = await api.runCleanup?.({ items: sysIds });
+        completedSteps += 1;
+        setCleanProgress(Math.min(92, Math.round((completedSteps / Math.max(1, totalSteps)) * 90)));
+        if (sysReport && typeof sysReport.deletedFilesCount === 'number') {
+          totalDeleted += sysReport.deletedFilesCount;
+          totalBytes += Number(sysReport.deletedBytes || 0);
+          totalSkipped += Number(sysReport.skippedFilesCount || 0);
+          if (sysReport.success) anySuccess = true;
+          if (sysReport.partial) anyPartial = true;
+          if (Array.isArray(sysReport.errors)) allErrors.push(...sysReport.errors);
+          setMaintLogs((prev) => [
+            ...prev,
+            `[${nowStr()}] [SYSTÈME ${bootLetter}] ${sysReport.deletedFilesCount} élément(s) (${sysReport.freedDisplay || '0 Mo'}).`,
+          ]);
+        }
       }
+
+      for (const letter of selectedDriveLetters) {
+        setCleanMsg(`Nettoyage du lecteur ${letter}…`);
+        const dRes = await api.cleanDiskJunk?.(letter, { emptyRecycleBin: includeRecycleBin });
+        completedSteps += 1;
+        setCleanProgress(Math.min(96, Math.round((completedSteps / Math.max(1, totalSteps)) * 95)));
+        if (dRes) {
+          totalDeleted += Number(dRes.deletedFilesCount || 0);
+          totalBytes += Number(dRes.deletedBytes || 0);
+          totalSkipped += Number(dRes.skippedFilesCount || 0);
+          if (dRes.success) anySuccess = true;
+          if (dRes.partial) anyPartial = true;
+          if (Array.isArray(dRes.errors) && dRes.errors.length > 0) allErrors.push(...dRes.errors);
+          setMaintLogs((prev) => [
+            ...prev,
+            `[${nowStr()}] [DISQUE ${letter}] ${dRes.deletedFilesCount || 0} fichier(s) (${dRes.freedDisplay || '0 Mo'}).`,
+          ]);
+        }
+      }
+
+      setCleanProgress(100);
+      const freed = formatFreed(totalBytes);
+      const aggregatedReport = {
+        success: anySuccess || totalDeleted > 0 || allErrors.length === 0,
+        partial: anyPartial,
+        deletedFilesCount: totalDeleted,
+        deletedBytes: totalBytes,
+        skippedFilesCount: totalSkipped,
+        errors: allErrors,
+        freedDisplay: freed,
+      };
+      setLastReport(aggregatedReport);
+      const incomplete = !aggregatedReport.success || aggregatedReport.partial;
+      setCleanMsg(incomplete ? `Nettoyage partiel — ${freed} libérés` : `Nettoyage terminé — ${freed} libérés`);
+      setNotice(
+        `${incomplete ? 'Nettoyage partiel' : 'Nettoyage terminé'} (${selectedDriveLetters.join(', ')}) : ${totalDeleted} fichier(s) supprimé(s), ${freed}.`,
+        reportTone(aggregatedReport)
+      );
+      if (allErrors.length > 0) {
+        setMaintLogs((prev) => [...prev, ...allErrors.map((e) => `[${nowStr()}] [INFO] ${e}`)]);
+      }
+      loadCleanupData();
+      loadDisksData();
     } catch (err: any) {
       setCleanMsg(`Erreur : ${err.message}`);
       setMaintLogs((prev) => [...prev, `[${nowStr()}] [ERREUR] ${err.message}`]);
@@ -572,56 +624,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       maintainingRef.current = false;
       setMaintaining(false);
       setTimeout(() => setNotice(''), 7000);
-    }
-  };
-
-  const openDiskOptimizer = async (disk: PhysicalDisk) => {
-    setSelectedDiskForOpt(disk);
-    setShowDiskOptModal(true);
-    setDiskJunkScanResult(null);
-    setDiskJunkNotice(null);
-    setDiskEmptyBin(false);
-    const letter = driveLetterOf(disk);
-    if (!letter) {
-      setDiskJunkScanning(false);
-      setDiskJunkNotice({ tone: 'error', text: "Ce lecteur n'a pas de lettre attribuée sous Windows." });
-      return;
-    }
-    setDiskJunkScanning(true);
-    try {
-      const res = await api?.scanDiskJunk?.(letter);
-      setDiskJunkScanResult(res);
-    } catch {
-      setDiskJunkNotice({ tone: 'error', text: "Impossible d'analyser ce disque." });
-    } finally {
-      setDiskJunkScanning(false);
-    }
-  };
-
-  const cleanDiskJunk = async () => {
-    if (!selectedDiskForOpt || diskJunkCleaningRef.current || maintainingRef.current) return;
-    const letter = driveLetterOf(selectedDiskForOpt);
-    if (!letter) return;
-    diskJunkCleaningRef.current = true;
-    setDiskJunkCleaning(true);
-    setDiskJunkNotice(null);
-    try {
-      const res = await api?.cleanDiskJunk?.(letter, { emptyRecycleBin: diskEmptyBin });
-      if (res?.success) {
-        setDiskJunkNotice({ tone: 'ok', text: res.message || 'Espace disque libéré.' });
-      } else if (res?.partial || res?.deletedFilesCount > 0) {
-        setDiskJunkNotice({ tone: 'warn', text: `${res.message || 'Nettoyage partiel.'} ${(res.errors || []).join(' ')}`.trim() });
-      } else {
-        setDiskJunkNotice({ tone: 'error', text: res?.error || 'Aucun fichier supprimé sur ce volume.' });
-      }
-      loadDisksData();
-      const rescan = await api?.scanDiskJunk?.(letter);
-      if (rescan) setDiskJunkScanResult(rescan);
-    } catch (err: any) {
-      setDiskJunkNotice({ tone: 'error', text: `Erreur : ${err.message}` });
-    } finally {
-      diskJunkCleaningRef.current = false;
-      setDiskJunkCleaning(false);
     }
   };
 
@@ -654,7 +656,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       (a.publisher && a.publisher.toLowerCase().includes(startupSearch.toLowerCase()))
   );
 
-  const selectedCount = cleanItems.filter((i) => i.selected && !i.inaccessible).length;
+  const selectableDisks = physicalDisks.filter((d) => Boolean(driveLetterOf(d)));
+  const selectedCount = selectedDriveLetters.length;
   const activeStartupCount = startupApps.filter((a) => a.enabled).length;
 
   return (
@@ -759,7 +762,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
 
         {/* ── TAB 1 : NETTOYAGE & DISQUES UNIFIÉS ── */}
         {subTab === 'nettoyage' && (
-          <>
           <div className="grid g12" style={{ gap: 16 }}>
             <div
               className="card card-p-lg card-hero"
@@ -775,7 +777,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               <div>
                 <div className="lbl" style={{ margin: '0 0 14px', justifyContent: 'center', fontSize: 12.5 }}>
                   <Zap size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Espace récupérable</span>
+                  <span>Nettoyage des disques</span>
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 16 }}>
@@ -818,9 +820,13 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                         </div>
                       ) : (
                         <div>
-                          <Zap size={30} style={{ color: 'var(--a1)', margin: '0 auto 6px' }} />
-                          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--fg-1)' }}>{selectedTotal}</div>
-                          <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>à nettoyer</div>
+                          <HardDrive size={28} style={{ color: 'var(--a1)', margin: '0 auto 6px' }} />
+                          <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--fg-1)' }}>
+                            {selectedCount > 0 ? `${selectedCount} disque${selectedCount > 1 ? 's' : ''}` : 'Aucun'}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>
+                            {selectedCount > 0 && selectedTotal !== '0 Mo' ? `~${selectedTotal} temp.` : 'prêt'}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -828,7 +834,11 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 </div>
 
                 <div style={{ fontSize: 12, color: maintaining ? 'var(--a1)' : 'var(--muted)', fontWeight: 600 }}>
-                  {maintaining ? cleanMsg || 'Nettoyage en cours…' : `${selectedCount} catégorie(s) sélectionnée(s)`}
+                  {maintaining
+                    ? cleanMsg || 'Nettoyage en cours…'
+                    : selectedCount > 0
+                    ? `Sélection : ${selectedDriveLetters.join(', ')}`
+                    : 'Sélectionnez un ou plusieurs disques'}
                 </div>
               </div>
 
@@ -848,7 +858,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                   ) : (
                     <>
                       <Zap size={15} />
-                      <span>Nettoyer maintenant ({selectedTotal})</span>
+                      <span>Nettoyer maintenant{selectedCount > 0 ? ` (${selectedDriveLetters.join(', ')})` : ''}</span>
                     </>
                   )}
                 </button>
@@ -872,29 +882,14 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, color: 'var(--a1)', fontWeight: 700, fontSize: 13 }}>
                       <CheckCircle2 size={15} />
-                      <span>Confirmer le nettoyage ?</span>
+                      <span>Confirmer la suppression de la Corbeille ?</span>
                     </div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginBottom: 10 }}>
-                      {cleanItems.filter((i) => i.selected && !i.inaccessible).map((item) => (
-                        <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5 }}>
-                          <span style={{ color: 'var(--fg-2)' }}>{item.label}</span>
-                          <b style={{ color: 'var(--a1)', whiteSpace: 'nowrap' }}>{item.sizeDisplay || item.size}</b>
-                        </div>
-                      ))}
+                    <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(223,133,133,0.08)', border: '1px solid rgba(223,133,133,0.3)', color: 'var(--bad)' }}>
+                      <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
+                        <input type="checkbox" checked={emptyBinConfirmed} onChange={(e) => setEmptyBinConfirmed(e.target.checked)} style={{ marginTop: 2 }} />
+                        <span><b>Vider la Corbeille Windows</b> sur {selectedDriveLetters.join(', ')} : suppression définitive. Cochez pour confirmer.</span>
+                      </label>
                     </div>
-                    {cleanItems.some((i) => i.selected && i.id === 'recycleBin') && (
-                      <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(223,133,133,0.08)', border: '1px solid rgba(223,133,133,0.3)', color: 'var(--bad)' }}>
-                        <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
-                          <input type="checkbox" checked={emptyBinConfirmed} onChange={(e) => setEmptyBinConfirmed(e.target.checked)} style={{ marginTop: 2 }} />
-                          <span><b>Vider la Corbeille Windows</b> : les fichiers supprimés ne pourront pas être récupérés. Cochez pour confirmer.</span>
-                        </label>
-                      </div>
-                    )}
-                    {cleanItems.some((i) => i.selected && i.id === 'dxCache') && (
-                      <div style={{ padding: 8, borderRadius: 6, marginBottom: 8, fontSize: 11, background: 'rgba(var(--a1r), 0.08)', border: '1px solid rgba(var(--a1r), 0.25)', color: 'var(--fg-2)' }}>
-                        <b>Cache graphique DirectX :</b> le premier lancement de certains jeux après nettoyage peut prendre quelques secondes de plus.
-                      </div>
-                    )}
                     <div style={{ display: 'flex', gap: 8 }}>
                       <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowConfirmModal(false)} style={{ flex: 1, justifyContent: 'center' }}>
                         Annuler
@@ -903,10 +898,10 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                         type="button"
                         className="btn btn-primary btn-sm"
                         onClick={executeCleanup}
-                        disabled={maintaining || (cleanItems.some((i) => i.selected && !i.inaccessible && i.id === 'recycleBin') && !emptyBinConfirmed)}
+                        disabled={maintaining || !emptyBinConfirmed}
                         style={{ flex: 2, justifyContent: 'center' }}
                       >
-                        Confirmer ({selectedTotal})
+                        Confirmer
                       </button>
                     </div>
                   </div>
@@ -918,73 +913,138 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
                   <div>
-                    <div className="lbl" style={{ margin: 0, fontSize: 13 }}>Éléments à nettoyer</div>
-                    <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Cochez ce que vous souhaitez supprimer pour gagner de la place</span>
+                    <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                      <HardDrive size={15} style={{ color: 'var(--a1)' }} />
+                      <span>Sélection des disques à nettoyer ({selectableDisks.length})</span>
+                    </div>
+                    <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                      Choisissez simplement les lecteurs à nettoyer (fichiers temporaires et caches inutiles)
+                    </span>
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllCleanup(true)} disabled={loadingClean || maintaining}>
-                      Tout cocher
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllDrives(true)} disabled={loadingDisks || maintaining || selectableDisks.length === 0}>
+                      Tout sélectionner
                     </button>
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllCleanup(false)} disabled={loadingClean || maintaining}>
-                      Tout décocher
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllDrives(false)} disabled={loadingDisks || maintaining || selectedCount === 0}>
+                      Tout désélectionner
                     </button>
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={loadCleanupData} disabled={loadingClean || maintaining}>
-                      Actualiser
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => loadDisksData(false)} disabled={loadingDisks || maintaining}>
+                      <RotateCw size={12} className={loadingDisks ? 'spin' : ''} /> Actualiser
                     </button>
                   </div>
                 </div>
 
-                {loadingClean ? (
+                {loadingDisks && physicalDisks.length === 0 ? (
                   <div className="state-loading">
-                    <span className="spinner" /> Analyse de l’espace récupérable…
+                    <span className="spinner" /> Détection de vos disques en cours…
+                  </div>
+                ) : selectableDisks.length === 0 ? (
+                  <div className="state-empty" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                    <span>Aucun lecteur détecté pour le moment.</span>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => loadDisksData(false)}>
+                      <RotateCw size={12} /> Relancer la détection
+                    </button>
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {cleanItems.map((item, i) => (
-                      <div
-                        key={item.id}
-                        onClick={() => toggleItem(i)}
-                        style={{
-                          padding: '11px 14px',
-                          borderRadius: 'var(--r-sm)',
-                          border: item.selected ? '1px solid rgba(var(--a1r), 0.38)' : '1px solid var(--line)',
-                          background: item.selected ? 'rgba(var(--a1r), 0.07)' : 'rgba(255,255,255,0.02)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 12,
-                          cursor: item.inaccessible ? 'not-allowed' : 'pointer',
-                          opacity: item.inaccessible ? 0.5 : 1,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                          <div
-                            style={{
-                              width: 18,
-                              height: 18,
-                              borderRadius: 5,
-                              border: item.selected ? '1px solid var(--a1)' : '1px solid var(--line)',
-                              background: item.selected ? 'var(--a1)' : 'transparent',
-                              color: '#0b0f17',
-                              display: 'grid',
-                              placeItems: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {item.selected && <Check size={12} strokeWidth={3} />}
+                  <div className="grid g2" style={{ gap: 10 }}>
+                    {selectableDisks.map((d, idx) => {
+                      const letter = driveLetterOf(d)!;
+                      const isSelected = selectedDriveLetters.includes(letter);
+                      const isBootDrive = Boolean(d.isSystemDisk);
+                      const sizeLabel = d.sizeGB >= 900 ? `${(d.sizeGB / 1000).toFixed(1)} To` : `${d.sizeGB} Go`;
+                      const isHealthy = d.health?.includes('Sain') || d.status === 'OK' || d.HealthStatus?.includes('Sain') || d.healthStatusText?.includes('Sain');
+
+                      return (
+                        <div
+                          key={d.diskNumber ?? idx}
+                          onClick={() => toggleDriveSelection(letter)}
+                          style={{
+                            padding: '13px 15px',
+                            borderRadius: 'var(--r-md)',
+                            border: isSelected ? '1px solid rgba(var(--a1r), 0.45)' : '1px solid var(--line)',
+                            background: isSelected ? 'rgba(var(--a1r), 0.08)' : 'rgba(255,255,255,0.02)',
+                            cursor: maintaining ? 'not-allowed' : 'pointer',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                            transition: 'border-color 0.15s ease, background 0.15s ease',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                              <div
+                                style={{
+                                  width: 18,
+                                  height: 18,
+                                  borderRadius: 5,
+                                  border: isSelected ? '1px solid var(--a1)' : '1px solid var(--line)',
+                                  background: isSelected ? 'var(--a1)' : 'transparent',
+                                  color: '#0b0f17',
+                                  display: 'grid',
+                                  placeItems: 'center',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {isSelected && <Check size={12} strokeWidth={3} />}
+                              </div>
+                              <b style={{ fontSize: 13.5, color: 'var(--fg-1)' }}>
+                                Disque {letter}
+                              </b>
+                              {isBootDrive && <span className="chip acc" style={{ fontSize: 9.5 }}>Système</span>}
+                            </div>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)' }}>{sizeLabel}</span>
                           </div>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--fg-1)' }}>{item.label}</div>
-                            <div style={{ fontSize: 11, color: 'var(--muted)' }}>{item.desc}</div>
+
+                          <div style={{ fontSize: 11.5, color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {d.model || d.FriendlyName || 'Stockage local'} · {d.mediaType || 'Disque'}
                           </div>
+
+                          {d.usedGB !== undefined && d.sizeGB > 0 && (
+                            <div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--muted)', marginBottom: 4 }}>
+                                <span>{d.usedGB} Go utilisés</span>
+                                <span style={{ color: isHealthy ? 'var(--ok)' : 'var(--warn)' }}>{d.freeGB} Go libres</span>
+                              </div>
+                              <div className="bar" style={{ height: 4 }}>
+                                <i
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, d.usedPercent || 0))}%`,
+                                    background: (d.usedPercent || 0) > 90 ? 'var(--bad)' : (d.usedPercent || 0) > 75 ? 'var(--warn)' : 'var(--a1)',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        <span className="chip" style={{ flexShrink: 0, color: item.selected ? 'var(--a1)' : 'var(--muted)' }}>
-                          {item.sizeDisplay || item.size}
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
+
+                <label
+                  style={{
+                    marginTop: 12,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--line)',
+                    background: 'rgba(255,255,255,0.02)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 12,
+                    color: 'var(--fg-2)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeRecycleBin}
+                    onChange={(e) => setIncludeRecycleBin(e.target.checked)}
+                    disabled={maintaining}
+                  />
+                  <Trash2 size={13} style={{ color: 'var(--muted)' }} />
+                  <span>Vider également la Corbeille Windows (suppression définitive)</span>
+                </label>
               </div>
 
               <div style={{ marginTop: 14 }}>
@@ -1065,185 +1125,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               </div>
             </div>
           </div>
-
-            {/* Nettoyage ciblé par disque physique unifié */}
-            <div className="card card-p-lg" style={{ padding: 22, marginTop: 18 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
-                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
-                  <HardDrive size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Nettoyage ciblé par lecteur ({physicalDisks.length})</span>
-                </div>
-                <button className="btn btn-ghost btn-xs" onClick={loadDisksData} disabled={loadingDisks}>
-                  <RotateCw size={12} className={loadingDisks ? 'spin' : ''} /> Actualiser
-                </button>
-              </div>
-
-              {loadingDisks ? (
-                <div className="state-loading">
-                  <span className="spinner" /> Lecture de l’état des disques…
-                </div>
-              ) : physicalDisks.length === 0 ? (
-                <div className="state-empty">Aucun disque détecté.</div>
-              ) : (
-                <div className="grid g3" style={{ gap: 14 }}>
-                  {physicalDisks.map((d, idx) => {
-                    const diskNum = d.diskNumber ?? idx;
-                    const isHdd = d.mediaType.includes('HDD') || Boolean(d.MediaType?.toLowerCase().includes('hdd'));
-                    const sizeLabel = d.sizeGB >= 900 ? `${(d.sizeGB / 1000).toFixed(1)} To` : `${d.sizeGB} Go`;
-                    const isHealthy = d.health?.includes('Sain') || d.status === 'OK' || d.HealthStatus?.includes('Sain') || d.healthStatusText?.includes('Sain');
-                    const statusText = d.healthStatusText || d.HealthStatus || (isHealthy ? 'En bonne santé' : 'À vérifier');
-                    const isBootDrive = Boolean(d.isSystemDisk);
-                    const letter = driveLetterOf(d);
-
-                    return (
-                      <div
-                        key={diskNum}
-                        style={{
-                          background: 'rgba(255,255,255,0.02)',
-                          border: isBootDrive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid var(--line)',
-                          borderRadius: 'var(--r-md)',
-                          padding: 16,
-                          display: 'flex',
-                          flexDirection: 'column',
-                          justifyContent: 'space-between',
-                          gap: 12,
-                        }}
-                      >
-                        <div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--a1)' }}>
-                              {letter ? `Disque ${letter}` : `Disque ${diskNum}`}
-                              {isBootDrive ? ' · Système Windows' : ''}
-                            </span>
-                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)' }}>{sizeLabel}</span>
-                          </div>
-
-                          <b style={{ fontSize: 13, color: 'var(--fg-1)', display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {d.model || d.FriendlyName || 'Stockage'}
-                          </b>
-
-                          <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                            <span className="chip" style={{ fontSize: 10 }}>{d.mediaType || (isHdd ? 'Disque dur (HDD)' : 'SSD rapide')}</span>
-                            <span className={`chip ${isHealthy ? 'ok' : 'warn'}`} style={{ fontSize: 10 }}>
-                              {statusText}
-                            </span>
-                          </div>
-
-                          {d.usedGB !== undefined && d.sizeGB > 0 && (
-                            <div style={{ marginTop: 12 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
-                                <span>{d.usedGB} Go utilisés</span>
-                                <span>{d.freeGB} Go libres</span>
-                              </div>
-                              <div className="bar" style={{ height: 5 }}>
-                                <i
-                                  style={{
-                                    width: `${Math.min(100, Math.max(2, d.usedPercent || 0))}%`,
-                                    background: (d.usedPercent || 0) > 90 ? 'var(--bad)' : (d.usedPercent || 0) > 75 ? 'var(--warn)' : 'var(--a1)',
-                                  }}
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {letter && (
-                          <button
-                            type="button"
-                            className={`btn btn-sm ${showDiskOptModal && selectedDiskForOpt?.driveLetters === d.driveLetters ? 'btn-primary' : 'btn-ghost'}`}
-                            onClick={() => openDiskOptimizer(d)}
-                            style={{ justifyContent: 'center' }}
-                          >
-                            <Trash2 size={13} /> Nettoyer ce disque
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Panneau inline de nettoyage par disque */}
-              {showDiskOptModal && selectedDiskForOpt && (
-                <div
-                  style={{
-                    marginTop: 18,
-                    padding: 18,
-                    borderRadius: 'var(--r-md)',
-                    border: '1px solid rgba(var(--a1r), 0.35)',
-                    background: 'rgba(var(--a1r), 0.05)',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <div>
-                      <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>
-                        Nettoyage du lecteur {selectedDiskForOpt.driveLetters || 'Disque'}
-                      </b>
-                      <span style={{ fontSize: 11.5, color: 'var(--muted)', marginLeft: 10 }}>
-                        {selectedDiskForOpt.model || 'Disque local'}
-                      </span>
-                    </div>
-                    <button type="button" onClick={() => setShowDiskOptModal(false)} className="btn btn-ghost btn-xs">
-                      <X size={15} /> Fermer
-                    </button>
-                  </div>
-
-                  {diskJunkScanning ? (
-                    <div className="state-loading">
-                      <span className="spinner" /> Analyse du lecteur {selectedDiskForOpt.driveLetters}…
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      <div style={{ fontSize: 12.5, color: 'var(--fg-2)' }}>
-                        {diskJunkScanResult?.errorMessage
-                          ? `Analyse indisponible : ${diskJunkScanResult.errorMessage}`
-                          : diskJunkScanResult?.summary || 'Fichiers temporaires détectés sur ce lecteur.'}
-                      </div>
-
-                      <div className="list">
-                        {(diskJunkScanResult?.categories || []).map((cat: any) => (
-                          <div className="row" key={cat.id} style={{ justifyContent: 'space-between' }}>
-                            <div className="rt">
-                              <b>{cat.label}</b>
-                              <small>{cat.desc}</small>
-                            </div>
-                            <span className="chip">{cat.sizeDisplay}</span>
-                          </div>
-                        ))}
-                      </div>
-
-                      {diskJunkNotice && (
-                        <div style={{ padding: '10px 12px', borderRadius: 8, fontSize: 12, background: toneBg(diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone, 12), color: TONE_VAR[diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone] }}>
-                          {diskJunkNotice.text}
-                        </div>
-                      )}
-
-                      <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--fg-2)', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={diskEmptyBin} onChange={(e) => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} />
-                        <span>Vider aussi la Corbeille de ce disque (suppression définitive)</span>
-                      </label>
-
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 12 }}>
-                        <div>
-                          <span style={{ fontSize: 11, color: 'var(--muted)', display: 'block' }}>Espace récupérable</span>
-                          <b style={{ fontSize: 16, color: 'var(--a1)' }}>{diskJunkScanResult?.totalFormatted || '0 Mo'}</b>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={cleanDiskJunk}
-                          disabled={diskJunkCleaning || maintaining || !diskJunkScanResult?.totalMB || !!diskJunkScanResult?.errorMessage}
-                        >
-                          <Trash2 size={14} />
-                          <span>{diskJunkCleaning ? 'Nettoyage…' : `Nettoyer (${diskJunkScanResult?.totalFormatted || '0 Mo'})`}</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </>
         )}
 
         {/* ── TAB 2 : AUTOMATISATION (alignée sur Planification Sécurité) ── */}
@@ -1384,13 +1265,26 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             {/* Cartes graphiques & Carte mère */}
             <div className="card card-p-lg" style={{ padding: 22 }}>
-              <div className="lbl" style={{ marginBottom: 14, fontSize: 13 }}>
-                <Monitor size={15} style={{ color: 'var(--a1)' }} />
-                <span>Carte graphique & Carte mère</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, gap: 10 }}>
+                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                  <Monitor size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Carte graphique & Carte mère</span>
+                </div>
+                <button type="button" className="btn btn-ghost btn-xs" onClick={loadHardwareData} disabled={loadingHardware}>
+                  <RotateCw size={12} className={loadingHardware ? 'spin' : ''} /> Actualiser
+                </button>
               </div>
 
+              {loadingHardware && !hardware ? (
+                <div className="state-loading">
+                  <span className="spinner" /> Détection du matériel et des pilotes…
+                </div>
+              ) : (
               <div className="grid g2" style={{ gap: 16 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {(hardware?.gpus || []).length === 0 && (
+                    <div className="state-empty">Aucune carte graphique détectée.</div>
+                  )}
                   {(hardware?.gpus || []).map((gpu, idx) => {
                     const isNvidia = gpu.manufacturer === 'nvidia' || gpu.name?.toLowerCase().includes('nvidia') || gpu.name?.toLowerCase().includes('geforce');
                     const isVirtual = gpu.isVirtual || gpu.name?.toLowerCase().includes('virtual');
@@ -1489,7 +1383,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                       </span>
                       {hardware?.biosVersion && <span className="chip">BIOS v{hardware.biosVersion}</span>}
                     </div>
-                    <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>{hardware?.motherboard || 'Carte mère non détectée'}</b>
+                    <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>
+                      {loadingHardware && !hardware ? 'Détection en cours…' : (hardware?.motherboard || 'Carte mère non détectée')}
+                    </b>
                     {hardware?.biosDate && (
                       <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>Date du BIOS : {hardware.biosDate}</div>
                     )}
@@ -1502,6 +1398,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                   )}
                 </div>
               </div>
+              )}
             </div>
           </div>
         )}

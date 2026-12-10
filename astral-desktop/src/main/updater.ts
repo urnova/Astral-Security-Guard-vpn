@@ -9,6 +9,8 @@ import type { UpdateInfo } from 'electron-updater';
 
 const autoUpdater = (electronUpdaterPkg as any).autoUpdater || (electronUpdaterPkg as any).default?.autoUpdater || electronUpdaterPkg;
 import { BrowserWindow, ipcMain, app, shell } from 'electron';
+import cp from 'child_process';
+import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import { logger } from './logger.ts';
@@ -165,6 +167,146 @@ export async function executeSafeShutdownForUpdate(): Promise<{ success: boolean
 }
 
 /**
+ * Spawns a detached, lightweight Streamlabs-style WinForms splash screen that:
+ * 1. Waits for Vanguard Core.exe to exit completely,
+ * 2. Runs the downloaded NSIS setup silently (/S) while animating a progress bar,
+ * 3. Falls back to the interactive installer if silent mode returns a non-zero exit code,
+ * 4. Automatically relaunches the updated Vanguard Core.exe when installation completes.
+ */
+export function spawnStreamlabsUpdateSplash(installerPath: string, targetVersion: string, appExePath: string): boolean {
+  if (process.platform !== 'win32' || !installerPath || !fs.existsSync(installerPath)) {
+    return false;
+  }
+
+  try {
+    const scriptPath = path.join(os.tmpdir(), 'vanguard_update_splash.ps1');
+    const psScript = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$installer = $env:VANGUARD_UPDATER_INSTALLER
+$version = $env:VANGUARD_UPDATER_VERSION
+$appExe = $env:VANGUARD_UPDATER_EXE
+
+if (-not $installer -or -not (Test-Path -LiteralPath $installer)) { exit 1 }
+
+$form = New-Object System.Windows.Forms.Form
+$form.FormBorderStyle = 'None'
+$form.StartPosition = 'CenterScreen'
+$form.Size = New-Object System.Drawing.Size(420, 168)
+$form.BackColor = [System.Drawing.Color]::FromArgb(11, 16, 27)
+$form.TopMost = $true
+$form.ShowInTaskbar = $true
+$form.Text = 'Mise à jour — Vanguard Core'
+
+$panel = New-Object System.Windows.Forms.Panel
+$panel.Dock = 'Fill'
+$panel.BackColor = [System.Drawing.Color]::FromArgb(14, 20, 34)
+$panel.BorderStyle = 'FixedSingle'
+$form.Controls.Add($panel)
+
+$titleLbl = New-Object System.Windows.Forms.Label
+$titleLbl.Text = if ($version) { "Vanguard Core · Mise à jour v$version" } else { "Vanguard Core · Mise à jour" }
+$titleLbl.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
+$titleLbl.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+$titleLbl.Location = New-Object System.Drawing.Point(24, 24)
+$titleLbl.Size = New-Object System.Drawing.Size(372, 26)
+$panel.Controls.Add($titleLbl)
+
+$statusLbl = New-Object System.Windows.Forms.Label
+$statusLbl.Text = 'Fermeture propre de l''application…'
+$statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$statusLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$statusLbl.Location = New-Object System.Drawing.Point(24, 58)
+$statusLbl.Size = New-Object System.Drawing.Size(372, 22)
+$panel.Controls.Add($statusLbl)
+
+$bar = New-Object System.Windows.Forms.ProgressBar
+$bar.Location = New-Object System.Drawing.Point(24, 96)
+$bar.Size = New-Object System.Drawing.Size(372, 16)
+$bar.Style = 'Marquee'
+$bar.MarqueeAnimationSpeed = 28
+$panel.Controls.Add($bar)
+
+$hintLbl = New-Object System.Windows.Forms.Label
+$hintLbl.Text = 'Ne fermez pas cette fenêtre, Vanguard Core redémarrera automatiquement.'
+$hintLbl.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
+$hintLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8)
+$hintLbl.Location = New-Object System.Drawing.Point(24, 124)
+$hintLbl.Size = New-Object System.Drawing.Size(372, 20)
+$panel.Controls.Add($hintLbl)
+
+$form.Show()
+[System.Windows.Forms.Application]::DoEvents()
+
+# 1. Attendre que Vanguard Core.exe libère complètement ses fichiers (max 15s)
+for ($i = 0; $i -lt 75; $i++) {
+  $running = Get-Process -Name 'Vanguard Core' -ErrorAction SilentlyContinue
+  if (-not $running) { break }
+  Start-Sleep -Milliseconds 200
+  [System.Windows.Forms.Application]::DoEvents()
+}
+
+# 2. Exécuter l'installateur NSIS en mode silencieux
+$statusLbl.Text = 'Installation de la mise à jour en cours…'
+$statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(96, 165, 250)
+[System.Windows.Forms.Application]::DoEvents()
+
+$proc = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru
+while (-not $proc.HasExited) {
+  Start-Sleep -Milliseconds 120
+  [System.Windows.Forms.Application]::DoEvents()
+}
+
+if ($proc.ExitCode -ne 0) {
+  # Repli sécurisé : ouvrir l'installateur standard si /S a été refusé
+  $statusLbl.Text = 'Ouverture de l''assistant d''installation…'
+  [System.Windows.Forms.Application]::DoEvents()
+  Start-Process -FilePath $installer
+  Start-Sleep -Milliseconds 700
+  $form.Close()
+  exit 0
+}
+
+# 3. Relancer Vanguard Core mis à jour automatiquement
+$statusLbl.Text = 'Mise à jour installée — Redémarrage…'
+$statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
+[System.Windows.Forms.Application]::DoEvents()
+
+if ($appExe -and (Test-Path -LiteralPath $appExe)) {
+  Start-Process -FilePath $appExe
+}
+Start-Sleep -Milliseconds 900
+$form.Close()
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+`;
+
+    fs.writeFileSync(scriptPath, psScript, 'utf8');
+    const child = cp.spawn(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', scriptPath],
+      {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          VANGUARD_UPDATER_INSTALLER: installerPath,
+          VANGUARD_UPDATER_VERSION: targetVersion,
+          VANGUARD_UPDATER_EXE: appExePath,
+        },
+      }
+    );
+    child.unref();
+    return true;
+  } catch (err: any) {
+    logger.warn('[AutoUpdater] Failed to spawn Streamlabs-style splash updater, falling back to NSIS UI:', err?.message || err);
+    return false;
+  }
+}
+
+/**
  * Handles quitAndInstall with coordination of sensitive operations.
  */
 export async function quitAndInstallUpdate(isSilent = false, isForceRunAfter = true): Promise<boolean> {
@@ -204,6 +346,27 @@ export async function quitAndInstallUpdate(isSilent = false, isForceRunAfter = t
 
   updaterState.installStage = 'launching';
   broadcastState();
+
+  const resolvedInstaller = updaterState.downloadedInstallerPath || getDownloadedInstallerPath();
+  const targetVersion = updaterState.updateInfo?.version || '';
+  if (
+    process.platform === 'win32' &&
+    resolvedInstaller &&
+    fs.existsSync(resolvedInstaller) &&
+    spawnStreamlabsUpdateSplash(resolvedInstaller, targetVersion, app.getPath('exe'))
+  ) {
+    logger.info(`[AutoUpdater] Streamlabs-style silent update splash spawned for v${targetVersion || 'latest'}`);
+    const exitTimer = setTimeout(() => {
+      logger.info('[AutoUpdater] Exiting main process cleanly for silent Streamlabs updater handoff');
+      if (app && typeof app.exit === 'function') {
+        app.exit(0);
+      }
+    }, 450);
+    if (exitTimer && typeof exitTimer.unref === 'function') {
+      exitTimer.unref();
+    }
+    return true;
+  }
 
   let launchSucceeded = false;
   try {

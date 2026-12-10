@@ -22,6 +22,7 @@ import os from 'os';
 
 let lastRamPressureAlertAt = 0;
 let cachedLaptopStatus: { isLaptop: boolean; chassisType?: number; hasBattery?: boolean } | null = null;
+let cachedDiskHealth: any[] = [];
 
 async function detectIsLaptop(): Promise<{ isLaptop: boolean; chassisType?: number; hasBattery?: boolean }> {
   if (cachedLaptopStatus) return cachedLaptopStatus;
@@ -546,7 +547,19 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
 
   // ── Clean RAM réel (EmptyWorkingSet Win32 sécurisé) ─────────────────────────
   ipcMain.handle('perf:clean-ram', async () => {
-    return await trimSystemMemoryWorkingSets();
+    const res = await trimSystemMemoryWorkingSets();
+    if (res?.success && res.freedMb >= 200) {
+      notificationManager.emit({
+        category: 'maintenance',
+        severity: 'info',
+        tone: 'success',
+        title: 'Mémoire vive libérée',
+        message: `${res.freedFormatted} libérés sur le working set des applications en veille.`,
+        dedupKey: 'perf-ram-trimmed',
+        actionTarget: { tab: 'performance' },
+      });
+    }
+    return res;
   });
 
   // ── EmptyWorkingSet Expérimental (Lot 2 / Phase 9) ──────────────────────────
@@ -723,7 +736,7 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
       $out | ConvertTo-Json -Depth 4 -Compress
     `;
     try {
-      const res = await runPowerShell(script, { asJson: true, timeout: 9000 });
+      const res = await runPowerShell(script, { asJson: true, timeout: 15000 });
       let rawDisks = res.data || [];
       if (!Array.isArray(rawDisks)) rawDisks = rawDisks ? [rawDisks] : [];
 
@@ -801,9 +814,15 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
         firstLetter(a).localeCompare(firstLetter(b)) ||
         (a.diskNumber ?? 0) - (b.diskNumber ?? 0));
 
+      if (disks.length > 0) {
+        cachedDiskHealth = disks;
+      } else if (cachedDiskHealth.length > 0) {
+        return { success: true, disks: cachedDiskHealth, cached: true };
+      }
+
       return { success: true, disks };
     } catch {
-      return { success: true, disks: [] };
+      return { success: true, disks: cachedDiskHealth.length > 0 ? cachedDiskHealth : [] };
     }
   });
 

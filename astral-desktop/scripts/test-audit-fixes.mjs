@@ -836,6 +836,34 @@ await runTest('31. EGLv2 Fortnite detection, deep Binaries/Win64 EXE scan, Xbox 
   assert.ok(pmSrc.includes('FPS_WINDOW_MS') && pmSrc.includes('IGNORED_FPS_PROCESSES') && pmSrc.includes('strictProcessFilter'), 'PresentMonEngine must smooth FPS over sliding window and isolate processes');
 });
 
+await runTest('32. v1.0.7 fixes: anti-flap game loop, network ICMP/DNS/stack telemetry, disk-card cleanup UI, RAM countdown & Streamlabs splash updater', () => {
+  const netSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/network.ts'), 'utf8');
+  for (const marker of ['isOptimized', 'interfaceName:', 'dnsId:', 'ping.exe', "category: 'network'"]) {
+    assert.ok(netSrc.includes(marker), `network.ts missing v1.0.7 marker: ${marker}`);
+  }
+
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  for (const marker of ['missedTargetPolls', 'isPidAliveFast', 'cachedHardwareInfo', 'System\\\\BIOS']) {
+    assert.ok(gamingSrc.includes(marker), `gaming.ts missing v1.0.7 marker: ${marker}`);
+  }
+
+  const pmSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/presentmonEngine.ts'), 'utf8');
+  assert.ok(pmSrc.includes("'--help'") && pmSrc.includes('2500'), 'PresentMonEngine must probe --help and use fast 2500ms fallback');
+
+  const idxSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/index.ts'), 'utf8');
+  assert.ok(idxSrc.includes('ready-to-show') && idxSrc.includes('showInactive()'), 'Overlay window must reinforce topmost + showInactive');
+
+  const perfTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/PerformanceTab.tsx'), 'utf8');
+  assert.ok(perfTabSrc.includes('Sélection des disques à nettoyer') && perfTabSrc.includes('selectedDriveLetters') && perfTabSrc.includes('loadingHardware'), 'PerformanceTab must use disk selection cards and hardware loading spinner');
+  assert.ok(!perfTabSrc.includes('Nettoyage ciblé par lecteur'), 'Bottom Nettoyage ciblé par lecteur section must be removed');
+
+  const gamTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/GamingTab.tsx'), 'utf8');
+  assert.ok(gamTabSrc.includes('Boost auto RAM actif') && gamTabSrc.includes('Prochaine libération dans'), 'GamingTab RAM card must display live next-trim countdown');
+
+  const updSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/updater.ts'), 'utf8');
+  assert.ok(updSrc.includes('spawnStreamlabsUpdateSplash') && updSrc.includes('VANGUARD_UPDATER_INSTALLER') && updSrc.includes("'/S'"), 'updater.ts must support Streamlabs-style silent splash updater');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

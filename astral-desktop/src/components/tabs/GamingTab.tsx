@@ -555,6 +555,32 @@ export default function GamingTab({
               </div>
             </div>
 
+            {gamingActive && autoFreeRam && (() => {
+              const elapsedCycle = lastRamTrim?.at
+                ? Math.max(0, Math.floor((Date.now() - lastRamTrim.at) / 1000))
+                : sessionSec;
+              const nextRamSec = Math.max(1, ramIntervalSec - (elapsedCycle % Math.max(1, ramIntervalSec)));
+              return (
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 11.5,
+                    color: 'var(--a1)',
+                    background: 'rgba(var(--a1r), 0.08)',
+                    border: '1px solid rgba(var(--a1r), 0.22)',
+                    borderRadius: 8,
+                    padding: '6px 10px',
+                  }}
+                >
+                  <span>Boost auto RAM actif</span>
+                  <b>Prochaine libération dans {fmtDuration(nextRamSec)}</b>
+                </div>
+              );
+            })()}
+
             <button type="button" className="btn btn-primary" onClick={handleCleanRam} disabled={cleaningRam} style={{ justifyContent: 'center' }}>
               {cleaningRam ? (
                 <>

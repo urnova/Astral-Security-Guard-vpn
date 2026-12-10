@@ -4,6 +4,7 @@ import path from 'path';
 import os from 'os';
 import * as electron from 'electron';
 const app = (electron as any)?.app || (electron as any)?.default?.app;
+import cp from 'child_process';
 import https from 'https';
 import dns from 'dns';
 import { runPowerShell } from './psHelper';
@@ -13,6 +14,7 @@ import { executePrivilegedAction } from './privilegedHelper';
 import { measureTcpProbe } from './nativePing';
 import { loadPreferences, savePreferences } from './profile';
 import { SpeedtestExecutor } from './speedtestEngine';
+import { notificationManager } from './notificationManager';
 
 const speedtestExecutor = new SpeedtestExecutor();
 let currentRunToken = 0;
@@ -111,9 +113,17 @@ export function setupNetworkIPC(win: BrowserWindow) {
       `;
       const res = await runPowerShell(script, { asJson: true, timeout: 4000 });
       if (res.success && res.data) {
+        const d = res.data;
+        const autotune = String(d.autotuning || d.autotuningLevel || '').toLowerCase();
+        const isOptimized = typeof d.isOptimized === 'boolean'
+          ? d.isOptimized
+          : (autotune === 'normal' || autotune === 'highlyrestricted');
         return {
           success: true,
-          stack: res.data,
+          stack: {
+            ...d,
+            isOptimized,
+          },
         };
       }
       return {
@@ -208,6 +218,15 @@ export function setupNetworkIPC(win: BrowserWindow) {
             },
           });
         } catch {}
+        notificationManager.emit({
+          category: 'network',
+          severity: 'info',
+          tone: 'success',
+          title: 'Pile TCP/IP optimisée',
+          message: 'Autotuning normal, RSS activé et cache DNS purgé.',
+          dedupKey: 'network-optimize',
+          actionTarget: { tab: 'network' },
+        });
         return {
           success: true,
           message: 'Optimisation réseau réussie : autotuning normal, RSS activé, cache DNS purgé.',
@@ -354,19 +373,25 @@ export function setupNetworkIPC(win: BrowserWindow) {
     logger.info('[Network] Purge immédiate du cache DNS Windows...');
     try {
       const vpnCoex = await detectThirdPartyVpn();
-      if (vpnCoex.thirdPartyActive) {
-        return {
-          success: false,
-          blockedByVpn: true,
-          thirdPartyVpnPreserved: vpnCoex.vpnName,
-          error: `${vpnCoex.vpnName || 'Un VPN tiers'} est actif et gère la résolution DNS. Purge DNS ignorée pour éviter toute coupure dans votre navigateur.`,
-        };
-      }
-
       try {
         const helperRes = await executePrivilegedAction('FLUSH_DNS', {});
         if (helperRes.success) {
-          return { success: true, message: 'Cache de résolution DNS Windows purgé via Helper.' };
+          notificationManager.emit({
+            category: 'network',
+            severity: 'info',
+            tone: 'success',
+            title: 'Cache DNS purgé',
+            message: vpnCoex.thirdPartyActive
+              ? `Cache Windows vidé (tunnel ${vpnCoex.vpnName || 'VPN'} conservé).`
+              : 'Le cache de résolution DNS Windows a été vidé.',
+            dedupKey: 'network-flush-dns',
+            actionTarget: { tab: 'network' },
+          });
+          return {
+            success: true,
+            thirdPartyVpnPreserved: vpnCoex.thirdPartyActive ? vpnCoex.vpnName : undefined,
+            message: 'Cache de résolution DNS Windows purgé via Helper.',
+          };
         }
       } catch {}
 
@@ -375,8 +400,23 @@ export function setupNetworkIPC(win: BrowserWindow) {
         ipconfig /flushdns | Out-Null
         [PSCustomObject]@{ flushed = $true } | ConvertTo-Json -Compress
       `;
-      await runPowerShell(script, { asJson: true, timeout: 3500 });
-      return { success: true, message: 'Cache de résolution DNS Windows purgé avec succès.' };
+      await runPowerShell(script, { asJson: true, timeout: 4500 });
+      notificationManager.emit({
+        category: 'network',
+        severity: 'info',
+        tone: 'success',
+        title: 'Cache DNS purgé',
+        message: vpnCoex.thirdPartyActive
+          ? `Cache Windows vidé (tunnel ${vpnCoex.vpnName || 'VPN'} conservé).`
+          : 'Le cache de résolution DNS Windows a été vidé.',
+        dedupKey: 'network-flush-dns',
+        actionTarget: { tab: 'network' },
+      });
+      return {
+        success: true,
+        thirdPartyVpnPreserved: vpnCoex.thirdPartyActive ? vpnCoex.vpnName : undefined,
+        message: 'Cache de résolution DNS Windows purgé avec succès.',
+      };
     } catch (err: any) {
       return { success: false, error: err.message };
     }
@@ -688,6 +728,7 @@ export function setupNetworkIPC(win: BrowserWindow) {
         savePreferences({
           network: {
             ...(pCurrent.network || {}),
+            selectedDns: cleanDns || (isAuto ? 'auto' : 'custom'),
             lastAppliedDns: {
               adapterName: detectedAdapterName,
               isDhcp: isAuto,
@@ -697,6 +738,17 @@ export function setupNetworkIPC(win: BrowserWindow) {
           },
         });
       } catch {}
+      notificationManager.emit({
+        category: 'network',
+        severity: 'info',
+        tone: 'success',
+        title: isAuto ? 'DNS automatique rétabli' : 'Serveur DNS appliqué',
+        message: isAuto
+          ? `Configuration DHCP restaurée sur ${detectedAdapterName}.`
+          : `DNS ${primary} appliqué sur ${detectedAdapterName}.`,
+        dedupKey: `network-dns-${isAuto ? 'auto' : primary}`,
+        actionTarget: { tab: 'network' },
+      });
     }
 
     return {
@@ -897,12 +949,23 @@ export function setupNetworkIPC(win: BrowserWindow) {
   ipcMain.handle('network:get-diagnostics', async () => {
     try {
       const script = `
-        $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-          $_.Status -eq 'Up' -and
-          $_.InterfaceDescription -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|Loopback' -and
-          $_.Name -notmatch 'Nord|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|vEthernet'
-        } | Select-Object -First 1
-
+        $vpnPattern = 'Nord|NordLynx|TAP|Wintun|WireGuard|Tailscale|Proton|Express|Surfshark|Mullvad|Cloudflare|Virtual|Hyper-V|VMware|Loopback|vEthernet'
+        $defaultRoutes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
+        $adapter = $null
+        foreach ($rt in $defaultRoutes) {
+          $cand = Get-NetAdapter -InterfaceIndex $rt.InterfaceIndex -ErrorAction SilentlyContinue
+          if ($cand -and $cand.Status -eq 'Up' -and $cand.InterfaceDescription -notmatch $vpnPattern -and $cand.Name -notmatch $vpnPattern) {
+            $adapter = $cand
+            break
+          }
+        }
+        if (-not $adapter) {
+          $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.Status -eq 'Up' -and
+            $_.InterfaceDescription -notmatch $vpnPattern -and
+            $_.Name -notmatch $vpnPattern
+          } | Sort-Object LinkSpeed -Descending | Select-Object -First 1
+        }
         if (-not $adapter) {
           $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
         }
@@ -910,31 +973,30 @@ export function setupNetworkIPC(win: BrowserWindow) {
         $ip = $null
         $gw = $null
         $dns = @()
-        $ipv6Active = $false
+        $ipv6State = 'unknown'
         if ($adapter) {
-          $ipObj = Get-NetIPAddress -InterfaceAlias $adapter.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254*' } | Select-Object -First 1
+          $ipObj = Get-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254*' } | Select-Object -First 1
           if ($ipObj) { $ip = $ipObj.IPAddress }
-          $gwObj = Get-NetRoute -InterfaceAlias $adapter.Name -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($gwObj) { $gw = $gwObj.NextHop }
-          $dnsAddresses = Get-DnsClientServerAddress -InterfaceAlias $adapter.Name -AddressFamily IPv4 -ErrorAction SilentlyContinue
+          $gwObj = Get-NetRoute -InterfaceIndex $adapter.InterfaceIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1
+          if ($gwObj -and $gwObj.NextHop -and $gwObj.NextHop -ne '0.0.0.0') { $gw = $gwObj.NextHop }
+          $dnsAddresses = Get-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
           if ($dnsAddresses -and $dnsAddresses.ServerAddresses) {
             $dns = $dnsAddresses.ServerAddresses
           }
           $v6Binding = Get-NetAdapterBinding -InterfaceAlias $adapter.Name -ComponentID 'ms_tcpip6' -ErrorAction SilentlyContinue
-          $ipv6State = 'unknown'
           if ($v6Binding) {
             $ipv6State = if ($v6Binding.Enabled) { 'enabled' } else { 'disabled' }
           }
         }
 
         $dnsStr = ($dns -join ', ')
-        $friendlyDns = 'Automatique (DHCP)'
-        if ($dnsStr -match '8\\.8\\.8\\.8') { $friendlyDns = 'Google Public DNS (8.8.8.8)' }
-        elseif ($dnsStr -match '1\\.1\\.1\\.1') { $friendlyDns = 'Cloudflare DNS (1.1.1.1)' }
-        elseif ($dnsStr -match '9\\.9\\.9\\.9') { $friendlyDns = 'Quad9 (9.9.9.9)' }
-        elseif ($dnsStr -match '208\\.67') { $friendlyDns = 'Cisco OpenDNS' }
-        elseif ($dnsStr) { $friendlyDns = $dnsStr }
-        else { $friendlyDns = 'Non configuré' }
+        $dnsId = 'auto'
+        $friendlyDns = 'Automatique (Box FAI)'
+        if ($dnsStr -match '8\\.8\\.8\\.8|8\\.8\\.4\\.4') { $dnsId = 'google'; $friendlyDns = 'Google Public DNS (8.8.8.8)' }
+        elseif ($dnsStr -match '1\\.1\\.1\\.1|1\\.0\\.0\\.1') { $dnsId = 'cloudflare'; $friendlyDns = 'Cloudflare DNS (1.1.1.1)' }
+        elseif ($dnsStr -match '9\\.9\\.9\\.9|149\\.112\\.112\\.112') { $dnsId = 'quad9'; $friendlyDns = 'Quad9 (9.9.9.9)' }
+        elseif ($dnsStr -match '208\\.67') { $dnsId = 'opendns'; $friendlyDns = 'Cisco OpenDNS' }
+        elseif ($dnsStr) { $dnsId = 'custom'; $friendlyDns = $dnsStr }
 
         [PSCustomObject]@{
           adapterName = if ($adapter) { $adapter.Name } else { 'Inconnu' }
@@ -944,13 +1006,14 @@ export function setupNetworkIPC(win: BrowserWindow) {
           localIp     = $ip
           gateway     = $gw
           dnsServers  = $dnsStr
+          dnsId       = $dnsId
           friendlyDns = $friendlyDns
           ipv6State   = $ipv6State
           ipv6Active  = ($ipv6State -eq 'enabled')
         } | ConvertTo-Json -Compress
       `;
 
-      const res = await runPowerShell(script, { asJson: true, timeout: 4000 });
+      const res = await runPowerShell(script, { asJson: true, timeout: 8500 });
       const d = res.data || {};
 
       let isp = '';
@@ -961,10 +1024,10 @@ export function setupNetworkIPC(win: BrowserWindow) {
             let body = '';
             r.on('data', chunk => body += chunk);
             r.on('end', () => {
-              const ipMatch = body.match(/ip=([^\\r\\n]+)/);
+              const ipMatch = body.match(/ip=([^\r\n]+)/);
               if (ipMatch) externalIp = ipMatch[1].trim();
-              const locMatch = body.match(/loc=([^\\r\\n]+)/);
-              const coloMatch = body.match(/colo=([^\\r\\n]+)/);
+              const locMatch = body.match(/loc=([^\r\n]+)/);
+              const coloMatch = body.match(/colo=([^\r\n]+)/);
               if (coloMatch) {
                 isp = `Point Edge ${coloMatch[1].trim()} (${locMatch ? locMatch[1].trim() : 'FR'})`;
               }
@@ -984,19 +1047,46 @@ export function setupNetworkIPC(win: BrowserWindow) {
       };
 
       if (d.gateway && d.gateway !== '—' && d.gateway !== '') {
-        const pGw = await measureTcpProbe(d.gateway, 80, 500);
+        const pGw = await measureTcpProbe(d.gateway, 80, 450);
         if (pGw.success) {
           gwProbeResult = { status: 'ok', latencyMs: pGw.latencyMs, detail: `Port 80 TCP accessible (${pGw.latencyMs} ms)` };
         } else {
-          const pGwDns = await measureTcpProbe(d.gateway, 53, 500);
+          const pGwDns = await measureTcpProbe(d.gateway, 53, 450);
           if (pGwDns.success) {
             gwProbeResult = { status: 'ok', latencyMs: pGwDns.latencyMs, detail: `Port 53 TCP accessible (${pGwDns.latencyMs} ms)` };
           } else {
-            gwProbeResult = {
-              status: 'unavailable',
-              latencyMs: null,
-              detail: 'Ports TCP 80/53 fermés ou filtrés par la box (service local indisponible)',
-            };
+            // Repli ICMP natif (ping.exe) quand la box filtre les ports TCP locaux 80/53
+            const icmpGw = await new Promise<{ success: boolean; latencyMs: number | null }>((resolve) => {
+              cp.execFile(
+                'ping.exe',
+                ['-n', '1', '-w', '600', String(d.gateway)],
+                { timeout: 1200, windowsHide: true },
+                (err, stdout) => {
+                  if (err && !stdout) return resolve({ success: false, latencyMs: null });
+                  const txt = String(stdout || '');
+                  const m = txt.match(/(?:temps|time)\s*[=<]\s*(\d+)\s*ms/i);
+                  if (m) {
+                    const ms = Math.max(1, parseInt(m[1], 10));
+                    return resolve({ success: true, latencyMs: ms });
+                  }
+                  if (/TTL=/i.test(txt)) return resolve({ success: true, latencyMs: 1 });
+                  resolve({ success: false, latencyMs: null });
+                }
+              );
+            });
+            if (icmpGw.success && icmpGw.latencyMs !== null) {
+              gwProbeResult = {
+                status: 'ok',
+                latencyMs: icmpGw.latencyMs,
+                detail: `ICMP Ping box (${icmpGw.latencyMs} ms)`,
+              };
+            } else {
+              gwProbeResult = {
+                status: 'unavailable',
+                latencyMs: null,
+                detail: 'Box joignable mais ICMP et TCP 80/53 filtrés',
+              };
+            }
           }
         }
       }
@@ -1004,15 +1094,20 @@ export function setupNetworkIPC(win: BrowserWindow) {
       const pCloudflare = await measureTcpProbe('1.1.1.1', 443, 600);
       const pGoogle = await measureTcpProbe('8.8.8.8', 443, 600);
 
+      const ifaceLabel = d.adapterName && d.adapterName !== 'Inconnu' ? d.adapterName : 'Interface active';
       return {
         success: true,
-        adapterName: d.adapterName || 'Interface active',
-        interface: d.description ? `${d.adapterName} (${d.description})` : (d.adapterName || 'Interface active'),
+        adapterName: ifaceLabel,
+        interfaceName: ifaceLabel,
+        interface: d.description ? `${ifaceLabel} (${d.description})` : ifaceLabel,
         localIp: d.localIp || '—',
+        ip: d.localIp || '—',
         externalIp: externalIp || undefined,
         gateway: d.gateway || '—',
-        dns: d.friendlyDns || 'Non configuré',
+        dns: d.friendlyDns || 'Automatique (Box FAI)',
+        dnsId: d.dnsId || 'auto',
         dnsServer: d.dnsServers || '',
+        dnsServers: d.dnsServers || '',
         isp: isp || 'Non résolu',
         provider: isp || 'Non résolu',
         macAddress: d.macAddress || '—',
@@ -1031,7 +1126,7 @@ export function setupNetworkIPC(win: BrowserWindow) {
           },
           cloudflareMs: pCloudflare.latencyMs,
           google: {
-            target: '8.8.8.8:53',
+            target: '8.8.8.8:443',
             protocol: 'TCP Handshake',
             latencyMs: pGoogle.latencyMs,
             success: pGoogle.success,

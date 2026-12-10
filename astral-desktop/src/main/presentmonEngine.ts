@@ -209,11 +209,13 @@ export class PresentMonEngine {
 
     let detectedVersion = 'installé (version non déterminée)';
     try {
-      const out = cp.execFileSync(bin, ['--version'], { timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      const match = /(\d+\.\d+[\.\d]*)/.exec(out);
+      const out = cp.execFileSync(bin, ['--help'], { timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const match = /PresentMon\s+(\d+\.\d+[\.\d]*)/i.exec(out) || /(\d+\.\d+[\.\d]*)/.exec(out);
       if (match) detectedVersion = match[1];
-    } catch {
-      detectedVersion = 'installé (version non déterminée)';
+    } catch (err: any) {
+      const out = `${err?.stdout || ''}\n${err?.stderr || ''}`;
+      const match = /PresentMon\s+(\d+\.\d+[\.\d]*)/i.exec(out);
+      if (match) detectedVersion = match[1];
     }
 
     this.cachedVersion = { binPath: bin, version: detectedVersion };
@@ -341,7 +343,7 @@ export class PresentMonEngine {
             logger.info(`[PresentMon] Aucun échantillon reçu via PID ${expectedPid}, bascule sur filtre ETW par nom (${processName})...`);
             this.startCapture(0, processName, onMetricsUpdate, processName);
           }
-        }, 4500);
+        }, 2500);
       }
 
       return true;

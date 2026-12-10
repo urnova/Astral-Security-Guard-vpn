@@ -42,6 +42,7 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
 
   const [netInfo, setNetInfo] = useState<any>(null);
   const [stackOptimized, setStackOptimized] = useState(false);
+  const [stackDetails, setStackDetails] = useState<any>(null);
   const [selectedDns, setSelectedDns] = useState('auto');
   const [dnsBenchmarks, setDnsBenchmarks] = useState<Record<string, { latencyMs: number | null; status: string }>>({});
   const [benchmarkingDns, setBenchmarkingDns] = useState(false);
@@ -65,10 +66,12 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
       .then((d: any) => {
         if (!d) return;
         setNetInfo(d);
-        if (d.dns?.includes('8.8.8.8')) setSelectedDns('google');
-        else if (d.dns?.includes('1.1.1.1')) setSelectedDns('cloudflare');
-        else if (d.dns?.includes('9.9.9.9')) setSelectedDns('quad9');
-        else if (d.dns?.includes('208.67')) setSelectedDns('opendns');
+        if (d.dnsId) {
+          setSelectedDns(d.dnsId);
+        } else if (d.dns?.includes('8.8.8.8') || d.dnsServer?.includes('8.8.8.8')) setSelectedDns('google');
+        else if (d.dns?.includes('1.1.1.1') || d.dnsServer?.includes('1.1.1.1')) setSelectedDns('cloudflare');
+        else if (d.dns?.includes('9.9.9.9') || d.dnsServer?.includes('9.9.9.9')) setSelectedDns('quad9');
+        else if (d.dns?.includes('208.67') || d.dnsServer?.includes('208.67')) setSelectedDns('opendns');
         else setSelectedDns('auto');
       })
       .catch(() => {});
@@ -77,7 +80,10 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
   const loadStackStatus = () => {
     api?.getTcpStackStatus?.()
       .then((res: any) => {
-        if (res?.success) setStackOptimized(Boolean(res.isOptimized));
+        if (res?.success) {
+          setStackOptimized(Boolean(res.isOptimized));
+          if (res.stack) setStackDetails(res.stack);
+        }
       })
       .catch(() => {});
   };
@@ -90,7 +96,6 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
     api?.getProfile?.()
       .then((prof: any) => {
         if (prof?.lastSpeedResult) setSpeedResult(prof.lastSpeedResult);
-        if (prof?.network?.selectedDns) setSelectedDns(prof.network.selectedDns);
       })
       .catch(() => {});
 
@@ -316,7 +321,7 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
   const downVal = liveDownMbps ?? speedResult?.downloadMbps;
   const upVal = liveUpMbps ?? speedResult?.uploadMbps;
   const overallGrade = speedResult?.report?.overallGrade;
-  const dnsLabel = DNS_PRESETS.find((d) => d.id === selectedDns)?.name || 'Automatique';
+  const dnsLabel = netInfo?.dns || DNS_PRESETS.find((d) => d.id === selectedDns)?.name || 'Automatique (Box FAI)';
 
   return (
     <div className="page-scroll">
@@ -370,9 +375,11 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
           <div className="card" style={{ padding: '14px 16px' }}>
             <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase' }}>Interface active</span>
             <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--fg-1)', marginTop: 4, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {netInfo?.interfaceName || 'Détection…'}
+              {netInfo?.interfaceName || netInfo?.adapterName || 'Détection…'}
             </div>
-            <span style={{ fontSize: 11, color: 'var(--muted)' }}>IP locale : {netInfo?.ip || '—'}</span>
+            <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+              IP locale : {netInfo?.ip || netInfo?.localIp || '—'}
+            </span>
           </div>
 
           <div className="card" style={{ padding: '14px 16px' }}>
@@ -381,22 +388,30 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
               {speedResult?.pingMs ? `${speedResult.pingMs} ms` : netInfo?.probes?.cloudflareMs ? `${netInfo.probes.cloudflareMs} ms` : '—'}
             </div>
             <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-              {speedResult?.jitterMs ? `Variation : ${speedResult.jitterMs} ms` : 'Vers Internet'}
+              {speedResult?.jitterMs ? `Variation : ${speedResult.jitterMs} ms` : netInfo?.isp && netInfo.isp !== 'Non résolu' ? netInfo.isp : 'Vers Internet'}
             </span>
           </div>
 
           <div className="card" style={{ padding: '14px 16px' }}>
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase' }}>Serveur DNS</span>
-            <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--fg-1)', marginTop: 4 }}>{dnsLabel}</div>
-            <span style={{ fontSize: 11, color: 'var(--muted)' }}>Résolution des sites web</span>
+            <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase' }}>Serveur DNS actif</span>
+            <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--fg-1)', marginTop: 4, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {dnsLabel}
+            </div>
+            <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+              {netInfo?.dnsServer ? netInfo.dnsServer : 'Résolution des noms de domaine'}
+            </span>
           </div>
 
           <div className="card" style={{ padding: '14px 16px' }}>
-            <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase' }}>Profil Windows</span>
+            <span style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--muted)', textTransform: 'uppercase' }}>Optimisation TCP/IP</span>
             <div style={{ fontSize: 14, fontWeight: 700, color: stackOptimized ? 'var(--ok)' : 'var(--fg-1)', marginTop: 4 }}>
-              {stackOptimized ? 'Optimisé' : 'Standard'}
+              {stackOptimized ? 'Optimisée' : 'Standard Windows'}
             </div>
-            <span style={{ fontSize: 11, color: 'var(--muted)' }}>Réglages TCP/IP actifs</span>
+            <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+              {typeof stackDetails?.dnsCacheEntries === 'number'
+                ? `${stackDetails.dnsCacheEntries} entrées en cache DNS`
+                : 'Réglages réseau du système'}
+            </span>
           </div>
         </div>
 
@@ -492,32 +507,42 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
                 <div style={{ padding: '12px 14px', borderRadius: 'var(--r-sm)', border: '1px solid var(--line)', background: 'rgba(255,255,255,0.02)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                  <div>
-                    <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>Accélérer les échanges Windows</b>
-                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Optimise la pile TCP/IP pour limiter les micro-coupures en jeu et navigation.</div>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>Optimiser la pile TCP/IP</b>
+                      <span className={`chip ${stackOptimized ? 'ok' : 'idle'}`} style={{ fontSize: 10 }}>
+                        {stackOptimized ? 'Optimisée' : 'Standard'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Active RSS + autotuning normal pour stabiliser la latence en jeu.</div>
                   </div>
                   <button type="button" className="btn btn-primary btn-xs" onClick={handleOptimizeTcp} disabled={actionInProgress !== null}>
-                    {stackOptimized ? 'Réappliquer' : 'Optimiser'}
+                    {actionInProgress === 'optimizeTcp' ? 'Application…' : stackOptimized ? 'Réappliquer' : 'Optimiser'}
                   </button>
                 </div>
 
                 <div style={{ padding: '12px 14px', borderRadius: 'var(--r-sm)', border: '1px solid var(--line)', background: 'rgba(255,255,255,0.02)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                  <div>
-                    <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>Vider le cache de navigation (DNS)</b>
-                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Utile si une page web ne charge plus ou met du temps à s’ouvrir.</div>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>Vider le cache DNS</b>
+                      {typeof stackDetails?.dnsCacheEntries === 'number' && (
+                        <span className="chip acc" style={{ fontSize: 10 }}>{stackDetails.dnsCacheEntries} entrées</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Corrige les pages qui ne chargent pas ou les noms de domaine obsolètes.</div>
                   </div>
-                  <button type="button" className="btn btn-ghost btn-xs" onClick={handleFlushDns} disabled={actionInProgress !== null}>
-                    Purger
+                  <button type="button" className="btn btn-secondary btn-xs" onClick={handleFlushDns} disabled={actionInProgress !== null}>
+                    {actionInProgress === 'flushDns' ? 'Purge…' : 'Purger'}
                   </button>
                 </div>
 
                 <div style={{ padding: '12px 14px', borderRadius: 'var(--r-sm)', border: '1px solid var(--line)', background: 'rgba(255,255,255,0.02)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                   <div>
-                    <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>Rétablir les paramètres d’origine</b>
-                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Annule les optimisations TCP et remet votre DNS d’avant.</div>
+                    <b style={{ fontSize: 13, color: 'var(--fg-1)' }}>Rétablir les réglages Windows d’origine</b>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>Restaure la configuration TCP/IP et les DNS enregistrés avant Vanguard.</div>
                   </div>
                   <button type="button" className="btn btn-ghost btn-xs" onClick={() => handleRestoreDefaults(false)} disabled={actionInProgress !== null}>
-                    <RotateCcw size={12} /> Rétablir
+                    <RotateCcw size={12} /> {actionInProgress === 'restore' ? 'En cours…' : 'Rétablir'}
                   </button>
                 </div>
               </div>
@@ -556,10 +581,16 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
                 TEMPS DE RÉPONSE DIRECTS
               </span>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
-                <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--line)', textAlign: 'center' }}>
-                  <small style={{ fontSize: 10.5, color: 'var(--muted)', display: 'block' }}>Box / Routeur</small>
+                <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--line)', textAlign: 'center' }} title={netInfo?.probes?.gateway?.detail || ''}>
+                  <small style={{ fontSize: 10.5, color: 'var(--muted)', display: 'block' }}>
+                    Box / Routeur {netInfo?.gateway && netInfo.gateway !== '—' ? `(${netInfo.gateway})` : ''}
+                  </small>
                   <b style={{ fontSize: 12.5, color: netInfo?.probes?.gateway?.status === 'ok' ? 'var(--ok)' : 'var(--muted)' }}>
-                    {netInfo?.probes?.gateway?.latencyMs != null ? `${netInfo.probes.gateway.latencyMs} ms` : '—'}
+                    {netInfo?.probes?.gateway?.latencyMs != null
+                      ? `${netInfo.probes.gateway.latencyMs} ms`
+                      : netInfo?.gateway && netInfo.gateway !== '—'
+                      ? 'Ping filtré'
+                      : '—'}
                   </b>
                 </div>
                 <div style={{ padding: 8, borderRadius: 6, border: '1px solid var(--line)', textAlign: 'center' }}>

@@ -526,6 +526,20 @@ function queryRegistrySubkeysSafe(regPath: string): string {
   }
 }
 
+let cachedHardwareInfo: any = null;
+let missedTargetPolls = 0;
+
+function isPidAliveFast(pid: number): boolean {
+  if (!pid || pid <= 4) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    // Sous Windows, EPERM signifie que le processus existe (protégé / élevé / EasyAntiCheat)
+    return e?.code === 'EPERM';
+  }
+}
+
 async function queryRunningProcessesForGames(): Promise<RunningProcessCandidate[]> {
   try {
     const script = `
@@ -539,10 +553,31 @@ async function queryRunningProcessesForGames(): Promise<RunningProcessCandidate[
       }
       @($out) | ConvertTo-Json -Compress
     `;
-    const res = await runPowerShell<any>(script, { asJson: true, timeout: 3500 });
-    if (!res?.success || !res.data) return [];
-    const arr = Array.isArray(res.data) ? res.data : [res.data];
-    return arr.filter((p: any) => p && p.pid && p.name);
+    const res = await runPowerShell<any>(script, { asJson: true, timeout: 7000 });
+    if (res?.success && res.data) {
+      const arr = Array.isArray(res.data) ? res.data : [res.data];
+      const valid = arr.filter((p: any) => p && p.pid && p.name);
+      if (valid.length > 0) return valid;
+    }
+  } catch {}
+
+  // Secours natif ultra-rapide si PowerShell expire sous forte charge CPU en jeu
+  try {
+    const csvOut = child_process.execFileSync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+    });
+    const list: RunningProcessCandidate[] = [];
+    for (const line of csvOut.split(/\r?\n/)) {
+      const m = line.match(/^"([^"]+)","(\d+)"/);
+      if (m) {
+        const pid = parseInt(m[2], 10);
+        const name = m[1].replace(/\.exe$/i, '').trim();
+        if (pid > 4 && name) list.push({ pid, name, path: '', startTime: '' });
+      }
+    }
+    return list;
   } catch {
     return [];
   }
@@ -1012,31 +1047,31 @@ export function setupGamingIPC(
 
   // ── Hardware Information (CPU, GPU, RAM, Motherboard, BIOS, Drivers) ─────
   ipcMain.handle('gaming:get-hardware-info', async () => {
+    const totalRamGB = Math.max(1, Math.round(os.totalmem() / (1024 * 1024 * 1024)));
     const script = `
-      $gpus = Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, DriverDate, AdapterRAM, VideoProcessor
-      $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors
-      $ram = (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property Capacity -Sum).Sum
-      $mb = Get-CimInstance Win32_BaseBoard | Select-Object -First 1 Manufacturer, Product, SerialNumber
-      $bios = Get-CimInstance Win32_BIOS | Select-Object -First 1 SMBIOSBIOSVersion, Manufacturer, ReleaseDate
+      $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name, DriverVersion, DriverDate, AdapterRAM, VideoProcessor
+      $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 Name, NumberOfCores, NumberOfLogicalProcessors
+      $mb = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 Manufacturer, Product, SerialNumber
+      $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1 SMBIOSBIOSVersion, Manufacturer, ReleaseDate
 
       [PSCustomObject]@{
-        gpus = $gpus
+        gpus = @($gpus)
         cpuName = if ($cpu) { $cpu.Name.Trim() } else { '' }
         cpuCores = if ($cpu) { $cpu.NumberOfCores } else { 0 }
         cpuThreads = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { 0 }
-        ramGB = if ($ram) { [Math]::Round($ram / 1GB) } else { 0 }
+        ramGB = ${totalRamGB}
         mbManufacturer = if ($mb) { [string]$mb.Manufacturer } else { '' }
         mbProduct = if ($mb) { [string]$mb.Product } else { '' }
         mbSerial = if ($mb) { [string]$mb.SerialNumber } else { '' }
         biosVersion = if ($bios) { [string]$bios.SMBIOSBIOSVersion } else { '' }
         biosManufacturer = if ($bios) { [string]$bios.Manufacturer } else { '' }
-        biosDate = if ($bios.ReleaseDate) { [string]$bios.ReleaseDate } else { '' }
+        biosDate = if ($bios -and $bios.ReleaseDate) { [string]$bios.ReleaseDate } else { '' }
       } | ConvertTo-Json -Depth 3 -Compress
     `;
 
     try {
-      const res = await runPowerShell<any>(script, { asJson: true, timeout: 8000 });
-      if (res.success && res.data) {
+      const res = await runPowerShell<any>(script, { asJson: true, timeout: 16000 });
+      if (res.success && res.data && (res.data.cpuName || res.data.mbProduct || (Array.isArray(res.data.gpus) && res.data.gpus.length > 0))) {
         const d = res.data;
         let rawGpus = d.gpus || [];
         if (!Array.isArray(rawGpus)) rawGpus = rawGpus ? [rawGpus] : [];
@@ -1143,7 +1178,7 @@ export function setupGamingIPC(
           }
         }
 
-        return {
+        const hardwareResult = {
           success: true,
           hardware: {
             gpuName: activeGpu.name,
@@ -1152,10 +1187,10 @@ export function setupGamingIPC(
             gpuDriverDate: activeGpu.driverDate,
             driverUrl: activeGpu.driverUrl,
             gpus,
-            cpuName: d.cpuName || 'Processeur hôte',
-            cpuCores: d.cpuCores || 0,
-            cpuThreads: d.cpuThreads || 0,
-            ramGB: d.ramGB || 0,
+            cpuName: d.cpuName || os.cpus()?.[0]?.model || 'Processeur hôte',
+            cpuCores: d.cpuCores || os.cpus()?.length || 0,
+            cpuThreads: d.cpuThreads || os.cpus()?.length || 0,
+            ramGB: d.ramGB || totalRamGB,
             motherboard: mbName,
             motherboardManufacturer: mbMfg,
             motherboardProduct: mbProd,
@@ -1167,10 +1202,64 @@ export function setupGamingIPC(
             isAsusMotherboard: mbLower.includes('asus'),
           },
         };
+        cachedHardwareInfo = hardwareResult;
+        return hardwareResult;
       }
     } catch (err: any) {
       logger.warn('[HardwareInfo] Erreur détection matériel :', err.message);
     }
+
+    if (cachedHardwareInfo) {
+      return cachedHardwareInfo;
+    }
+
+    // Secours rapide via Registre Windows BIOS/CPU si CIM WMI a expiré
+    try {
+      const biosReg = queryRegistrySubkeysSafe('HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS');
+      const mfgM = biosReg.match(/BaseBoardManufacturer\s+REG_SZ\s+([^\r\n]+)/i);
+      const prodM = biosReg.match(/BaseBoardProduct\s+REG_SZ\s+([^\r\n]+)/i);
+      const biosVerM = biosReg.match(/BIOSVersion\s+REG_SZ\s+([^\r\n]+)/i);
+      const biosRelM = biosReg.match(/BIOSReleaseDate\s+REG_SZ\s+([^\r\n]+)/i);
+      const mbMfg = mfgM?.[1]?.trim() || '';
+      const mbProd = prodM?.[1]?.trim() || '';
+      if (mbMfg || mbProd) {
+        const mbName = [mbMfg, mbProd].filter(Boolean).join(' ');
+        const mbLow = mbName.toLowerCase();
+        const biosUrl = mbLow.includes('asus')
+          ? 'https://www.asus.com/fr/support/'
+          : mbLow.includes('msi')
+          ? 'https://fr.msi.com/support'
+          : mbLow.includes('gigabyte')
+          ? 'https://www.gigabyte.com/fr/Support'
+          : 'https://www.google.com/search?q=' + encodeURIComponent(`${mbName} bios support officiel`);
+        const cpuModel = os.cpus()?.[0]?.model || 'Processeur hôte';
+        const fallbackHw = {
+          success: true,
+          hardware: {
+            gpuName: 'Contrôleur vidéo Windows',
+            gpuDriver: '—',
+            gpuDriverRaw: '',
+            gpuDriverDate: '',
+            driverUrl: 'https://www.nvidia.com/fr-fr/geforce/drivers/',
+            gpus: [],
+            cpuName: cpuModel,
+            cpuCores: os.cpus()?.length || 0,
+            cpuThreads: os.cpus()?.length || 0,
+            ramGB: totalRamGB,
+            motherboard: mbName,
+            motherboardManufacturer: mbMfg,
+            motherboardProduct: mbProd,
+            biosVersion: biosVerM?.[1]?.trim() || 'Non renseignée',
+            biosDate: biosRelM?.[1]?.trim() || '',
+            biosUrl,
+            biosCheckStatus: 'manual_check_required',
+            biosCheckReason: 'API propriétaire constructeur non disponible publiquement pour comparaison directe',
+            isAsusMotherboard: mbLow.includes('asus'),
+          },
+        };
+        return fallbackHw;
+      }
+    } catch {}
 
     // Honest fallback when detection fails: NO hardcoded user PC specs!
     return {
@@ -2334,13 +2423,16 @@ export function startGameDetection(
       if (!autoDetectEnabled && currentGameIdentity === null && cachedLibraryGames.length === 0) return;
 
       const procs = await queryRunningProcessesForGames();
+      // Ne jamais conclure qu'un jeu est fermé si l'interrogation processus a échoué/expiré
+      if (!procs || procs.length === 0) return;
+
       const targetPid = currentGameIdentity?.pid || 0;
       const targetName = currentGameIdentity?.name || '';
       const targetStartTime = currentGameIdentity?.startTime || '';
 
-      const targetAlive = targetPid > 0 && procs.some((p) =>
+      const pidInSnapshot = targetPid > 0 && procs.some((p) =>
         p.pid === targetPid &&
-        p.name.toLowerCase() === targetName.toLowerCase() &&
+        (!targetName || p.name.toLowerCase().replace(/\.exe$/, '') === targetName.toLowerCase().replace(/\.exe$/, '')) &&
         (!targetStartTime || !p.startTime || p.startTime === targetStartTime)
       );
 
@@ -2354,8 +2446,31 @@ export function startGameDetection(
         }
       }
 
-      // 1. Si un jeu boosté vient d'être fermé -> restauration automatique + notification
-      if (currentGameIdentity !== null && !targetAlive) {
+      // Même jeu encore actif sous un autre processus / PID (ex: Bootstrapper -> FortniteClient-Win64-Shipping) ou PID toujours vivant
+      const sameGameMatch = currentGameName
+        ? runningMatches.find((m) => m.gameName.toLowerCase() === currentGameName!.toLowerCase())
+        : undefined;
+      const targetAliveNow = Boolean(pidInSnapshot || sameGameMatch || (targetPid > 0 && isPidAliveFast(targetPid)));
+
+      if (targetAliveNow) {
+        missedTargetPolls = 0;
+        if (!pidInSnapshot && sameGameMatch && sameGameMatch.pid !== targetPid) {
+          currentGameIdentity = {
+            pid: sameGameMatch.pid,
+            name: sameGameMatch.processName,
+            startTime: sameGameMatch.startTime,
+          };
+          currentGamePID = sameGameMatch.pid;
+        }
+      } else if (currentGameIdentity !== null) {
+        missedTargetPolls += 1;
+        // Tolérance anti-clignotement (3 cycles = ~12 s hors ligne réels) avant fermeture du Boost
+        if (missedTargetPolls < 3) return;
+      }
+
+      // 1. Si un jeu boosté est confirmé fermé -> restauration automatique + notification
+      if (currentGameIdentity !== null && !targetAliveNow && missedTargetPolls >= 3) {
+        missedTargetPolls = 0;
         const closedName = currentGameName || currentGameIdentity.name;
         logger.info(`[Gaming] Jeu fermé (${closedName}, PID ${currentGameIdentity.pid}) -> restauration automatique.`);
         rejectedIdentities.delete(getProcessIdentityKey(currentGameIdentity));
@@ -2385,6 +2500,7 @@ export function startGameDetection(
 
       // 2. Si autoDetect est actif et qu'aucun jeu n'est encore suivi, booster le jeu de la bibliothèque lancé !
       if (autoDetectEnabled && currentGameIdentity === null && runningMatches.length > 0) {
+        missedTargetPolls = 0;
         const launched = runningMatches[0];
         const savedProfile = gameProfiles[launched.gameName];
         currentGameIdentity = {

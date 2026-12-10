@@ -363,6 +363,14 @@ export function createOverlay() {
   });
   overlayWin.setIgnoreMouseEvents(true, { forward: true });
   overlayWin.setAlwaysOnTop(true, 'screen-saver');
+  overlayWin.once('ready-to-show', () => {
+    try {
+      if (overlayWin && !overlayWin.isDestroyed()) {
+        overlayWin.setAlwaysOnTop(true, 'screen-saver');
+        overlayWin.showInactive();
+      }
+    } catch {}
+  });
 
   overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   overlayWin.webContents.on('will-navigate', (e) => e.preventDefault());
