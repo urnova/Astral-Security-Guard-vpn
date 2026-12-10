@@ -1,11 +1,13 @@
-import { BrowserWindow, ipcMain, shell, app } from 'electron';
+import { BrowserWindow, ipcMain, shell, app, nativeImage } from 'electron';
 import child_process from 'child_process';
 import https from 'https';
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
 import { runPowerShell } from './psHelper';
 import { logger } from './logger';
 import { gamingManager } from './gamingManager';
+import { trimSystemMemoryWorkingSets } from './performance';
 import { notificationManager } from './notificationManager';
 import { loadPreferences, savePreferences } from './profile';
 import { presentMonEngine, PresentMonMetrics } from './presentmonEngine';
@@ -76,28 +78,75 @@ export interface MatchedRunningGame {
   startTime?: string;
 }
 
+export interface OverlayControls {
+  show: () => void;
+  hide: () => void;
+  isOpen: () => boolean;
+}
+
 const HELPER_EXE_BLACKLIST = [
   'unins', 'crash', 'unitycrashhandler', 'ue4prereq', 'ueprereq', 'vc_redist',
   'dxsetup', 'easyanticheat', 'battleye', 'beclient', 'vanguard', 'socialclub',
   'redist', 'dotnet', 'updater', 'launcher_helper', 'webview', 'cefprocess',
+  'gamelaunchhelper', 'createdump', 'bootstrap',
 ];
+
+const SECONDARY_LAUNCHER_EXES = ['bootstrapper', 'launcher', 'gamelaunchhelper', '_eac', '_be'];
+
+export function collectGameExeAliases(gameDir: string, primaryExe?: string | null): string[] {
+  const aliases = new Set<string>();
+  const addExe = (fp?: string | null) => {
+    if (!fp) return;
+    const base = path.basename(fp, '.exe').toLowerCase().trim();
+    if (!base || base.length < 3) return;
+    if (HELPER_EXE_BLACKLIST.some((bad) => base.includes(bad))) return;
+    aliases.add(base);
+  };
+  addExe(primaryExe);
+  if (!gameDir || !fs.existsSync(gameDir)) return Array.from(aliases);
+  const scan = (dir: string, depth: number) => {
+    if (depth > 3 || aliases.size >= 16) return;
+    try {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        const low = ent.name.toLowerCase();
+        if (ent.isFile() && low.endsWith('.exe')) {
+          addExe(full);
+        } else if (
+          ent.isDirectory() &&
+          depth < 3 &&
+          !['redist', '_commonredist', 'directx', 'logs', 'cache', 'localization', 'movies', 'paks', 'plugins', 'thirdparty', 'saved', 'intermediate'].includes(low) &&
+          !(depth >= 1 && low === 'content')
+        ) {
+          scan(full, depth + 1);
+        }
+      }
+    } catch {}
+  };
+  scan(gameDir, 0);
+  return Array.from(aliases);
+}
 
 export function findBestGameExe(gameDir: string, gameName: string, hintExe?: string): string | null {
   try {
+    let hintCandidate: string | null = null;
     if (hintExe) {
       const fullHint = path.isAbsolute(hintExe) ? hintExe : path.join(gameDir, hintExe);
       if (fs.existsSync(fullHint) && fs.statSync(fullHint).isFile() && fullHint.toLowerCase().endsWith('.exe')) {
-        return fullHint;
+        const baseLow = path.basename(fullHint, '.exe').toLowerCase();
+        const isSecondaryHint = SECONDARY_LAUNCHER_EXES.some((s) => baseLow.includes(s));
+        if (!isSecondaryHint) return fullHint;
+        hintCandidate = fullHint;
       }
     }
-    if (!gameDir || !fs.existsSync(gameDir)) return null;
+    if (!gameDir || !fs.existsSync(gameDir)) return hintCandidate;
     const st = fs.statSync(gameDir);
     if (st.isFile() && gameDir.toLowerCase().endsWith('.exe')) return gameDir;
-    if (!st.isDirectory()) return null;
+    if (!st.isDirectory()) return hintCandidate;
 
     const candidates: string[] = [];
     const scanDir = (dir: string, depth: number) => {
-      if (depth > 2 || candidates.length >= 25) return;
+      if (depth > 3 || candidates.length >= 40) return;
       try {
         const entries = fs.readdirSync(dir, { withFileTypes: true });
         for (const ent of entries) {
@@ -107,7 +156,12 @@ export function findBestGameExe(gameDir: string, gameName: string, hintExe?: str
             if (!HELPER_EXE_BLACKLIST.some((bad) => low.includes(bad))) {
               candidates.push(full);
             }
-          } else if (ent.isDirectory() && depth < 2 && !['redist', '_commonredist', 'directx', 'logs', 'cache', 'localization'].includes(low)) {
+          } else if (
+            ent.isDirectory() &&
+            depth < 3 &&
+            !['redist', '_commonredist', 'directx', 'logs', 'cache', 'localization', 'movies', 'paks', 'plugins', 'thirdparty', 'saved', 'intermediate'].includes(low) &&
+            !(depth >= 1 && low === 'content')
+          ) {
             scanDir(full, depth + 1);
           }
         }
@@ -115,7 +169,7 @@ export function findBestGameExe(gameDir: string, gameName: string, hintExe?: str
     };
 
     scanDir(gameDir, 0);
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) return hintCandidate;
 
     const words = cleanGameTitle(gameName)
       .toLowerCase()
@@ -128,16 +182,19 @@ export function findBestGameExe(gameDir: string, gameName: string, hintExe?: str
       for (const w of words) {
         if (base.includes(w)) score += 10;
       }
-      if (base.includes('shipping') || base.includes('win64')) score += 4;
+      if (base.includes('shipping')) score += 26;
+      else if (base.includes('win64')) score += 10;
+      if (SECONDARY_LAUNCHER_EXES.some((s) => base.includes(s))) score -= 25;
       try {
         const sz = fs.statSync(exe).size;
-        if (sz > 5 * 1024 * 1024) score += 3;
+        if (sz > 25 * 1024 * 1024) score += 10;
+        else if (sz > 5 * 1024 * 1024) score += 4;
       } catch {}
       return { exe, score };
     });
 
     scored.sort((a, b) => b.score - a.score);
-    return scored[0].exe;
+    return scored[0]?.exe || hintCandidate;
   } catch {
     return null;
   }
@@ -151,48 +208,294 @@ export function matchRunningProcessesToLibrary(
   const matches: MatchedRunningGame[] = [];
   const matchedGameNames = new Set<string>();
 
-  for (const proc of processes) {
-    const procNameLow = String(proc.name || '').toLowerCase().replace(/\.exe$/, '');
-    const procPathLow = proc.path ? path.resolve(proc.path).toLowerCase() : '';
-    if (!procNameLow || EXCLUDED_PROCESSES.has(procNameLow) || CRITICAL_SYSTEM_PROCESSES.has(procNameLow)) continue;
-    if (HELPER_EXE_BLACKLIST.some((b) => procNameLow.includes(b))) continue;
+  for (const game of libraryGames) {
+    if (!game?.name || matchedGameNames.has(game.name)) continue;
+    const gameExeLow = game.exePath ? path.resolve(game.exePath).toLowerCase() : '';
+    const gameExeBase = game.exeName ? String(game.exeName).toLowerCase().replace(/\.exe$/, '') : '';
+    const gamePathLow = game.path ? path.resolve(game.path).toLowerCase() : '';
+    const aliases: string[] = Array.isArray(game.exeAliases) ? game.exeAliases.map((a: any) => String(a).toLowerCase()) : [];
 
-    for (const game of libraryGames) {
-      if (!game?.name || matchedGameNames.has(game.name)) continue;
-      const gameExeLow = game.exePath ? path.resolve(game.exePath).toLowerCase() : '';
-      const gameExeBase = game.exeName ? String(game.exeName).toLowerCase().replace(/\.exe$/, '') : '';
-      const gamePathLow = game.path ? path.resolve(game.path).toLowerCase() : '';
+    let bestProc: { proc: RunningProcessCandidate; rank: number } | null = null;
+
+    for (const proc of processes) {
+      const procNameLow = String(proc.name || '').toLowerCase().replace(/\.exe$/, '');
+      const procPathLow = proc.path ? path.resolve(proc.path).toLowerCase() : '';
+      if (!procNameLow || EXCLUDED_PROCESSES.has(procNameLow) || CRITICAL_SYSTEM_PROCESSES.has(procNameLow)) continue;
+      if (HELPER_EXE_BLACKLIST.some((b) => procNameLow.includes(b))) continue;
 
       const byExactExePath = Boolean(procPathLow && gameExeLow && procPathLow === gameExeLow);
+      const byExactExeName = Boolean(gameExeBase && gameExeBase.length >= 3 && procNameLow === gameExeBase);
       const byInstallDir = Boolean(
         procPathLow &&
         gamePathLow &&
         gamePathLow.length >= 6 &&
         (procPathLow === gamePathLow || procPathLow.startsWith(gamePathLow + path.sep))
       );
-      const byExeName = Boolean(gameExeBase && gameExeBase.length >= 3 && procNameLow === gameExeBase);
+      const byAlias = aliases.includes(procNameLow);
 
-      if (byExactExePath || byInstallDir || byExeName) {
-        matchedGameNames.add(game.name);
-        matches.push({
-          gameName: game.name,
-          launcher: game.launcher || 'PC',
-          pid: proc.pid,
-          processName: proc.name,
-          path: proc.path,
-          startTime: proc.startTime,
-        });
-        break;
+      if (byExactExePath || byExactExeName || byInstallDir || byAlias) {
+        let rank = byExactExePath ? 100 : byExactExeName ? 80 : byInstallDir ? 50 : 30;
+        if (procNameLow.includes('shipping')) rank += 20;
+        if (SECONDARY_LAUNCHER_EXES.some((s) => procNameLow.includes(s))) rank -= 25;
+        if (!bestProc || rank > bestProc.rank) {
+          bestProc = { proc, rank };
+        }
       }
+    }
+
+    if (bestProc) {
+      matchedGameNames.add(game.name);
+      matches.push({
+        gameName: game.name,
+        launcher: game.launcher || 'PC',
+        pid: bestProc.proc.pid,
+        processName: bestProc.proc.name,
+        path: bestProc.proc.path,
+        startTime: bestProc.proc.startTime,
+      });
     }
   }
   return matches;
 }
 
 const iconCache = new Map<string, string>();
+const localArtworkCache = new Map<string, string>();
 let cachedLibraryGames: any[] = [];
 let scanInFlight: Promise<any> | null = null;
 let lastRunningGameNames: string[] = [];
+let sharedScanLibrariesFn: (() => Promise<any>) | null = null;
+let sharedOverlayControls: OverlayControls | null = null;
+let autoOpenedHud = false;
+let autoSuspendedBrowsers = false;
+let ramTrimInterval: NodeJS.Timeout | null = null;
+let ramTrimCount = 0;
+let lastRamTrimStats: { freedMb: number; freedFormatted: string; at: number } | null = null;
+
+// Réglages unifiés de Boost & automatisations de session (persistés dans profile.json)
+const gamingSettings: {
+  hudEnabled: boolean;
+  antiBufferbloat: boolean;
+  suspendBg: boolean;
+  autoDetect: boolean;
+  autoSuspendBrowsers: boolean;
+  autoHudOnGame: boolean;
+  autoFreeRam: boolean;
+  ramIntervalSec: number;
+  _browserPrioritySnapshot?: Array<{ name: string; pid: number; priority: string; startTime?: string }>;
+} = {
+  hudEnabled: false,
+  antiBufferbloat: true,
+  suspendBg: false,
+  autoDetect: true,
+  autoSuspendBrowsers: true,
+  autoHudOnGame: false,
+  autoFreeRam: true,
+  ramIntervalSec: 120,
+};
+
+function loadGamingSettingsFromProfile(): void {
+  try {
+    const prefs = loadPreferences();
+    if (typeof prefs.gamingAutoDetect === 'boolean') {
+      autoDetectEnabled = prefs.gamingAutoDetect;
+      gamingSettings.autoDetect = prefs.gamingAutoDetect;
+    }
+    if (typeof prefs.gamingAutoSuspendBrowsers === 'boolean') {
+      gamingSettings.autoSuspendBrowsers = prefs.gamingAutoSuspendBrowsers;
+    }
+    if (typeof prefs.gamingAutoHud === 'boolean') {
+      gamingSettings.autoHudOnGame = prefs.gamingAutoHud;
+    }
+    if (typeof prefs.gamingAutoFreeRam === 'boolean') {
+      gamingSettings.autoFreeRam = prefs.gamingAutoFreeRam;
+    }
+    if (typeof prefs.gamingAutoRamIntervalSec === 'number' && prefs.gamingAutoRamIntervalSec >= 30) {
+      gamingSettings.ramIntervalSec = prefs.gamingAutoRamIntervalSec;
+    }
+  } catch {}
+}
+
+export function localImageToDataUrl(imgPath: string | null | undefined, maxWidth = 460): string | null {
+  if (!imgPath || !fs.existsSync(imgPath)) return null;
+  const key = `${path.resolve(imgPath).toLowerCase()}::${maxWidth}`;
+  if (localArtworkCache.has(key)) return localArtworkCache.get(key)!;
+  try {
+    if (nativeImage && typeof nativeImage.createFromPath === 'function') {
+      let img = nativeImage.createFromPath(imgPath);
+      if (img && !img.isEmpty()) {
+        const size = img.getSize();
+        if (size.width > maxWidth) {
+          img = img.resize({ width: maxWidth, quality: 'good' });
+        }
+        const ext = path.extname(imgPath).toLowerCase();
+        const url = ext === '.jpg' || ext === '.jpeg'
+          ? `data:image/jpeg;base64,${img.toJPEG(84).toString('base64')}`
+          : `data:image/png;base64,${img.toPNG().toString('base64')}`;
+        localArtworkCache.set(key, url);
+        return url;
+      }
+    }
+    // Fallback pur Node pour PNG/JPG/ICO compacts (< 512 Ko)
+    const st = fs.statSync(imgPath);
+    if (st.size > 0 && st.size <= 512 * 1024) {
+      const ext = path.extname(imgPath).toLowerCase();
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.ico' ? 'image/x-icon' : 'image/png';
+      const url = `data:${mime};base64,${fs.readFileSync(imgPath).toString('base64')}`;
+      localArtworkCache.set(key, url);
+      return url;
+    }
+  } catch {}
+  return null;
+}
+
+export function parseGamingRootFolder(rawBuf: Buffer): string | null {
+  try {
+    if (!rawBuf || rawBuf.length === 0) return null;
+    // Le format Microsoft .GamingRoot commence par 'RGBX' + 4 octets puis nom de dossier UTF-16LE
+    let decoded = '';
+    if (rawBuf.length > 8 && rawBuf.slice(0, 4).toString('ascii') === 'RGBX') {
+      decoded = rawBuf.slice(8).toString('utf16le').replace(/\0/g, '').trim();
+    }
+    if (!decoded) {
+      decoded = rawBuf.toString('utf8').replace(/^RGBX/i, '').replace(/\0/g, '').trim();
+    }
+    decoded = decoded.replace(/^[\x00-\x1f]+/, '').replace(/[\\\/]+$/, '').trim();
+    return decoded || null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseXboxGameConfig(gameDir: string): {
+  displayName?: string;
+  exeName?: string;
+  bannerImgPath?: string;
+  iconImgPath?: string;
+} | null {
+  try {
+    const searchRoots = [path.join(gameDir, 'Content'), gameDir];
+    for (const rootDir of searchRoots) {
+      if (!fs.existsSync(rootDir)) continue;
+      let cfgFile: string | null = null;
+      try {
+        const hit = fs.readdirSync(rootDir).find((f) => f.toLowerCase() === 'microsoftgame.config');
+        if (hit) cfgFile = path.join(rootDir, hit);
+      } catch {}
+      if (!cfgFile || !fs.existsSync(cfgFile)) continue;
+
+      const xml = fs.readFileSync(cfgFile, 'utf8');
+      const dispMatch = xml.match(/DefaultDisplayName="([^"]+)"/i);
+      const exeMatch = xml.match(/<Executable[^>]*\sName="([^"]+)"/i);
+      const pickImg = (attrNames: string[]): string | undefined => {
+        for (const attr of attrNames) {
+          const m = xml.match(new RegExp(`${attr}="([^"]+)"`, 'i'));
+          if (m?.[1]) {
+            const p = path.join(rootDir, m[1].replace(/\//g, '\\'));
+            if (fs.existsSync(p)) return p;
+          }
+        }
+        return undefined;
+      };
+      return {
+        displayName: dispMatch?.[1]?.trim() || undefined,
+        exeName: exeMatch?.[1]?.trim() || undefined,
+        bannerImgPath: pickImg(['SplashScreenImage', 'Square480x480Logo', 'Square150x150Logo', 'StoreLogo']),
+        iconImgPath: pickImg(['Square44x44Logo', 'Square150x150Logo', 'StoreLogo']),
+      };
+    }
+  } catch {}
+  return null;
+}
+
+export function parseEpicV2Installations(regAppDataPath?: string): Array<{
+  name: string;
+  epicAppName?: string;
+  path: string;
+  hintExe?: string;
+  bannerUrl?: string;
+  portraitBannerUrl?: string;
+}> {
+  const results: Array<{
+    name: string;
+    epicAppName?: string;
+    path: string;
+    hintExe?: string;
+    bannerUrl?: string;
+    portraitBannerUrl?: string;
+  }> = [];
+  const candidateRoots = Array.from(
+    new Set(
+      [
+        regAppDataPath,
+        path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'com.epicgames.eglv2'),
+      ].filter((p): p is string => Boolean(p && fs.existsSync(p)))
+    )
+  );
+
+  for (const baseDir of candidateRoots) {
+    // 1. Artworks depuis product-art-cache.json (ex: fr:fortnite -> landscapeUrl / portraitUrl)
+    const artBySlug = new Map<string, { landscapeUrl?: string; portraitUrl?: string }>();
+    const artPath = path.join(baseDir, 'cache', 'prod', 'product-art-cache.json');
+    if (fs.existsSync(artPath)) {
+      try {
+        const parsedArt = JSON.parse(fs.readFileSync(artPath, 'utf8'));
+        for (const [k, val] of Object.entries<any>(parsedArt?.entries || {})) {
+          const slug = String(val?.art?.slug || k.split(':').pop() || '').toLowerCase().trim();
+          if (slug && val?.art) {
+            artBySlug.set(slug, {
+              landscapeUrl: typeof val.art.landscapeUrl === 'string' ? val.art.landscapeUrl : undefined,
+              portraitUrl: typeof val.art.portraitUrl === 'string' ? val.art.portraitUrl : undefined,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Journal d'installations installations.jsonl (rejouer séquentiellement, deleted:true supprime)
+    const jsonlPath = path.join(baseDir, 'installations.jsonl');
+    if (!fs.existsSync(jsonlPath)) continue;
+    try {
+      const byInstallId = new Map<string, any>();
+      const lines = fs.readFileSync(jsonlPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const entry = JSON.parse(trimmed);
+          const id = String(entry?.installationId || '').trim();
+          if (!id) continue;
+          if (entry.deleted) {
+            byInstallId.delete(id);
+          } else if (entry.dir) {
+            const prev = byInstallId.get(id) || {};
+            byInstallId.set(id, { ...prev, ...entry });
+          }
+        } catch {}
+      }
+
+      for (const inst of byInstallId.values()) {
+        const dir = String(inst.dir || '').trim();
+        const artifactId = String(inst.artifactId || '').trim();
+        if (!dir || /^ue_?\d/i.test(artifactId)) continue;
+        const nameGuess = /^[0-9a-f]{24,}$/i.test(artifactId) || !artifactId
+          ? path.basename(dir)
+          : artifactId;
+        const slugKey = cleanGameTitle(nameGuess).toLowerCase().replace(/\s+/g, '-');
+        const art = artBySlug.get(slugKey) || artBySlug.get(artifactId.toLowerCase());
+        results.push({
+          name: nameGuess,
+          epicAppName: artifactId || undefined,
+          path: dir,
+          hintExe: typeof inst.launchExecutable === 'string' ? inst.launchExecutable : undefined,
+          bannerUrl: art?.landscapeUrl,
+          portraitBannerUrl: art?.portraitUrl,
+        });
+      }
+    } catch {}
+  }
+
+  return results;
+}
 
 async function extractExeIconDataUrl(exePath: string | null | undefined): Promise<string | null> {
   if (!exePath || !fs.existsSync(exePath)) return null;
@@ -245,6 +548,13 @@ async function queryRunningProcessesForGames(): Promise<RunningProcessCandidate[
   }
 }
 
+const sharedSessionControllers: {
+  applyExtras?: (gameName?: string | null) => Promise<string[]>;
+  restoreExtras?: () => Promise<string[]>;
+  suspendBrowsers?: (suspend: boolean) => Promise<any>;
+  restoreBrowsers?: () => Promise<any>;
+} = {};
+
 // Saved per-game profiles (persistés sur disque dans userData)
 interface GameProfile {
   priority: 'Normal' | 'AboveNormal' | 'High';
@@ -283,15 +593,219 @@ function loadGameProfilesFromDisk(): void {
 
 export function setupGamingIPC(
   win: BrowserWindow,
-  getOverlay: () => BrowserWindow | null
+  _getOverlay: () => BrowserWindow | null,
+  overlayControls?: OverlayControls
 ) {
+  if (overlayControls) sharedOverlayControls = overlayControls;
   loadGameProfilesFromDisk();
-  try {
-    const prefs = loadPreferences();
-    if (typeof prefs.gamingAutoDetect === 'boolean') {
-      autoDetectEnabled = prefs.gamingAutoDetect;
+  loadGamingSettingsFromProfile();
+
+  async function suspendBrowsersInternal(suspend: boolean) {
+    if (suspend) {
+      const existingSnapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> =
+        gamingSettings._browserPrioritySnapshot || [];
+      const trackedPids = new Set(existingSnapshot.map((s) => s.pid));
+
+      const readScript = `
+        $results = @()
+        $names = @('chrome','msedge','firefox','brave','opera','vivaldi')
+        foreach ($name in $names) {
+          $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
+          foreach ($p in $procs) {
+            $st = if ($p.StartTime) { $p.StartTime.ToString('o') } else { '' }
+            $results += [PSCustomObject]@{ name=$name; pid=$p.Id; priority=[string]$p.PriorityClass; startTime=$st }
+          }
+        }
+        if ($results.Count -gt 0) { $results | ConvertTo-Json -Compress } else { '[]' }
+      `;
+      let currentProcesses: Array<{ name: string; pid: number; priority: string; startTime?: string }> = [];
+      try {
+        const readRes = await runPowerShell<any>(readScript, { asJson: true, timeout: 5000 });
+        const raw = readRes?.data;
+        if (Array.isArray(raw)) currentProcesses = raw;
+        else if (raw && typeof raw === 'object') currentProcesses = [raw];
+      } catch (e: any) {
+        logger.warn('[Gaming] Browser read priorities failed:', e.message);
+      }
+
+      if (currentProcesses.length === 0 && existingSnapshot.length === 0) {
+        return { success: false, error: 'Aucun navigateur actif trouvé.', modified: 0 };
+      }
+
+      const newSnapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> = [...existingSnapshot];
+      for (const p of currentProcesses) {
+        if (!trackedPids.has(p.pid)) {
+          if (p.priority && !['idle', 'belownormal'].includes(p.priority.toLowerCase())) {
+            newSnapshot.push(p);
+            trackedPids.add(p.pid);
+          }
+        }
+      }
+      gamingSettings._browserPrioritySnapshot = newSnapshot;
+
+      const targetPids = currentProcesses.map((p) => p.pid).join(',');
+      if (!targetPids) {
+        return { success: true, modified: 0, note: 'Aucun nouveau navigateur à réduire.' };
+      }
+      const applyScript = `
+        $pids = @(${targetPids})
+        $ok = 0; $fail = 0
+        foreach ($pid in $pids) {
+          try {
+            $p = Get-Process -Id $pid -ErrorAction SilentlyContinue
+            if ($p) { $p.PriorityClass = 'BelowNormal'; $ok++ }
+          } catch { $fail++ }
+        }
+        [PSCustomObject]@{ ok=$ok; fail=$fail } | ConvertTo-Json -Compress
+      `;
+      try {
+        const applyRes = await runPowerShell<any>(applyScript, { asJson: true, timeout: 5000 });
+        const ok = applyRes?.data?.ok ?? 0;
+        const fail = applyRes?.data?.fail ?? 0;
+        gamingSettings.suspendBg = true;
+        logger.info(`[Gaming] Browser CPU priority reduced: ${ok} ok, ${fail} failed`);
+        return { success: ok > 0, modified: ok, failed: fail, action: 'reduced' };
+      } catch (e: any) {
+        logger.warn('[Gaming] Browser priority apply failed:', e.message);
+        return { success: false, error: e.message, modified: 0 };
+      }
+    } else {
+      return await restoreBrowserPriorities();
     }
-  } catch {}
+  }
+
+  async function restoreBrowserPriorities() {
+    const snapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> =
+      gamingSettings._browserPrioritySnapshot || [];
+    gamingSettings.suspendBg = false;
+    if (snapshot.length === 0) {
+      return { success: true, action: 'restored', restored: 0, note: 'Aucun instantané — aucune restauration effectuée.' };
+    }
+
+    const entries = snapshot
+      .map((e) => `[PSCustomObject]@{ pid=${e.pid}; name='${e.name}'; priority='${e.priority}'; startTime='${e.startTime || ''}' }`)
+      .join(',');
+    const restoreScript = `
+      $entries = @(${entries})
+      $ok = 0; $fail = 0; $gone = 0
+      foreach ($entry in $entries) {
+        try {
+          $p = Get-Process -Id $entry.pid -ErrorAction SilentlyContinue
+          $entrySt = if ($entry.startTime) { [string]$entry.startTime } else { '' }
+          $pSt = if ($p -and $p.StartTime) { $p.StartTime.ToString('o') } else { '' }
+          if ($p -and $p.ProcessName -ieq $entry.name -and (-not $entrySt -or $pSt -eq $entrySt)) {
+            $p.PriorityClass = $entry.priority
+            $ok++
+          } else {
+            $gone++
+          }
+        } catch { $fail++ }
+      }
+      [PSCustomObject]@{ ok=$ok; fail=$fail; gone=$gone } | ConvertTo-Json -Compress
+    `;
+    try {
+      const restoreRes = await runPowerShell<any>(restoreScript, { asJson: true, timeout: 5000 });
+      const ok = restoreRes?.data?.ok ?? 0;
+      const fail = restoreRes?.data?.fail ?? 0;
+      const gone = restoreRes?.data?.gone ?? 0;
+      gamingSettings._browserPrioritySnapshot = [];
+      logger.info(`[Gaming] Browser priority restored: ${ok} ok, ${fail} failed, ${gone} already closed`);
+      return { success: fail === 0, action: 'restored', restored: ok, failed: fail, alreadyClosed: gone };
+    } catch (e: any) {
+      logger.warn('[Gaming] Browser restore failed:', e.message);
+      return { success: false, error: e.message, restored: 0 };
+    }
+  }
+
+  const runSessionRamTrim = async (reason: string) => {
+    try {
+      const res = await trimSystemMemoryWorkingSets();
+      if (res.success) {
+        ramTrimCount += 1;
+        lastRamTrimStats = {
+          freedMb: res.freedMb,
+          freedFormatted: res.freedFormatted,
+          at: Date.now(),
+        };
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('gaming-event', {
+            type: 'ram-trimmed',
+            reason,
+            freedMb: res.freedMb,
+            freedFormatted: res.freedFormatted,
+            usedPercentAfter: res.usedPercentAfter,
+            trimCount: ramTrimCount,
+            at: lastRamTrimStats.at,
+          });
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  };
+
+  const applySessionBoostExtras = async (gameName?: string | null) => {
+    const appliedActions: string[] = [];
+    const savedProfile = gameName ? gameProfiles[gameName] : undefined;
+    const shouldSuspendBrowsers = Boolean(gamingSettings.autoSuspendBrowsers || savedProfile?.suspendBrowsers);
+    if (shouldSuspendBrowsers) {
+      const brRes: any = await suspendBrowsersInternal(true);
+      if (brRes?.success || brRes?.modified > 0) {
+        autoSuspendedBrowsers = true;
+        appliedActions.push('Navigateurs allégés');
+      }
+    }
+    if (gamingSettings.autoHudOnGame && sharedOverlayControls && !sharedOverlayControls.isOpen()) {
+      sharedOverlayControls.show();
+      autoOpenedHud = true;
+      gamingSettings.hudEnabled = true;
+      appliedActions.push('Compteur FPS affiché');
+    }
+    if (ramTrimInterval) {
+      clearInterval(ramTrimInterval);
+      ramTrimInterval = null;
+    }
+    if (gamingSettings.autoFreeRam) {
+      await runSessionRamTrim('session-start');
+      appliedActions.push('RAM optimisée');
+      const intervalMs = Math.max(30, gamingSettings.ramIntervalSec || 120) * 1000;
+      ramTrimInterval = setInterval(() => {
+        if (!gamingModeActive) return;
+        const usedPct = os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100) : 0;
+        if (usedPct >= 65) {
+          runSessionRamTrim('periodic');
+        }
+      }, intervalMs);
+    }
+    return appliedActions;
+  };
+
+  const restoreSessionBoostExtras = async () => {
+    const reverted: string[] = [];
+    if (ramTrimInterval) {
+      clearInterval(ramTrimInterval);
+      ramTrimInterval = null;
+    }
+    if (autoSuspendedBrowsers || (gamingSettings._browserPrioritySnapshot && gamingSettings._browserPrioritySnapshot.length > 0)) {
+      await restoreBrowserPriorities();
+      autoSuspendedBrowsers = false;
+      reverted.push('Navigateurs rétablis');
+    }
+    if (autoOpenedHud && sharedOverlayControls?.isOpen()) {
+      sharedOverlayControls.hide();
+      autoOpenedHud = false;
+      gamingSettings.hudEnabled = false;
+      reverted.push('Compteur FPS masqué');
+    }
+    return reverted;
+  };
+
+  sharedSessionControllers.applyExtras = applySessionBoostExtras;
+  sharedSessionControllers.restoreExtras = restoreSessionBoostExtras;
+  sharedSessionControllers.suspendBrowsers = suspendBrowsersInternal;
+  sharedSessionControllers.restoreBrowsers = restoreBrowserPriorities;
+
   // ── Status ────────────────────────────────────────────────────────────────
   ipcMain.handle('gaming:get-status', () => {
     const mgrStatus = gamingManager.getStatus();
@@ -302,6 +816,15 @@ export function setupGamingIPC(
       sessionDurationSeconds: sessionStartTime > 0 ? Math.round((Date.now() - sessionStartTime) / 1000) : 0,
       averagePing: sessionPings.length > 0 ? Math.round(sessionPings.reduce((a, b) => a + b, 0) / sessionPings.length) : null,
       presentMon: mgrStatus.presentMon,
+      ramTrimCount,
+      lastRamTrim: lastRamTrimStats,
+      activeActions: {
+        cpuPriority: Boolean(gamingModeActive && (currentGamePID || mgrStatus.activeGamePid)),
+        powerPlanOptimal: Boolean(gamingModeActive || mgrStatus.isGamingActive),
+        browsersSuspended: Boolean(gamingSettings.suspendBg || autoSuspendedBrowsers),
+        hudOpen: Boolean(sharedOverlayControls?.isOpen() || gamingSettings.hudEnabled),
+        autoRamActive: Boolean(gamingModeActive && gamingSettings.autoFreeRam),
+      },
     };
   });
 
@@ -352,12 +875,13 @@ export function setupGamingIPC(
             priority: prof?.priority,
             applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
           });
+          const extras = (await sharedSessionControllers.applyExtras?.(currentGameName)) || [];
           notificationManager.emit({
             category: 'system',
             severity: 'info',
             tone: 'success',
             title: 'Boost instantané activé',
-            message: `${currentGameName} priorisé (CPU + profil performances).`,
+            message: `${currentGameName} priorisé${extras.length ? ` (${extras.join(', ')})` : ' (CPU + mode performances)'}.`,
             dedupKey: `boost-manual-on-${currentGamePID}`,
             actionTarget: { tab: 'gaming' },
           });
@@ -365,17 +889,21 @@ export function setupGamingIPC(
           logger.warn('[Gaming] Erreur application optimisations :', e.message);
         }
       } else {
+        const extras = (await sharedSessionControllers.applyExtras?.(null)) || [];
         notificationManager.emit({
           category: 'system',
           severity: 'info',
           tone: 'success',
           title: 'Boost instantané activé',
-          message: 'Mode boost armé — priorité automatique dès qu’un jeu démarre.',
+          message: extras.length > 0
+            ? `Mode boost armé (${extras.join(', ')}).`
+            : 'Mode boost armé — priorité automatique dès qu’un jeu démarre.',
           dedupKey: 'boost-manual-on',
           actionTarget: { tab: 'gaming' },
         });
       }
     } else {
+      await sharedSessionControllers.restoreExtras?.();
       await gamingManager.restorePreviousState();
       sendSessionSummary(win);
       sessionStartTime = 0;
@@ -929,6 +1457,7 @@ export function setupGamingIPC(
       const lowName = cleanName.toLowerCase().trim();
       if (!lowName || IGNORED_NAMES.has(lowName)) return;
       if (lowName.includes('proton') || lowName.includes('steam linux runtime') || lowName.includes('redistributable')) return;
+      if (/(\bgame stub\b|\bcross-gen pack\b|\bgame pass tracker\b|\bdlc\d+\b)/i.test(lowName)) return;
       if (!entry.path || !fs.existsSync(entry.path)) return;
       const normPath = path.resolve(entry.path).toLowerCase();
       if (seenPaths.has(normPath) || seenNames.has(lowName)) return;
@@ -936,9 +1465,20 @@ export function setupGamingIPC(
       seenPaths.add(normPath);
       seenNames.add(lowName);
 
-      const resolvedExe = findBestGameExe(entry.path, cleanName, entry.hintExe);
+      const xboxCfg = entry.launcher === 'Xbox' || fs.existsSync(path.join(entry.path, 'Content', 'MicrosoftGame.config'))
+        ? parseXboxGameConfig(entry.path)
+        : null;
+      const finalName = xboxCfg?.displayName ? cleanGameTitle(xboxCfg.displayName) : cleanName;
+      const hintExeFinal = xboxCfg?.exeName
+        ? (fs.existsSync(path.join(entry.path, 'Content', xboxCfg.exeName))
+            ? path.join(entry.path, 'Content', xboxCfg.exeName)
+            : xboxCfg.exeName)
+        : entry.hintExe;
+
+      const resolvedExe = findBestGameExe(entry.path, finalName, hintExeFinal);
+      const exeAliases = collectGameExeAliases(entry.path, resolvedExe);
       games.push({
-        name: cleanName,
+        name: finalName,
         rawName: entry.rawName || entry.name,
         launcher: entry.launcher,
         appId: entry.appId,
@@ -947,7 +1487,11 @@ export function setupGamingIPC(
         path: entry.path,
         exePath: resolvedExe || undefined,
         exeName: resolvedExe ? path.basename(resolvedExe) : undefined,
+        exeAliases,
         bannerUrl: entry.bannerUrl,
+        portraitBannerUrl: (entry as any).portraitBannerUrl,
+        localBannerPath: xboxCfg?.bannerImgPath,
+        localIconPath: xboxCfg?.iconImgPath,
       });
     };
 
@@ -1012,7 +1556,21 @@ export function setupGamingIPC(
       } catch {}
     }
 
-    // 2. Epic Games (Manifests .item + LauncherInstalled.dat -> trouve Fortnite, Rocket League, etc. sur tous les disques)
+    // 2. Epic Games (v2 com.epicgames.eglv2 JSONL + v1 Manifests .item + LauncherInstalled.dat)
+    const regEpic = queryRegistrySubkeysSafe('HKCU\\Software\\Epic Games\\EpicGamesLauncher');
+    const epicAppDataM = regEpic.match(/AppDataPath\s+REG_SZ\s+([^\r\n]+)/i);
+    for (const v2 of parseEpicV2Installations(epicAppDataM?.[1]?.trim())) {
+      addCandidateGame({
+        name: v2.name,
+        launcher: 'Epic Games',
+        epicAppName: v2.epicAppName,
+        path: v2.path,
+        hintExe: v2.hintExe,
+        bannerUrl: v2.bannerUrl,
+        ...(v2.portraitBannerUrl ? { portraitBannerUrl: v2.portraitBannerUrl } as any : {}),
+      } as any);
+    }
+
     const progData = process.env.ProgramData || 'C:\\ProgramData';
     const epicManifestsDir = path.join(progData, 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
     if (fs.existsSync(epicManifestsDir)) {
@@ -1186,22 +1744,49 @@ export function setupGamingIPC(
       const drv = `${allDriveLetters[i]}:`;
       try {
         if (!fs.existsSync(`${drv}\\`)) continue;
+        // Détection dynamique des dossiers racines de lanceurs (ex: D:\epic game, E:\ubisoft, E:\rockstar game, F:\xbox)
+        try {
+          for (const dEnt of fs.readdirSync(`${drv}\\`, { withFileTypes: true })) {
+            if (!dEnt.isDirectory()) continue;
+            const dLow = dEnt.name.toLowerCase().trim();
+            const fullD = path.join(`${drv}\\`, dEnt.name);
+            if (/^epic\s*games?$/i.test(dLow)) {
+              dynamicFolders.push({ dir: fullD, launcher: 'Epic Games' });
+            } else if (/^ubisoft(\s+game\s+launcher)?$/i.test(dLow)) {
+              const innerGames = path.join(fullD, 'games');
+              dynamicFolders.push({ dir: fs.existsSync(innerGames) ? innerGames : fullD, launcher: 'Ubisoft' });
+            } else if (/^rockstar\s*games?$/i.test(dLow)) {
+              dynamicFolders.push({ dir: fullD, launcher: 'Rockstar' });
+            } else if (/^xbox(\s*games?)?$/i.test(dLow)) {
+              dynamicFolders.push({ dir: fullD, launcher: 'Xbox' });
+            } else if (/^(ea|origin)\s*games$/i.test(dLow)) {
+              dynamicFolders.push({ dir: fullD, launcher: 'EA' });
+            } else if (/^gog\s*games$/i.test(dLow)) {
+              dynamicFolders.push({ dir: fullD, launcher: 'GOG' });
+            } else if (/^riot\s*games$/i.test(dLow)) {
+              dynamicFolders.push({ dir: fullD, launcher: 'Riot Games' });
+            }
+          }
+        } catch {}
+
         const xb = path.join(`${drv}\\`, 'XboxGames');
         if (fs.existsSync(xb)) dynamicFolders.push({ dir: xb, launcher: 'Xbox' });
         const gr = path.join(`${drv}\\`, '.GamingRoot');
         if (fs.existsSync(gr)) {
-          const rawGr = fs.readFileSync(gr, 'utf8').replace(/\0/g, '').trim();
-          const folderMatch = rawGr.match(/([A-Za-z0-9 _\-]+XboxGames[A-Za-z0-9 _\-]*)/i);
-          if (folderMatch?.[1]) {
-            const p = path.join(`${drv}\\`, folderMatch[1].trim());
+          const parsedRoot = parseGamingRootFolder(fs.readFileSync(gr));
+          if (parsedRoot) {
+            const p = path.join(`${drv}\\`, parsedRoot);
             if (fs.existsSync(p)) dynamicFolders.push({ dir: p, launcher: 'Xbox' });
           }
         }
       } catch {}
     }
 
+    const seenDynDirs = new Set<string>();
     for (const item of dynamicFolders) {
-      if (!fs.existsSync(item.dir)) continue;
+      const normDir = path.resolve(item.dir).toLowerCase();
+      if (seenDynDirs.has(normDir) || !fs.existsSync(item.dir)) continue;
+      seenDynDirs.add(normDir);
       try {
         for (const s of fs.readdirSync(item.dir, { withFileTypes: true })) {
           if (!s.isDirectory()) continue;
@@ -1262,21 +1847,28 @@ export function setupGamingIPC(
 
     logger.info(`[Gaming] Détection terminée : ${games.length} jeux réels trouvés.`);
 
-    // 9. Enrichissement jaquettes + icônes .exe natives en lots bornés (max 6 en parallèle)
+    // 9. Enrichissement jaquettes + icônes .exe natives + visuels locaux Xbox/PC en lots bornés
     const enriched: any[] = [];
     const batchSize = 6;
     for (let i = 0; i < games.length; i += batchSize) {
       const slice = games.slice(i, i + batchSize);
       const batchRes = await Promise.all(
         slice.map(async (g) => {
-          const [banner, iconUrl] = await Promise.all([
+          const [onlineBanner, exeIcon] = await Promise.all([
             g.bannerUrl ? Promise.resolve(g.bannerUrl) : resolveGameBanner(g.name).catch(() => null),
             extractExeIconDataUrl(g.exePath).catch(() => null),
           ]);
+          const localBanner = !onlineBanner && g.localBannerPath
+            ? localImageToDataUrl(g.localBannerPath, 460)
+            : null;
+          const localIcon = !exeIcon && g.localIconPath
+            ? localImageToDataUrl(g.localIconPath, 128)
+            : null;
           return {
             ...g,
-            bannerUrl: banner || g.bannerUrl || undefined,
-            iconUrl: iconUrl || undefined,
+            bannerUrl: onlineBanner || g.bannerUrl || localBanner || undefined,
+            portraitBannerUrl: g.portraitBannerUrl || undefined,
+            iconUrl: exeIcon || localIcon || undefined,
           };
         })
       );
@@ -1294,6 +1886,7 @@ export function setupGamingIPC(
     });
     return scanInFlight;
   };
+  sharedScanLibrariesFn = scanLibraries;
 
   ipcMain.handle('gaming:scan-libraries', scanLibraries);
   ipcMain.handle('gaming:scan-installed', scanLibraries);
@@ -1334,6 +1927,7 @@ export function setupGamingIPC(
       await runPowerShell(`Stop-Process -Id @(${pidList.join(',')}) -Force -ErrorAction SilentlyContinue`, { timeout: 4000 });
 
       if (currentGamePID && pidList.includes(currentGamePID)) {
+        await restoreSessionBoostExtras();
         await gamingManager.restorePreviousState();
         currentGameIdentity = null;
         currentGameName = null;
@@ -1357,68 +1951,10 @@ export function setupGamingIPC(
   });
 
   // ── Persistent Gaming Settings (in-memory + profile synced) ──────────────────
-  const gamingSettings = {
-    hudEnabled: false,
-    antiBufferbloat: true,
-    suspendBg: false,
-    autoDetect: autoDetectEnabled,
-  };
-
   ipcMain.handle('gaming:get-settings', () => ({ success: true, settings: gamingSettings }));
 
-  async function restoreBrowserPriorities(settingsObj: any) {
-    const snapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> =
-      settingsObj._browserPrioritySnapshot || [];
-    if (snapshot.length === 0) {
-      logger.info('[Gaming] Browser restore: no snapshot found — nothing to restore.');
-      return { success: true, action: 'restored', restored: 0, note: 'Aucun instantané — aucune restauration effectuée.' };
-    }
-
-    const entries = snapshot.map(e => `[PSCustomObject]@{ pid=${e.pid}; name='${e.name}'; priority='${e.priority}'; startTime='${e.startTime || ''}' }`).join(',');
-    const restoreScript = `
-      \$entries = @(${entries})
-      \$ok = 0; \$fail = 0; \$gone = 0
-      foreach (\$entry in \$entries) {
-        try {
-          \$p = Get-Process -Id \$entry.pid -ErrorAction SilentlyContinue
-          \$entrySt = if (\$entry.startTime) { [string]\$entry.startTime } else { '' }
-          \$pSt = if (\$p -and \$p.StartTime) { \$p.StartTime.ToString('o') } else { '' }
-          if (\$p -and \$p.ProcessName -ieq \$entry.name -and (-not \$entrySt -or \$pSt -eq \$entrySt)) {
-            \$p.PriorityClass = \$entry.priority
-            \$ok++
-          } else {
-            \$gone++
-          }
-        } catch { \$fail++ }
-      }
-      [PSCustomObject]@{ ok=\$ok; fail=\$fail; gone=\$gone } | ConvertTo-Json -Compress
-    `;
-    try {
-      const restoreRes = await runPowerShell<any>(restoreScript, { asJson: true, timeout: 5000 });
-      const ok = restoreRes?.data?.ok ?? 0;
-      const fail = restoreRes?.data?.fail ?? 0;
-      const gone = restoreRes?.data?.gone ?? 0;
-      settingsObj._browserPrioritySnapshot = [];
-      logger.info(`[Gaming] Browser priority restored: ${ok} ok, ${fail} failed, ${gone} already closed or reassigned`);
-      return {
-        success: fail === 0,
-        action: 'restored',
-        restored: ok,
-        failed: fail,
-        alreadyClosed: gone,
-        note: fail > 0 ? `Restauration partielle : ${fail} processus non restaurés.` : undefined,
-      };
-    } catch (e: any) {
-      logger.warn('[Gaming] Browser restore failed:', e.message);
-      return { success: false, error: e.message, restored: 0 };
-    }
-  }
-
   gamingManager.registerCleanupHook(async () => {
-    const snap = (gamingSettings as any)._browserPrioritySnapshot;
-    if (Array.isArray(snap) && snap.length > 0) {
-      await restoreBrowserPriorities(gamingSettings);
-    }
+    await restoreSessionBoostExtras();
   });
 
   ipcMain.handle('gaming:set-mode', async (_evt, payload: { enabled: boolean; profile?: string }) => {
@@ -1447,12 +1983,13 @@ export function setupGamingIPC(
             priority: prof?.priority,
             applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
           });
+          const extras = await applySessionBoostExtras(currentGameName);
           notificationManager.emit({
             category: 'system',
             severity: 'info',
             tone: 'success',
             title: 'Boost instantané activé',
-            message: `${currentGameName} priorisé (CPU + mode performances).`,
+            message: `${currentGameName} priorisé${extras.length ? ` (${extras.join(', ')})` : ' (CPU + mode performances)'}.`,
             dedupKey: `boost-ui-on-${currentGamePID}`,
             actionTarget: { tab: 'gaming' },
           });
@@ -1460,17 +1997,21 @@ export function setupGamingIPC(
           logger.warn('[Gaming] Optimisations non appliquées:', e.message);
         }
       } else {
+        const extras = await applySessionBoostExtras(null);
         notificationManager.emit({
           category: 'system',
           severity: 'info',
           tone: 'success',
           title: 'Boost instantané activé',
-          message: 'Mode boost actif — votre prochain jeu lancé sera optimisé automatiquement.',
+          message: extras.length > 0
+            ? `Mode boost armé (${extras.join(', ')}).`
+            : 'Mode boost actif — votre prochain jeu lancé sera optimisé automatiquement.',
           dedupKey: 'boost-ui-on',
           actionTarget: { tab: 'gaming' },
         });
       }
     } else {
+      await restoreSessionBoostExtras();
       const restoreRes = await gamingManager.restorePreviousState();
       sessionStartTime = 0;
       notificationManager.emit({
@@ -1488,18 +2029,44 @@ export function setupGamingIPC(
     return { success: true, active: gamingModeActive, currentGame: currentGameName };
   });
 
-  ipcMain.handle('gaming:set-setting', (_evt, payload: { key: string; value: boolean }) => {
+  ipcMain.handle('gaming:set-setting', (_evt, payload: { key: string; value: boolean | number }) => {
     const { key, value } = payload;
     if (key in gamingSettings) {
       (gamingSettings as any)[key] = value;
       if (key === 'autoDetect') {
-        autoDetectEnabled = value;
-        try { savePreferences({ gamingAutoDetect: value }); } catch {}
-        logger.info(`[Gaming] Auto-detect: ${value ? 'ON' : 'OFF'}`);
+        autoDetectEnabled = Boolean(value);
+        try { savePreferences({ gamingAutoDetect: Boolean(value) }); } catch {}
+      } else if (key === 'autoSuspendBrowsers') {
+        try { savePreferences({ gamingAutoSuspendBrowsers: Boolean(value) }); } catch {}
+      } else if (key === 'autoHudOnGame') {
+        try { savePreferences({ gamingAutoHud: Boolean(value) }); } catch {}
+      } else if (key === 'autoFreeRam') {
+        try { savePreferences({ gamingAutoFreeRam: Boolean(value) }); } catch {}
+      } else if (key === 'ramIntervalSec' && typeof value === 'number') {
+        try { savePreferences({ gamingAutoRamIntervalSec: Math.max(30, value) }); } catch {}
       }
       logger.info(`[Gaming] Setting ${key}=${value}`);
     }
-    return { success: true };
+    return { success: true, settings: gamingSettings };
+  });
+
+  ipcMain.handle('gaming:set-all-automations', (_evt, enabled: boolean) => {
+    const flag = Boolean(enabled);
+    autoDetectEnabled = flag;
+    gamingSettings.autoDetect = flag;
+    gamingSettings.autoSuspendBrowsers = flag;
+    gamingSettings.autoHudOnGame = flag;
+    gamingSettings.autoFreeRam = flag;
+    try {
+      savePreferences({
+        gamingAutoDetect: flag,
+        gamingAutoSuspendBrowsers: flag,
+        gamingAutoHud: flag,
+        gamingAutoFreeRam: flag,
+      });
+    } catch {}
+    logger.info(`[Gaming] All session automations set to: ${flag ? 'ON' : 'OFF'}`);
+    return { success: true, settings: gamingSettings };
   });
 
     ipcMain.handle('gaming:apply-game-profile', async (_evt, payload: { game: string; priority?: string; powerPlan?: string; suspendBrowsers?: boolean }) => {
@@ -1554,80 +2121,7 @@ export function setupGamingIPC(
 
   // ── Safe Browser Priority Reduction & Restoration with Process Identity (StartTime) ─
   ipcMain.handle('gaming:suspend-browsers', async (_evt, suspend: boolean) => {
-    const browserNames = ['chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi'];
-
-    if (suspend) {
-      // Snapshot existant (pour éviter d'écraser la priorité initiale en cas d'activation répétée)
-      const existingSnapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> =
-        (gamingSettings as any)._browserPrioritySnapshot || [];
-      const trackedPids = new Set(existingSnapshot.map(s => s.pid));
-
-      const readScript = `
-        \$results = @()
-        \$names = @('chrome','msedge','firefox','brave','opera','vivaldi')
-        foreach (\$name in \$names) {
-          \$procs = Get-Process -Name \$name -ErrorAction SilentlyContinue
-          foreach (\$p in \$procs) {
-            \$st = if (\$p.StartTime) { \$p.StartTime.ToString('o') } else { '' }
-            \$results += [PSCustomObject]@{ name=\$name; pid=\$p.Id; priority=[string]\$p.PriorityClass; startTime=\$st }
-          }
-        }
-        if (\$results.Count -gt 0) { \$results | ConvertTo-Json -Compress } else { '[]' }
-      `;
-      let currentProcesses: Array<{ name: string; pid: number; priority: string; startTime?: string }> = [];
-      try {
-        const readRes = await runPowerShell<any>(readScript, { asJson: true, timeout: 5000 });
-        const raw = readRes?.data;
-        if (Array.isArray(raw)) currentProcesses = raw;
-        else if (raw && typeof raw === 'object') currentProcesses = [raw];
-      } catch (e: any) {
-        logger.warn('[Gaming] Browser read priorities failed:', e.message);
-      }
-
-      if (currentProcesses.length === 0 && existingSnapshot.length === 0) {
-        return { success: false, error: 'Aucun navigateur actif trouvé.', modified: 0 };
-      }
-
-      // Fusionner : conserver impérativement la priorité d'origine pour les PIDs déjà suivis
-      const newSnapshot: Array<{ name: string; pid: number; priority: string; startTime?: string }> = [...existingSnapshot];
-      for (const p of currentProcesses) {
-        if (!trackedPids.has(p.pid)) {
-          if (p.priority && !['idle','belownormal'].includes(p.priority.toLowerCase())) {
-            newSnapshot.push(p);
-            trackedPids.add(p.pid);
-          }
-        }
-      }
-      (gamingSettings as any)._browserPrioritySnapshot = newSnapshot;
-
-      const targetPids = currentProcesses.map(p => p.pid).join(',');
-      if (!targetPids) {
-        return { success: true, modified: 0, note: 'Aucun nouveau navigateur à réduire.' };
-      }
-      const applyScript = `
-        \$pids = @(${targetPids})
-        \$ok = 0; \$fail = 0
-        foreach (\$pid in \$pids) {
-          try {
-            \$p = Get-Process -Id \$pid -ErrorAction SilentlyContinue
-            if (\$p) { \$p.PriorityClass = 'BelowNormal'; \$ok++ }
-          } catch { \$fail++ }
-        }
-        [PSCustomObject]@{ ok=\$ok; fail=\$fail } | ConvertTo-Json -Compress
-      `;
-      try {
-        const applyRes = await runPowerShell<any>(applyScript, { asJson: true, timeout: 5000 });
-        const ok = applyRes?.data?.ok ?? 0;
-        const fail = applyRes?.data?.fail ?? 0;
-        logger.info(`[Gaming] Browser CPU priority reduced: ${ok} ok, ${fail} failed`);
-        return { success: ok > 0, modified: ok, failed: fail, action: 'reduced' };
-      } catch (e: any) {
-        logger.warn('[Gaming] Browser priority apply failed:', e.message);
-        return { success: false, error: e.message, modified: 0 };
-      }
-    } else {
-      return await restoreBrowserPriorities(gamingSettings);
-    }
+    return await suspendBrowsersInternal(suspend);
   });
 
   ipcMain.handle('gaming:launch-game', async (_evt, game: any) => {
@@ -1820,44 +2314,20 @@ let gamingSessionState: 'none' | 'proposed' | 'active' | 'background' | 'finishe
 export function startGameDetection(
   win: BrowserWindow,
   _getOverlay: () => BrowserWindow | null,
-  _setOverlay: (w: BrowserWindow | null) => void
+  _setOverlay: (w: BrowserWindow | null) => void,
+  overlayControls?: OverlayControls
 ) {
+  if (overlayControls) sharedOverlayControls = overlayControls;
   if (gameDetectionInterval) clearInterval(gameDetectionInterval);
   let lazyLibraryWarmed = false;
 
   gameDetectionInterval = setInterval(async () => {
     try {
-      // Pré-chauffe paresseuse de la bibliothèque si aucun scan n'a encore été déclenché par l'UI
-      if (!lazyLibraryWarmed && cachedLibraryGames.length === 0) {
+      // Pré-chauffe complète multi-lanceurs dès le démarrage (EGLv2/Xbox/Steam/Ubisoft/EA...)
+      if (!lazyLibraryWarmed && cachedLibraryGames.length === 0 && sharedScanLibrariesFn) {
         lazyLibraryWarmed = true;
         try {
-          if (ipcMain) {
-            // Re-use lightweight library manifest/folder scan without blocking UI
-            const progData = process.env.ProgramData || 'C:\\ProgramData';
-            const quickSeeds: any[] = [];
-            const epicManifests = path.join(progData, 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
-            if (fs.existsSync(epicManifests)) {
-              for (const f of fs.readdirSync(epicManifests)) {
-                if (!f.endsWith('.item')) continue;
-                try {
-                  const meta = JSON.parse(fs.readFileSync(path.join(epicManifests, f), 'utf8'));
-                  if (meta.DisplayName && meta.InstallLocation) {
-                    const exe = findBestGameExe(meta.InstallLocation, meta.DisplayName, meta.LaunchExecutable);
-                    quickSeeds.push({
-                      name: cleanGameTitle(meta.DisplayName),
-                      launcher: 'Epic Games',
-                      path: meta.InstallLocation,
-                      exePath: exe || undefined,
-                      exeName: exe ? path.basename(exe) : undefined,
-                    });
-                  }
-                } catch {}
-              }
-            }
-            if (quickSeeds.length > 0 && cachedLibraryGames.length === 0) {
-              cachedLibraryGames = quickSeeds;
-            }
-          }
+          await sharedScanLibrariesFn();
         } catch {}
       }
 
@@ -1890,12 +2360,13 @@ export function startGameDetection(
         logger.info(`[Gaming] Jeu fermé (${closedName}, PID ${currentGameIdentity.pid}) -> restauration automatique.`);
         rejectedIdentities.delete(getProcessIdentityKey(currentGameIdentity));
         gamingSessionState = 'finished';
+        const reverted = (await sharedSessionControllers.restoreExtras?.()) || [];
         await gamingManager.restorePreviousState();
         notificationManager.emit({
           category: 'system',
           severity: 'info',
           title: 'Jeu fermé — Boost automatique désactivé',
-          message: `${closedName} fermé : priorité CPU et profil Windows rétablis.`,
+          message: `${closedName} fermé : priorité CPU${reverted.length ? `, ${reverted.join(', ')}` : ' et profil Windows'} rétablis.`,
           dedupKey: `game-auto-off-${currentGameIdentity.pid}`,
           actionTarget: { tab: 'gaming' },
         });
@@ -1937,12 +2408,14 @@ export function startGameDetection(
           logger.warn('[Gaming] Auto-boost optimization error:', e?.message);
         }
 
+        const appliedExtras = (await sharedSessionControllers.applyExtras?.(launched.gameName)) || [];
+
         notificationManager.emit({
           category: 'system',
           severity: 'info',
           tone: 'success',
           title: 'Jeu lancé — Boost automatique activé',
-          message: `${launched.gameName} détecté : priorité CPU et performances optimisées.`,
+          message: `${launched.gameName} détecté : priorité CPU${appliedExtras.length ? ` · ${appliedExtras.join(' · ')}` : ' et performances optimisées'}.`,
           dedupKey: `game-auto-on-${launched.pid}`,
           actionTarget: { tab: 'gaming' },
         });
@@ -1962,7 +2435,7 @@ export function startGameDetection(
     } catch {
       // Ne jamais interrompre la boucle de détection
     }
-  }, 5000);
+  }, 4000);
 }
 
 function sendSessionSummary(win: BrowserWindow) {

@@ -36,6 +36,10 @@ export interface UserPreferences {
   downloadScannerEnabled: boolean;
   gamingAutoDetect: boolean;
   gamingAutoDetectDefaultMigrated?: boolean;
+  gamingAutoSuspendBrowsers?: boolean;
+  gamingAutoHud?: boolean;
+  gamingAutoFreeRam?: boolean;
+  gamingAutoRamIntervalSec?: number;
   hudEnabled: boolean;        // strictly false by default
   overlayFPS?: boolean;
   overlayCPU?: boolean;
@@ -98,6 +102,10 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   downloadScannerEnabled: true,
   gamingAutoDetect: true,
   gamingAutoDetectDefaultMigrated: true,
+  gamingAutoSuspendBrowsers: true,
+  gamingAutoHud: false,
+  gamingAutoFreeRam: true,
+  gamingAutoRamIntervalSec: 120,
   hudEnabled: false,
   overlayFPS: true,
   overlayCPU: true,
@@ -174,6 +182,10 @@ export function loadPreferences(): UserPreferences {
               ? parsed.gamingAutoDetect
               : true,
           gamingAutoDetectDefaultMigrated: parsed.gamingAutoDetectDefaultMigrated === true,
+          gamingAutoSuspendBrowsers: typeof parsed.gamingAutoSuspendBrowsers === 'boolean' ? parsed.gamingAutoSuspendBrowsers : true,
+          gamingAutoHud: typeof parsed.gamingAutoHud === 'boolean' ? parsed.gamingAutoHud : false,
+          gamingAutoFreeRam: typeof parsed.gamingAutoFreeRam === 'boolean' ? parsed.gamingAutoFreeRam : true,
+          gamingAutoRamIntervalSec: typeof parsed.gamingAutoRamIntervalSec === 'number' && parsed.gamingAutoRamIntervalSec >= 30 ? parsed.gamingAutoRamIntervalSec : 120,
           hudEnabled: typeof parsed.hudEnabled === 'boolean' ? parsed.hudEnabled : false,
           overlayFPS: typeof parsed.overlayFPS === 'boolean' ? parsed.overlayFPS : true,
           overlayCPU: typeof parsed.overlayCPU === 'boolean' ? parsed.overlayCPU : true,

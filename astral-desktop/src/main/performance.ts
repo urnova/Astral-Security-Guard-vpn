@@ -53,6 +53,103 @@ async function detectIsLaptop(): Promise<{ isLaptop: boolean; chassisType?: numb
   return cachedLaptopStatus;
 }
 
+export interface TrimMemoryResult {
+  success: boolean;
+  status: 'ok' | 'error';
+  processed: number;
+  freedMb: number;
+  freedFormatted: string;
+  beforeUsedMB: number;
+  afterUsedMB: number;
+  usedPercentAfter: number;
+  message?: string;
+  error?: string;
+}
+
+export async function trimSystemMemoryWorkingSets(): Promise<TrimMemoryResult> {
+  const beforeFree = os.freemem();
+  const totalMem = os.totalmem();
+  const beforeUsedMB = Math.round((totalMem - beforeFree) / (1024 * 1024));
+  const usedPercentNow = totalMem > 0 ? Math.round(((totalMem - beforeFree) / totalMem) * 100) : 0;
+
+  if (process.platform !== 'win32') {
+    return {
+      success: true,
+      status: 'ok',
+      freedMb: 0,
+      freedFormatted: '0 Mo',
+      beforeUsedMB,
+      afterUsedMB: beforeUsedMB,
+      usedPercentAfter: usedPercentNow,
+      processed: 0,
+    };
+  }
+
+  const script = `
+    Add-Type @"
+      using System;
+      using System.Runtime.InteropServices;
+      public class Win32MemTrim {
+        [DllImport("psapi.dll")]
+        public static extern int EmptyWorkingSet(IntPtr hwProc);
+      }
+"@ -ErrorAction SilentlyContinue
+
+    $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      $_.Id -gt 4 -and
+      $_.ProcessName -notmatch '^(csrss|dwm|lsass|smss|services|svchost|system|wininit|winlogon|Vanguard Core)$'
+    }
+
+    $count = 0
+    foreach ($p in $procs) {
+      try {
+        if ($p.Handle -ne [IntPtr]::Zero) {
+          $res = [Win32MemTrim]::EmptyWorkingSet($p.Handle)
+          if ($res -ne 0) { $count++ }
+        }
+      } catch {}
+    }
+    [PSCustomObject]@{ processed = $count } | ConvertTo-Json -Compress
+  `;
+
+  try {
+    const res = await runPowerShell<any>(script, { asJson: true, timeout: 8000 });
+    await new Promise((r) => setTimeout(r, 250));
+    const afterFree = os.freemem();
+    const afterUsedMB = Math.round((totalMem - afterFree) / (1024 * 1024));
+    const freedMb = Math.max(0, Math.round((afterFree - beforeFree) / (1024 * 1024)));
+    const freedFormatted = freedMb >= 1024 ? `${(freedMb / 1024).toFixed(2)} Go` : `${freedMb} Mo`;
+    const processed = Number(res?.data?.processed || 0);
+    const usedPercentAfter = totalMem > 0 ? Math.round(((totalMem - afterFree) / totalMem) * 100) : 0;
+
+    logger.info(`[Performance] Optimisation RAM terminée (${processed} processus, ${freedFormatted} libérés).`);
+    return {
+      success: true,
+      status: 'ok',
+      processed,
+      freedMb,
+      freedFormatted,
+      beforeUsedMB,
+      afterUsedMB,
+      usedPercentAfter,
+      message: freedMb > 0 ? `${freedFormatted} de mémoire libérés.` : `Mémoire vive optimisée (${processed} applications allégées).`,
+    };
+  } catch (e: any) {
+    logger.warn('[Performance] Erreur optimisation RAM:', e.message);
+    return {
+      success: false,
+      status: 'error',
+      processed: 0,
+      freedMb: 0,
+      freedFormatted: '0 Mo',
+      beforeUsedMB,
+      afterUsedMB: beforeUsedMB,
+      usedPercentAfter: usedPercentNow,
+      error: e?.message || 'Impossible d’optimiser la mémoire vive.',
+    };
+  }
+}
+
 export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: string, body: string, opts?: any) => void) {
   // ── Real Live System Metrics (Differential CPU, Real RAM, StatFS, Real GPU) ──
   ipcMain.handle('perf:get-metrics', async () => {
@@ -449,78 +546,7 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
 
   // ── Clean RAM réel (EmptyWorkingSet Win32 sécurisé) ─────────────────────────
   ipcMain.handle('perf:clean-ram', async () => {
-    const beforeFree = os.freemem();
-    const totalMem = os.totalmem();
-    const beforeUsedMB = Math.round((totalMem - beforeFree) / (1024 * 1024));
-
-    if (process.platform !== 'win32') {
-      return {
-        success: true,
-        status: 'ok',
-        freedMb: 0,
-        freedFormatted: '0 Mo',
-        beforeUsedMB,
-        afterUsedMB: beforeUsedMB,
-        processed: 0,
-      };
-    }
-
-    const script = `
-      Add-Type @"
-        using System;
-        using System.Runtime.InteropServices;
-        public class Win32MemTrim {
-          [DllImport("psapi.dll")]
-          public static extern int EmptyWorkingSet(IntPtr hwProc);
-        }
-"@ -ErrorAction SilentlyContinue
-
-      $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.Id -gt 4 -and
-        $_.ProcessName -notmatch '^(csrss|dwm|lsass|smss|services|svchost|system|wininit|winlogon|Vanguard Core)$'
-      }
-
-      $count = 0
-      foreach ($p in $procs) {
-        try {
-          if ($p.Handle -ne [IntPtr]::Zero) {
-            $res = [Win32MemTrim]::EmptyWorkingSet($p.Handle)
-            if ($res -ne 0) { $count++ }
-          }
-        } catch {}
-      }
-      [PSCustomObject]@{ processed = $count } | ConvertTo-Json -Compress
-    `;
-
-    try {
-      const res = await runPowerShell<any>(script, { asJson: true, timeout: 8000 });
-      await new Promise((r) => setTimeout(r, 250));
-      const afterFree = os.freemem();
-      const afterUsedMB = Math.round((totalMem - afterFree) / (1024 * 1024));
-      const freedMb = Math.max(0, Math.round((afterFree - beforeFree) / (1024 * 1024)));
-      const freedFormatted = freedMb >= 1024 ? `${(freedMb / 1024).toFixed(2)} Go` : `${freedMb} Mo`;
-      const processed = Number(res?.data?.processed || 0);
-
-      logger.info(`[Performance] Optimisation RAM terminée (${processed} processus, ${freedFormatted} libérés).`);
-      return {
-        success: true,
-        status: 'ok',
-        processed,
-        freedMb,
-        freedFormatted,
-        beforeUsedMB,
-        afterUsedMB,
-        message: freedMb > 0 ? `${freedFormatted} de mémoire libérés.` : `Mémoire vive optimisée (${processed} applications allégées).`,
-      };
-    } catch (e: any) {
-      logger.warn('[Performance] Erreur optimisation RAM:', e.message);
-      return {
-        success: false,
-        status: 'error',
-        error: e?.message || 'Impossible d’optimiser la mémoire vive.',
-        freedMb: 0,
-      };
-    }
+    return await trimSystemMemoryWorkingSets();
   });
 
   // ── EmptyWorkingSet Expérimental (Lot 2 / Phase 9) ──────────────────────────

@@ -393,7 +393,7 @@ test('Distinction entre démarrage et réception de mesures réelles', () => {
   assert.strictEqual(engine.getCurrentMetrics().status, 'Indisponible');
 });
 
-test('Calcul rigoureux du 1% Low (99e percentile des frametimes)', () => {
+test('Calcul rigoureux du 1% Low (99e percentile) et moyenne FPS glissante', () => {
   const engine = new PresentMonEngine();
   // Injecter 100 frametimes (99 échantillons à 16.6ms = 60 FPS, 1 stutter à 33.3ms = 30 FPS)
   for (let i = 0; i < 99; i++) {
@@ -402,8 +402,25 @@ test('Calcul rigoureux du 1% Low (99e percentile des frametimes)', () => {
   engine['recordFrametimeSample'](33.33);
 
   const m = engine.getCurrentMetrics();
-  assert.strictEqual(m.fps, 30); // dernier échantillon
+  assert.ok(m.fps !== null && m.fps >= 58 && m.fps <= 60, `FPS lissé attendu ~59, reçu ${m.fps}`);
   assert.strictEqual(m.onePercentLowFps, 30); // 99e percentile = 33.33ms -> 30 FPS
+});
+
+test('Stabilité du compteur FPS à 30 FPS et isolation stricte contre launchers/navigateurs', () => {
+  const engine = new PresentMonEngine();
+  engine.resetForTest();
+  engine.processCsvLine('Application,ProcessID,msBetweenPresents,msInPresentAPI');
+  // Jeu plafonné à 30 FPS avec léger jitter + pollution interdite par EpicGamesLauncher / Chrome
+  const jitter = [31.5, 35.1, 33.3, 32.8, 33.9, 33.4];
+  for (let i = 0; i < 30; i++) {
+    assert.strictEqual(engine.processCsvLine('EpicGamesLauncher.exe,19244,100.0,0.2'), false);
+    assert.strictEqual(engine.processCsvLine('chrome.exe,1111,16.6,0.2'), false);
+    const ft = jitter[i % jitter.length];
+    assert.strictEqual(engine.processCsvLine(`FortniteClient-Win64-Shipping.exe,30640,${ft},0.2`), true);
+  }
+  const m = engine.getCurrentMetrics();
+  assert.strictEqual(m.gameProcessName, 'FortniteClient-Win64-Shipping.exe');
+  assert.strictEqual(m.fps, 30, `FPS stable attendu = 30, reçu ${m.fps}`);
 });
 
 console.log('-------------------------------------------------------');

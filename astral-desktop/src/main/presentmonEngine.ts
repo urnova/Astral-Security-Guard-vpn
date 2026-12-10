@@ -1,4 +1,4 @@
-﻿/**
+/**
  * ASTRAL VANGUARD v3.0 - INTÉGRATION OFFICIELLE PRESENTMON & MÉTRIQUES HUD (LOT 2 / PHASE 12)
  *
  * Moteur de capture et télémétrie de performance en jeu :
@@ -44,17 +44,51 @@ export function buildPresentMonArgs(pid: number): string[] {
     args.push('--process_id', String(pid), '--terminate_on_proc_exit');
   } else {
     args.push(
-      '--exclude',
-      'Vanguard Core.exe',
-      '--exclude',
-      'dwm.exe',
-      '--exclude',
-      'PresentMon-x64.exe'
+      '--exclude', 'Vanguard Core.exe',
+      '--exclude', 'dwm.exe',
+      '--exclude', 'PresentMon-x64.exe',
+      '--exclude', 'explorer.exe',
+      '--exclude', 'SearchHost.exe',
+      '--exclude', 'ShellExperienceHost.exe',
+      '--exclude', 'StartMenuExperienceHost.exe',
+      '--exclude', 'ApplicationFrameHost.exe',
+      '--exclude', 'TextInputHost.exe',
+      '--exclude', 'EpicGamesLauncher.exe',
+      '--exclude', 'EpicWebHelper.exe',
+      '--exclude', 'steamwebhelper.exe',
+      '--exclude', 'chrome.exe',
+      '--exclude', 'msedge.exe',
+      '--exclude', 'firefox.exe',
+      '--exclude', 'brave.exe',
+      '--exclude', 'opera.exe',
+      '--exclude', 'Discord.exe'
     );
   }
   args.push('--output_stdout', '--stop_existing_session', '--no_console_stats', '--v1_metrics');
   return args;
 }
+
+const IGNORED_FPS_PROCESSES = new Set([
+  'dwm.exe',
+  'vanguard core.exe',
+  'presentmon-x64.exe',
+  'explorer.exe',
+  'searchhost.exe',
+  'shellexperiencehost.exe',
+  'startmenuexperiencehost.exe',
+  'applicationframehost.exe',
+  'textinputhost.exe',
+  'epicgameslauncher.exe',
+  'epicwebhelper.exe',
+  'steamwebhelper.exe',
+  'steam.exe',
+  'chrome.exe',
+  'msedge.exe',
+  'firefox.exe',
+  'brave.exe',
+  'opera.exe',
+  'discord.exe',
+]);
 
 export class PresentMonEngine {
   private customBinaryPath: string | null = null;
@@ -69,9 +103,12 @@ export class PresentMonEngine {
   private subscribers = new Set<(m: PresentMonMetrics) => void>();
   private lastEmitTs = 0;
 
-  // Historique des frametimes (pour calcul précis du 1% low)
+  // Historique des frametimes (pour calcul précis du 1% low et fenêtre lissée FPS)
   private frametimeHistoryMs: number[] = [];
+  private frametimeTimestampsMs: number[] = [];
   private readonly MAX_HISTORY_SAMPLES = 300; // ~5 secondes à 60 FPS
+  private readonly FPS_WINDOW_MS = 850;
+  private readonly MAX_WINDOW_SAMPLES = 60;
 
   // Dernières métriques calculées
   private lastFps: number | null = null;
@@ -83,6 +120,10 @@ export class PresentMonEngine {
   private presentationIntervalIdx = -1;
   private displayChangeIdx = -1;
   private activeIntervalMetric: 'msBetweenPresents' | 'FrameTime' | null = null;
+  private lockedProcessName: string | null = null;
+  private strictProcessFilter: string | null = null;
+  private lockedProcessLastTs = 0;
+  private fallbackTimer: NodeJS.Timeout | null = null;
 
   public subscribe(listener: (m: PresentMonMetrics) => void): () => void {
     this.subscribers.add(listener);
@@ -190,7 +231,8 @@ export class PresentMonEngine {
   public startCapture(
     pid: number,
     processName: string,
-    onMetricsUpdate?: (m: PresentMonMetrics) => void
+    onMetricsUpdate?: (m: PresentMonMetrics) => void,
+    strictFilterName?: string | null
   ): boolean {
     if (this.isCapturing) {
       this.stopCapture();
@@ -199,9 +241,17 @@ export class PresentMonEngine {
     this.activeGamePid = pid;
     this.activeGameName = processName;
     this.frametimeHistoryMs = [];
+    this.frametimeTimestampsMs = [];
+    this.strictProcessFilter = strictFilterName ? strictFilterName.toLowerCase().replace(/\.exe$/, '') : null;
+    this.lockedProcessName = pid > 0 && processName ? processName : (strictFilterName || null);
+    this.lockedProcessLastTs = Date.now();
     this.lastFps = null;
     this.lastFrametimeMs = null;
     this.lastOnePercentLow = null;
+    if (this.fallbackTimer) {
+      clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
 
     const bin = this.findPresentMonBinary();
     if (!bin) {
@@ -279,6 +329,21 @@ export class PresentMonEngine {
         this.notifySubscribers(true);
       });
 
+      if (pid > 0 && processName) {
+        const expectedPid = pid;
+        this.fallbackTimer = setTimeout(() => {
+          if (
+            this.isCapturing &&
+            this.activeGamePid === expectedPid &&
+            this.frametimeHistoryMs.length === 0 &&
+            this.currentStatus !== 'Capture refusée'
+          ) {
+            logger.info(`[PresentMon] Aucun échantillon reçu via PID ${expectedPid}, bascule sur filtre ETW par nom (${processName})...`);
+            this.startCapture(0, processName, onMetricsUpdate, processName);
+          }
+        }, 4500);
+      }
+
       return true;
     } catch (err: any) {
       logger.error('[PresentMon] Échec du lancement de la capture :', err.message);
@@ -293,6 +358,10 @@ export class PresentMonEngine {
    * Arrête la capture active
    */
   public stopCapture() {
+    if (this.fallbackTimer) {
+      clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
     if (this.captureProcess) {
       try {
         this.captureProcess.kill('SIGTERM');
@@ -302,6 +371,7 @@ export class PresentMonEngine {
     this.isCapturing = false;
     this.activeGamePid = null;
     this.activeGameName = null;
+    this.lockedProcessName = null;
     this.stdoutBuffer = '';
     this.currentStatus = 'Indisponible';
     this.statusMessage = 'Capture arrêtée.';
@@ -376,16 +446,40 @@ export class PresentMonEngine {
         if (parts.length > this.presentationIntervalIdx) {
           const rawVal = parseFloat(parts[this.presentationIntervalIdx]);
           if (!isNaN(rawVal) && rawVal > 0 && rawVal < 1000) {
-            if (
-              (this.activeGamePid === 0 || !this.activeGamePid) &&
-              this.applicationColIdx >= 0 &&
-              parts[this.applicationColIdx]
-            ) {
-              const procName = parts[this.applicationColIdx].trim();
-              if (procName && !procName.startsWith('<') && procName.toLowerCase() !== 'dwm.exe') {
-                this.activeGameName = procName;
-              }
+            const rawProc = this.applicationColIdx >= 0 && parts[this.applicationColIdx]
+              ? parts[this.applicationColIdx].trim()
+              : '';
+            const procLow = rawProc.toLowerCase();
+
+            // Ignorer les processus système / navigateurs / launchers en surveillance globale
+            if (rawProc && (rawProc.startsWith('<') || IGNORED_FPS_PROCESSES.has(procLow))) {
+              return false;
             }
+
+            const procBase = procLow.replace(/\.exe$/, '');
+            if (this.strictProcessFilter) {
+              if (!procBase.includes(this.strictProcessFilter) && !this.strictProcessFilter.includes(procBase)) {
+                return false;
+              }
+              this.activeGameName = rawProc || this.activeGameName;
+            }
+
+            // Isolation stricte par processus : évite d'intercaler deux applications différentes
+            if ((this.activeGamePid === 0 || !this.activeGamePid) && rawProc && !this.strictProcessFilter) {
+              const now = Date.now();
+              if (!this.lockedProcessName || now - this.lockedProcessLastTs > 1500) {
+                if (this.lockedProcessName && this.lockedProcessName.toLowerCase() !== procLow) {
+                  this.frametimeHistoryMs = [];
+                  this.frametimeTimestampsMs = [];
+                }
+                this.lockedProcessName = rawProc;
+                this.activeGameName = rawProc;
+              } else if (procLow !== this.lockedProcessName.toLowerCase()) {
+                return false;
+              }
+              this.lockedProcessLastTs = now;
+            }
+
             this.recordFrametimeSample(rawVal);
             this.notifySubscribers(false);
             if (onMetricsUpdate) {
@@ -412,10 +506,17 @@ export class PresentMonEngine {
    */
   public resetForTest(): void {
     this.csvHeaderParsed = false;
+    this.applicationColIdx = -1;
     this.presentationIntervalIdx = -1;
     this.displayChangeIdx = -1;
     this.activeIntervalMetric = null;
+    this.activeGamePid = null;
+    this.activeGameName = null;
+    this.lockedProcessName = null;
+    this.strictProcessFilter = null;
+    this.lockedProcessLastTs = 0;
     this.frametimeHistoryMs = [];
+    this.frametimeTimestampsMs = [];
     this.lastFps = null;
     this.lastFrametimeMs = null;
     this.lastOnePercentLow = null;
@@ -424,13 +525,28 @@ export class PresentMonEngine {
   }
 
   private recordFrametimeSample(frametimeMs: number) {
+    const now = Date.now();
     this.frametimeHistoryMs.push(frametimeMs);
+    this.frametimeTimestampsMs.push(now);
     if (this.frametimeHistoryMs.length > this.MAX_HISTORY_SAMPLES) {
       this.frametimeHistoryMs.shift();
+      this.frametimeTimestampsMs.shift();
     }
 
-    this.lastFrametimeMs = Number(frametimeMs.toFixed(2));
-    this.lastFps = frametimeMs > 0 ? Math.round(1000 / frametimeMs) : null;
+    // Fenêtre glissante réelle (850 ms ou max 60 derniers échantillons) pour éliminer les sauts sur 1 trame
+    const cutoff = now - this.FPS_WINDOW_MS;
+    const windowSamples: number[] = [];
+    const startIdx = Math.max(0, this.frametimeHistoryMs.length - this.MAX_WINDOW_SAMPLES);
+    for (let i = startIdx; i < this.frametimeHistoryMs.length; i++) {
+      if (this.frametimeTimestampsMs[i] >= cutoff) {
+        windowSamples.push(this.frametimeHistoryMs[i]);
+      }
+    }
+    const activeWindow = windowSamples.length > 0 ? windowSamples : [frametimeMs];
+    const avgFrametime = activeWindow.reduce((sum, v) => sum + v, 0) / activeWindow.length;
+
+    this.lastFrametimeMs = Number(avgFrametime.toFixed(2));
+    this.lastFps = avgFrametime > 0 ? Math.round(1000 / avgFrametime) : null;
 
     // Calcul rigoureux du 1% Low :
     // 99e percentile des frametimes les plus lents (en ms), converti en FPS

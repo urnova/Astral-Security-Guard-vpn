@@ -213,7 +213,12 @@ function createMainWindow() {
   setupVpnIPC(mainWin, (opts) => updateTrayState(opts), notifyUser);
   setupPerformanceIPC(mainWin, notifyUser);
   setupNetworkIPC(mainWin);
-  setupGamingIPC(mainWin, () => overlayWin);
+  const overlayControls = {
+    show: () => createOverlay(),
+    hide: () => destroyOverlay(),
+    isOpen: () => Boolean(overlayWin && !overlayWin.isDestroyed()),
+  };
+  setupGamingIPC(mainWin, () => overlayWin, overlayControls);
   setupRollbackIPC(mainWin);
   setupDoctorIPC(mainWin);
   setupDownloadScannerIPC(mainWin);
@@ -265,7 +270,11 @@ function createMainWindow() {
       }
       return { success: true };
     });
-    startGameDetection(mainWin, () => overlayWin, setOverlayWin);
+    startGameDetection(mainWin, () => overlayWin, setOverlayWin, {
+      show: () => createOverlay(),
+      hide: () => destroyOverlay(),
+      isOpen: () => Boolean(overlayWin && !overlayWin.isDestroyed()),
+    });
 
     // Check elevation and broadcast status
     const admin = isAdmin();
@@ -375,7 +384,12 @@ export function createOverlay() {
     }
   });
   if (!presentMonEngine.getCurrentMetrics().isCapturing) {
-    presentMonEngine.startCapture(0, 'Premier plan');
+    const gmStatus = gamingManager.getStatus();
+    if (gmStatus.isGamingActive && gmStatus.activeGamePid) {
+      presentMonEngine.startCapture(gmStatus.activeGamePid, gmStatus.activeGameName || 'Jeu');
+    } else {
+      presentMonEngine.startCapture(0, 'Premier plan');
+    }
   }
 
   overlayWin.on('closed', () => {

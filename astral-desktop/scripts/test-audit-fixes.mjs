@@ -795,6 +795,47 @@ await runTest('30. Updater fallback/channel UX and unified Maintenance disk clea
   assert.ok(!perfTabSrc.includes('Matériel & Disques'), 'Duplicate Matériel & Disques tab must be removed');
 });
 
+await runTest('31. EGLv2 Fortnite detection, deep Binaries/Win64 EXE scan, Xbox .GamingRoot/config, CSS tokens & unified Boost automations', () => {
+  const cssSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/index.css'), 'utf8');
+  for (const token of ['--fg-1:', '--fg-2:', '--okr:']) {
+    assert.ok(cssSrc.includes(token), `index.css must define ${token} used by React tabs`);
+  }
+
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  for (const marker of [
+    'parseEpicV2Installations',
+    'installations.jsonl',
+    'product-art-cache.json',
+    'parseXboxGameConfig',
+    'parseGamingRootFolder',
+    'collectGameExeAliases',
+    'trimSystemMemoryWorkingSets',
+    "ipcMain.handle('gaming:set-all-automations'",
+    'applySessionBoostExtras',
+    'restoreSessionBoostExtras',
+  ]) {
+    assert.ok(gamingSrc.includes(marker), `gaming.ts missing v1.0.6 marker: ${marker}`);
+  }
+
+  const gamTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/GamingTab.tsx'), 'utf8');
+  for (const marker of [
+    'auto-pack-toggle-btn',
+    'Tout activer en même temps',
+    'auto-suspend-browsers-toggle',
+    'auto-hud-toggle',
+    'auto-free-ram-toggle',
+    'Intervalle de libération RAM',
+  ]) {
+    assert.ok(gamTabSrc.includes(marker), `GamingTab.tsx missing unified automation UI marker: ${marker}`);
+  }
+
+  const libTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/GameLibraryTab.tsx'), 'utf8');
+  assert.ok(libTabSrc.includes('portraitBannerUrl') && libTabSrc.includes('isNativePortrait'), 'GameLibraryTab must handle portrait/landscape art cleanly');
+
+  const pmSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/presentmonEngine.ts'), 'utf8');
+  assert.ok(pmSrc.includes('FPS_WINDOW_MS') && pmSrc.includes('IGNORED_FPS_PROCESSES') && pmSrc.includes('strictProcessFilter'), 'PresentMonEngine must smooth FPS over sliding window and isolate processes');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

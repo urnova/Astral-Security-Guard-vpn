@@ -42,6 +42,9 @@
   --a2r:         87,123,192;
 
   /* aliases pour compatibilité composants */
+  --fg-1:          var(--text);
+  --fg-2:          var(--muted);
+  --okr:           104,184,148;
   --bg-base:       var(--bg);
   --bg-surface:    var(--surface);
   --bg-elevated:   #22262e;
@@ -557,7 +560,8 @@ button.win-btn.close:hover,
 }
 .btn-ghost:hover:not(:disabled) { background: rgba(255,255,255,.08); filter: none; }
 .btn-ghost:disabled { opacity: .45; cursor: not-allowed; pointer-events: none; }
-.btn-danger  { background: var(--bad); color: #fff; }
+.btn-danger  { background: #c54848; color: #fff; border: 1px solid rgba(255,255,255,0.14); }
+.btn-danger:hover:not(:disabled) { background: #b33c3c; filter: none; }
 .btn-success { background: var(--ok); color: #0c1410; font-weight: 600; }
 .btn-sm   { padding: 6px 10px; min-height: 29px; font-size: 11px; }
 .btn-xs   { padding: 4px 8px;  min-height: 24px; font-size: 11px; }

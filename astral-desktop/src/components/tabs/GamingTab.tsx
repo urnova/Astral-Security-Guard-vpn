@@ -50,7 +50,13 @@ export default function GamingTab({
   const [overlayFPS, setOverlayFPS] = useState(true);
   const [overlayCPU, setOverlayCPU] = useState(true);
   const [suspendBg, setSuspendBg] = useState(false);
-  const [autoDetect, setAutoDetect] = useState(false);
+  const [autoDetect, setAutoDetect] = useState(true);
+  const [autoSuspendBrowsers, setAutoSuspendBrowsers] = useState(true);
+  const [autoHudOnGame, setAutoHudOnGame] = useState(false);
+  const [autoFreeRam, setAutoFreeRam] = useState(true);
+  const [ramIntervalSec, setRamIntervalSec] = useState(120);
+  const [ramTrimCount, setRamTrimCount] = useState(0);
+  const [lastRamTrim, setLastRamTrim] = useState<{ freedFormatted: string; at: number } | null>(null);
   const [currentGame, setCurrentGame] = useState<string | null>(propCurrentGame ?? null);
   const [sessionSec, setSessionSec] = useState(0);
   const [detectionProposal, setDetectionProposal] = useState<{ pid: number; name: string } | null>(null);
@@ -109,6 +115,8 @@ export default function GamingTab({
         if (s) {
           setGamingActive(Boolean(s.gamingModeActive || s.active));
           if (s.currentGame) setCurrentGame(s.currentGame);
+          if (typeof s.ramTrimCount === 'number') setRamTrimCount(s.ramTrimCount);
+          if (s.lastRamTrim) setLastRamTrim(s.lastRamTrim);
         }
       })
       .catch(() => {});
@@ -119,6 +127,10 @@ export default function GamingTab({
           setHudEnabled(Boolean(res.settings.hudEnabled));
           setSuspendBg(Boolean(res.settings.suspendBg));
           setAutoDetect(Boolean(res.settings.autoDetect));
+          if (typeof res.settings.autoSuspendBrowsers === 'boolean') setAutoSuspendBrowsers(res.settings.autoSuspendBrowsers);
+          if (typeof res.settings.autoHudOnGame === 'boolean') setAutoHudOnGame(res.settings.autoHudOnGame);
+          if (typeof res.settings.autoFreeRam === 'boolean') setAutoFreeRam(res.settings.autoFreeRam);
+          if (typeof res.settings.ramIntervalSec === 'number') setRamIntervalSec(res.settings.ramIntervalSec);
         }
       })
       .catch(() => {});
@@ -168,7 +180,15 @@ export default function GamingTab({
         setDetectionProposal((prev) => (prev?.pid === d.pid ? prev : { pid: d.pid, name: d.name }));
       }
       if (d?.type === 'presentmon-status') syncPm(d);
-      if (d?.type === 'mode-changed' && d?.state === 'finished') setDetectionProposal(null);
+      if (d?.type === 'ram-trimmed') {
+        if (typeof d.trimCount === 'number') setRamTrimCount(d.trimCount);
+        if (d.freedFormatted) setLastRamTrim({ freedFormatted: d.freedFormatted, at: d.at || Date.now() });
+      }
+      if (d?.type === 'mode-changed') {
+        if (typeof d.active === 'boolean') setGamingActive(d.active);
+        if (d.game !== undefined) setCurrentGame(d.game);
+        if (d.state === 'finished') setDetectionProposal(null);
+      }
     });
 
     return () => {
@@ -280,11 +300,12 @@ export default function GamingTab({
     }
   };
 
-  const toggleSetting = async (key: string, val: boolean) => {
+  const toggleSetting = async (key: string, val: boolean | number) => {
     try {
       await api?.setGamingSetting?.({ key, value: val });
       if (key === 'suspendBg') {
-        await api?.suspendBrowsers?.(val);
+        setSuspendBg(Boolean(val));
+        await api?.suspendBrowsers?.(Boolean(val));
         flash(
           val
             ? 'Navigateurs mis en priorité réduite.'
@@ -292,6 +313,24 @@ export default function GamingTab({
           'success'
         );
       }
+    } catch {}
+  };
+
+  const allAutomationsEnabled = autoDetect && autoSuspendBrowsers && autoHudOnGame && autoFreeRam;
+  const toggleAllAutomations = async () => {
+    const next = !allAutomationsEnabled;
+    setAutoDetect(next);
+    setAutoSuspendBrowsers(next);
+    setAutoHudOnGame(next);
+    setAutoFreeRam(next);
+    try {
+      await api?.setAllGamingAutomations?.(next);
+      flash(
+        next
+          ? 'Toutes les automatisations en jeu sont activées (Détection + Navigateurs + HUD FPS + RAM auto).'
+          : 'Toutes les automatisations de session ont été désactivées.',
+        'info'
+      );
     } catch {}
   };
 
@@ -418,23 +457,37 @@ export default function GamingTab({
             }}
           >
             <div>
-              <span className={`chip ${gamingActive ? 'ok' : ''}`} style={{ marginBottom: 10 }}>
+              <span className={`chip ${gamingActive ? 'ok' : 'idle'}`} style={{ marginBottom: 10 }}>
                 <Zap size={11} /> BOOST DE SESSION TEMPORAIRE
               </span>
               <h2 style={{ margin: '0 0 8px', fontSize: 20, fontWeight: 800, color: 'var(--fg-1)' }}>
                 {gamingActive ? 'Boost de session activé' : 'Boost instantané pour vos jeux'}
               </h2>
-              <p style={{ margin: '0 0 10px', fontSize: 12.5, color: 'var(--fg-2)', lineHeight: 1.55 }}>
-                Priorise le jeu actif (CPU, gestion d’énergie optimale, réduction des processus en arrière-plan) et rétablit automatiquement votre PC à la fermeture.
+              <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--fg-2)', lineHeight: 1.55 }}>
+                Ce mode applique temporairement les actions listées ci-dessous pendant la session, puis remet tout à l’état normal à la fermeture du jeu.
               </p>
 
-              {gamingActive && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: 12, color: 'var(--ok)', fontWeight: 600 }}>
+              {/* Transparence exacte des actions du Boost */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                {gamingActive && (
                   <span className="chip ok" style={{ fontSize: 10.5 }}><Clock size={11} /> {fmtDuration(sessionSec)}</span>
-                  <span className="chip ok" style={{ fontSize: 10.5 }}><Cpu size={11} /> Priorité CPU active</span>
-                  {currentGame && <span className="chip ok" style={{ fontSize: 10.5 }}>{currentGame}</span>}
-                </div>
-              )}
+                )}
+                {currentGame && (
+                  <span className="chip ok" style={{ fontSize: 10.5 }}>{currentGame}</span>
+                )}
+                <span className={`chip ${gamingActive ? 'ok' : 'idle'}`} style={{ fontSize: 10.5 }}>
+                  <Cpu size={11} /> {gamingActive ? 'Priorité CPU active' : 'Priorité CPU au lancement'}
+                </span>
+                <span className={`chip ${autoSuspendBrowsers || suspendBg ? (gamingActive || suspendBg ? 'ok' : 'acc') : 'idle'}`} style={{ fontSize: 10.5 }}>
+                  Navigateurs : {autoSuspendBrowsers || suspendBg ? (gamingActive || suspendBg ? 'Allégés' : 'Auto en jeu') : 'Inchangés'}
+                </span>
+                <span className={`chip ${autoHudOnGame || hudEnabled ? (hudEnabled ? 'ok' : 'acc') : 'idle'}`} style={{ fontSize: 10.5 }}>
+                  HUD FPS : {hudEnabled ? 'Affiché' : autoHudOnGame ? 'Auto en jeu' : 'Manuel'}
+                </span>
+                <span className={`chip ${autoFreeRam ? (gamingActive ? 'ok' : 'acc') : 'idle'}`} style={{ fontSize: 10.5 }}>
+                  RAM auto : {autoFreeRam ? `Toutes les ${ramIntervalSec}s${lastRamTrim ? ` (-${lastRamTrim.freedFormatted})` : ''}` : 'Désactivé'}
+                </span>
+              </div>
             </div>
 
             <button
@@ -596,126 +649,225 @@ export default function GamingTab({
           )}
         </div>
 
-        {/* 3 options rapides avec descriptions courtes */}
-        <div className="grid g3" style={{ gap: 14 }}>
-          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
-                <Eye size={15} style={{ color: 'var(--a1)' }} />
-                <span>Compteur FPS</span>
+        {/* Pack unifié des automatisations en jeu */}
+        <div className="card card-p-lg" style={{ padding: 20, marginBottom: 18 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
+            <div>
+              <div className="lbl" style={{ margin: 0, fontSize: 13.5 }}>
+                <Zap size={15} style={{ color: 'var(--a1)' }} />
+                <span>Automatisations de session & outils en jeu</span>
               </div>
-              <label className="toggle">
-                <input
+              <p className="sub" style={{ marginTop: 3 }}>
+                Choisissez exactement ce qui démarre automatiquement avec un jeu (ou lors du Boost) et se coupe à la fermeture.
+              </p>
+            </div>
+            <button
+              type="button"
+              id="auto-pack-toggle-btn"
+              className={`btn btn-sm ${allAutomationsEnabled ? 'btn-secondary' : 'btn-primary'}`}
+              onClick={toggleAllAutomations}
+            >
+              <Sparkles size={13} />
+              <span>{allAutomationsEnabled ? 'Tout désactiver' : 'Tout activer en même temps'}</span>
+            </button>
+          </div>
+
+          <div className="grid g2" style={{ gap: 14 }}>
+            {/* 1. Détection auto & Boost jeu */}
+            <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13, color: 'var(--fg-1)' }}>
+                  <Zap size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Détection & Boost auto des jeux</span>
+                </div>
+                <label className="toggle">
+                  <input
+                    id="autodetect-toggle"
+                    type="checkbox"
+                    checked={autoDetect}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoDetect(checked);
+                      toggleSetting('autoDetect', checked);
+                      api?.setAutoDetect?.(checked);
+                    }}
+                  />
+                  <span className="toggle-track" />
+                  <span className="toggle-thumb" />
+                </label>
+              </div>
+              <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+                Synchronisé avec la Bibliothèque Jeux : active le Boost dès qu’un jeu démarre et affiche une notification en bas à droite.
+              </p>
+              <span style={{ fontSize: 11, color: autoDetect ? 'var(--ok)' : 'var(--muted)', fontWeight: 600 }}>
+                {autoDetect ? 'Actif automatiquement au lancement' : 'Désactivé (lancement manuel uniquement)'}
+              </span>
+            </div>
+
+            {/* 2. Navigateur discret (auto en jeu + interrupteur instantané) */}
+            <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13, color: 'var(--fg-1)' }}>
+                  <Cpu size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Navigateur discret</span>
+                </div>
+                <label className="toggle" title="Activer automatiquement pendant le Boost / en jeu">
+                  <input
+                    id="auto-suspend-browsers-toggle"
+                    type="checkbox"
+                    checked={autoSuspendBrowsers}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoSuspendBrowsers(checked);
+                      toggleSetting('autoSuspendBrowsers', checked);
+                    }}
+                  />
+                  <span className="toggle-track" />
+                  <span className="toggle-thumb" />
+                </label>
+              </div>
+              <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+                Allège automatiquement Chrome, Edge, Firefox, Brave et Opera en jeu sans fermer vos onglets, puis les rétablit après.
+              </p>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontSize: 11, color: autoSuspendBrowsers ? 'var(--ok)' : 'var(--muted)', fontWeight: 600 }}>
+                  {autoSuspendBrowsers ? 'Auto avec le Boost' : 'Manuel uniquement'}
+                </span>
+                <button
+                  type="button"
+                  id="suspend-bg-toggle"
+                  className={`btn btn-xs ${suspendBg ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => toggleSetting('suspendBg', !suspendBg)}
+                >
+                  {suspendBg ? 'Rétablir maintenant' : 'Alléger maintenant'}
+                </button>
+              </div>
+            </div>
+
+            {/* 3. Compteur FPS & Overlay HUD */}
+            <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13, color: 'var(--fg-1)' }}>
+                  <Eye size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Compteur FPS (Overlay)</span>
+                </div>
+                <label className="toggle" title="Ouvrir automatiquement l'overlay au lancement d'un jeu">
+                  <input
+                    id="auto-hud-toggle"
+                    type="checkbox"
+                    checked={autoHudOnGame}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoHudOnGame(checked);
+                      toggleSetting('autoHudOnGame', checked);
+                    }}
+                  />
+                  <span className="toggle-track" />
+                  <span className="toggle-thumb" />
+                </label>
+              </div>
+              <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+                Affiche automatiquement les FPS lissés et l’utilisation matérielle en jeu (raccourci <code>Ctrl+Maj+O</code>).
+              </p>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  style={{
+                    background: overlayFPS ? 'rgba(var(--a1r), 0.14)' : 'rgba(255,255,255,0.03)',
+                    color: overlayFPS ? 'var(--a1)' : 'var(--muted)',
+                    border: `1px solid ${overlayFPS ? 'rgba(var(--a1r), 0.35)' : 'var(--line)'}`,
+                  }}
+                  onClick={async () => {
+                    const next = !overlayFPS;
+                    setOverlayFPS(next);
+                    await api?.saveUserProfile?.({ overlayFPS: next });
+                  }}
+                >
+                  FPS & 1% Low
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  style={{
+                    background: overlayCPU ? 'rgba(var(--a1r), 0.14)' : 'rgba(255,255,255,0.03)',
+                    color: overlayCPU ? 'var(--a1)' : 'var(--muted)',
+                    border: `1px solid ${overlayCPU ? 'rgba(var(--a1r), 0.35)' : 'var(--line)'}`,
+                  }}
+                  onClick={async () => {
+                    const next = !overlayCPU;
+                    setOverlayCPU(next);
+                    await api?.saveUserProfile?.({ overlayCPU: next });
+                  }}
+                >
+                  CPU / GPU / RAM
+                </button>
+                <button
+                  type="button"
                   id="hud-toggle"
-                  type="checkbox"
-                  checked={hudEnabled}
-                  onChange={async () => {
+                  className={`btn btn-xs ${hudEnabled ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={async () => {
                     const res: any = await api?.hudToggle?.();
                     if (typeof res?.active === 'boolean') setHudEnabled(res.active);
                   }}
-                />
-                <span className="toggle-track" />
-                <span className="toggle-thumb" />
-              </label>
-            </div>
-            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
-              Affiche vos FPS en jeu (<code>Ctrl+Maj+O</code>).
-            </p>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-xs"
-                style={{
-                  background: overlayFPS ? 'rgba(var(--a1r), 0.14)' : 'rgba(255,255,255,0.03)',
-                  color: overlayFPS ? 'var(--a1)' : 'var(--muted)',
-                  border: `1px solid ${overlayFPS ? 'rgba(var(--a1r), 0.35)' : 'var(--line)'}`,
-                }}
-                onClick={async () => {
-                  const next = !overlayFPS;
-                  setOverlayFPS(next);
-                  await api?.saveUserProfile?.({ overlayFPS: next });
-                }}
-              >
-                FPS & 1% Low
-              </button>
-              <button
-                type="button"
-                className="btn btn-xs"
-                style={{
-                  background: overlayCPU ? 'rgba(var(--a1r), 0.14)' : 'rgba(255,255,255,0.03)',
-                  color: overlayCPU ? 'var(--a1)' : 'var(--muted)',
-                  border: `1px solid ${overlayCPU ? 'rgba(var(--a1r), 0.35)' : 'var(--line)'}`,
-                }}
-                onClick={async () => {
-                  const next = !overlayCPU;
-                  setOverlayCPU(next);
-                  await api?.saveUserProfile?.({ overlayCPU: next });
-                }}
-              >
-                CPU / GPU / RAM
-              </button>
-            </div>
-            <span style={{ fontSize: 11, fontWeight: 600, color: pmTone === 'ok' ? 'var(--ok)' : pmTone === 'bad' ? 'var(--bad)' : 'var(--a1)' }}>
-              {pmLabelText}
-            </span>
-          </div>
-
-          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
-                <Cpu size={15} style={{ color: 'var(--a1)' }} />
-                <span>Navigateurs discrets</span>
+                >
+                  {hudEnabled ? 'Masquer HUD' : 'Afficher HUD'}
+                </button>
               </div>
-              <label className="toggle">
-                <input
-                  id="suspend-bg-toggle"
-                  type="checkbox"
-                  checked={suspendBg}
-                  onChange={(e) => {
-                    setSuspendBg(e.target.checked);
-                    toggleSetting('suspendBg', e.target.checked);
-                  }}
-                />
-                <span className="toggle-track" />
-                <span className="toggle-thumb" />
-              </label>
+              <span style={{ fontSize: 11, fontWeight: 600, color: pmTone === 'ok' ? 'var(--ok)' : pmTone === 'bad' ? 'var(--bad)' : 'var(--a1)' }}>
+                {autoHudOnGame ? 'Auto avec le Boost · ' : ''}{pmLabelText}
+              </span>
             </div>
-            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
-              Allège Chrome, Edge et Firefox sans fermer vos onglets.
-            </p>
-            <span style={{ fontSize: 11, color: suspendBg ? 'var(--warn)' : 'var(--muted)', fontWeight: 600 }}>
-              {suspendBg ? 'Actif' : 'Normal'}
-            </span>
-          </div>
 
-          <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13 }}>
-                <Zap size={15} style={{ color: 'var(--a1)' }} />
-                <span>Détection des jeux</span>
+            {/* 4. Libération RAM auto en jeu */}
+            <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 13, color: 'var(--fg-1)' }}>
+                  <MemoryStick size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Libération RAM auto en jeu</span>
+                </div>
+                <label className="toggle">
+                  <input
+                    id="auto-free-ram-toggle"
+                    type="checkbox"
+                    checked={autoFreeRam}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoFreeRam(checked);
+                      toggleSetting('autoFreeRam', checked);
+                    }}
+                  />
+                  <span className="toggle-track" />
+                  <span className="toggle-thumb" />
+                </label>
               </div>
-              <label className="toggle">
-                <input
-                  id="autodetect-toggle"
-                  type="checkbox"
-                  checked={autoDetect}
+              <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
+                Allège la RAM au démarrage du Boost puis automatiquement pendant la partie si la mémoire dépasse 65 %.
+              </p>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontSize: 11, color: autoFreeRam ? 'var(--ok)' : 'var(--muted)', fontWeight: 600 }}>
+                  {autoFreeRam
+                    ? `Active (${ramTrimCount > 0 && lastRamTrim ? `${ramTrimCount} passe · -${lastRamTrim.freedFormatted}` : `toutes les ${ramIntervalSec}s`})`
+                    : 'Désactivée'}
+                </span>
+                <select
+                  className="select"
+                  aria-label="Intervalle de libération RAM"
+                  value={ramIntervalSec}
+                  disabled={!autoFreeRam}
                   onChange={(e) => {
-                    const checked = e.target.checked;
-                    setAutoDetect(checked);
-                    toggleSetting('autoDetect', checked);
-                    api?.setAutoDetect?.(checked);
+                    const sec = Number(e.target.value);
+                    setRamIntervalSec(sec);
+                    toggleSetting('ramIntervalSec', sec);
                   }}
-                />
-                <span className="toggle-track" />
-                <span className="toggle-thumb" />
-              </label>
+                  style={{ height: 28, padding: '0 8px', fontSize: 11 }}
+                >
+                  <option value={60}>Toutes les 60 s</option>
+                  <option value={120}>Toutes les 2 min</option>
+                  <option value={300}>Toutes les 5 min</option>
+                </select>
+              </div>
             </div>
-            <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
-              Active automatiquement le Boost dès qu’un jeu de votre Bibliothèque démarre (notification en bas à droite).
-            </p>
-            <span style={{ fontSize: 11, color: autoDetect ? 'var(--ok)' : 'var(--muted)', fontWeight: 600 }}>
-              {autoDetect ? 'Activée' : 'Désactivée'}
-            </span>
           </div>
         </div>
       </div>

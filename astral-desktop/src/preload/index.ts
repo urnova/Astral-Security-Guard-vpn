@@ -254,7 +254,8 @@ const api = {
   // New gaming settings handlers
   getGamingSettings: () => ipcRenderer.invoke('gaming:get-settings'),
   setGamingMode: (payload: { enabled: boolean; profile?: string }) => ipcRenderer.invoke('gaming:set-mode', payload),
-  setGamingSetting: (payload: { key: string; value: boolean }) => ipcRenderer.invoke('gaming:set-setting', payload),
+  setGamingSetting: (payload: { key: string; value: boolean | number }) => ipcRenderer.invoke('gaming:set-setting', payload),
+  setAllGamingAutomations: (enabled: boolean) => ipcRenderer.invoke('gaming:set-all-automations', enabled),
   applyGameProfile: (payload: { game: string; profile: string }) => ipcRenderer.invoke('gaming:apply-game-profile', payload),
   suspendBrowsers: (suspend: boolean) => ipcRenderer.invoke('gaming:suspend-browsers', suspend),
   confirmDetection: (payload: { pid: number; name: string; startTime?: string }) => ipcRenderer.invoke('gaming:confirm-detection', payload),

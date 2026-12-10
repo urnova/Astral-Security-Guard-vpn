@@ -25,6 +25,7 @@ export interface LibraryGame {
   launcher: string;
   initial: string;
   bannerUrl?: string;
+  portraitBannerUrl?: string;
   iconUrl?: string;
   appId?: string;
   epicAppName?: string;
@@ -51,6 +52,9 @@ const DEFAULT_PROFILE: GameProfileConfig = {
 function GameArtwork({ game, portrait = true }: { game: LibraryGame; portrait?: boolean }) {
   const candidates = useMemo(() => {
     const urls: string[] = [];
+    if (portrait && game.portraitBannerUrl) {
+      urls.push(game.portraitBannerUrl);
+    }
     if (portrait && game.appId) {
       urls.push(`https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appId}/library_600x900_2x.jpg`);
       urls.push(`https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${game.appId}/library_600x900.jpg`);
@@ -65,17 +69,52 @@ function GameArtwork({ game, portrait = true }: { game: LibraryGame; portrait?: 
       urls.push(game.bannerUrl);
     }
     return Array.from(new Set(urls));
-  }, [game.appId, game.bannerUrl, portrait]);
+  }, [game.appId, game.bannerUrl, game.portraitBannerUrl, portrait]);
 
   const [idx, setIdx] = useState(0);
 
   useEffect(() => {
     setIdx(0);
-  }, [game.name, game.appId, game.bannerUrl]);
+  }, [game.name, game.appId, game.bannerUrl, game.portraitBannerUrl]);
 
   const src = candidates[idx];
+  const isNativePortrait = Boolean(
+    src && (src === game.portraitBannerUrl || src.includes('library_600x900'))
+  );
 
   if (src) {
+    if (portrait && !isNativePortrait) {
+      return (
+        <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', background: 'var(--bg)' }}>
+          <img
+            src={src}
+            alt=""
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              inset: -12,
+              width: 'calc(100% + 24px)',
+              height: 'calc(100% + 24px)',
+              objectFit: 'cover',
+              filter: 'blur(14px) brightness(0.42)',
+            }}
+          />
+          <img
+            src={src}
+            alt={game.name}
+            onError={() => setIdx((prev) => prev + 1)}
+            style={{
+              position: 'relative',
+              width: '100%',
+              height: '100%',
+              objectFit: 'contain',
+              padding: '0 6px',
+              display: 'block',
+            }}
+          />
+        </div>
+      );
+    }
     return (
       <img
         src={src}
@@ -197,6 +236,7 @@ export default function GameLibraryTab({
         launcher: g.launcher || 'PC',
         initial: g.name?.[0]?.toUpperCase() || '?',
         bannerUrl: g.bannerUrl,
+        portraitBannerUrl: g.portraitBannerUrl,
         iconUrl: g.iconUrl,
         appId: g.appId,
         epicAppName: g.epicAppName,
@@ -406,10 +446,10 @@ export default function GameLibraryTab({
             </div>
 
             <select
-              className="input"
+              className="select"
               value={launcherFilter}
               onChange={(e) => setLauncherFilter(e.target.value)}
-              style={{ width: 138, height: 34 }}
+              style={{ width: 148, height: 34, padding: '0 10px' }}
             >
               {launchers.map((l) => (
                 <option key={l} value={l}>
@@ -419,10 +459,10 @@ export default function GameLibraryTab({
             </select>
 
             <select
-              className="input"
+              className="select"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as any)}
-              style={{ width: 130, height: 34 }}
+              style={{ width: 132, height: 34, padding: '0 10px' }}
             >
               <option value="alpha">Nom (A-Z)</option>
               <option value="optimized">Optimisés</option>
@@ -751,7 +791,7 @@ export default function GameLibraryTab({
 
               <div style={{ padding: '0 18px 18px', display: 'flex', flexDirection: 'column', gap: 14, marginTop: -22, position: 'relative' }}>
                 <div>
-                  <span className="chip" style={{ fontSize: 10, marginBottom: 6 }}>{selectedGame.launcher}</span>
+                  <span className="chip acc" style={{ fontSize: 10, marginBottom: 6 }}>{selectedGame.launcher}</span>
                   <h3 style={{ margin: 0, fontSize: 17, fontWeight: 800, color: 'var(--fg-1)' }}>{selectedGame.name}</h3>
                   {selectedGame.path && (
                     <div
