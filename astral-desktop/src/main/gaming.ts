@@ -7,8 +7,10 @@ import { runPowerShell } from './psHelper';
 import { logger } from './logger';
 import { gamingManager } from './gamingManager';
 import { notificationManager } from './notificationManager';
+import { loadPreferences, savePreferences } from './profile';
 import { presentMonEngine, PresentMonMetrics } from './presentmonEngine';
 import { resolveNvidiaFamily, normaliseNvidiaDriverVersion, type NvidiaFamily } from './nvidiaResolver';
+import { CRITICAL_SYSTEM_PROCESSES } from './telemetry';
 
 export interface ProcessIdentity {
   pid:        number;
@@ -34,9 +36,8 @@ export function getProcessIdentityKey(id: { name: string; startTime?: string; pi
   return `${id.name ? id.name.toLowerCase() : 'unknown'}::pid-${id.pid || 0}`;
 }
 
-// AUTO-DETECTION IS DISABLED BY DEFAULT for safety.
-// Can be enabled explicitly by the user.
-let autoDetectEnabled = false;
+// Détection automatique activée par défaut via la bibliothèque synchronisée (persistée dans profile.json)
+let autoDetectEnabled = true;
 
 // Exclusions: browsers, IDEs, system tools, launchers, productivity tools, media players, and this app
 const EXCLUDED_PROCESSES = new Set([
@@ -50,13 +51,199 @@ const EXCLUDED_PROCESSES = new Set([
   // Media players & viewers
   'vlc', 'mpc-hc', 'mpc-hc64', 'potplayer', 'wmplayer', 'spotify', 'foobar2000',
   // Game launchers (NOT games themselves)
-  'steam', 'steamservice', 'epicgameslauncher', 'gog galaxy', 'riotclientservices',
-  'battlenet', 'origin', 'eadesktop', 'ubisoft connect', 'xboxapp', 'gamebarftserver',
+  'steam', 'steamservice', 'steamwebhelper', 'epicgameslauncher', 'epicwebhelper', 'galaxyclient', 'gog galaxy', 'riotclientservices',
+  'riotclientux', 'battlenet', 'battle.net', 'origin', 'eadesktop', 'eabackgroundservice', 'ubisoft connect', 'upc', 'xboxapp', 'gamebarftserver',
+  'rockstarservice', 'socialclubhelper',
   // Communication & Streaming
   'discord', 'slack', 'teams', 'zoom', 'obs64', 'streamlabs obs',
   // This app
-  'electron', 'astral vanguard', 'astral vanguard setup',
+  'electron', 'vanguard core', 'astral vanguard', 'astral vanguard setup',
 ]);
+
+export interface RunningProcessCandidate {
+  pid: number;
+  name: string;
+  path?: string;
+  startTime?: string;
+}
+
+export interface MatchedRunningGame {
+  gameName: string;
+  launcher: string;
+  pid: number;
+  processName: string;
+  path?: string;
+  startTime?: string;
+}
+
+const HELPER_EXE_BLACKLIST = [
+  'unins', 'crash', 'unitycrashhandler', 'ue4prereq', 'ueprereq', 'vc_redist',
+  'dxsetup', 'easyanticheat', 'battleye', 'beclient', 'vanguard', 'socialclub',
+  'redist', 'dotnet', 'updater', 'launcher_helper', 'webview', 'cefprocess',
+];
+
+export function findBestGameExe(gameDir: string, gameName: string, hintExe?: string): string | null {
+  try {
+    if (hintExe) {
+      const fullHint = path.isAbsolute(hintExe) ? hintExe : path.join(gameDir, hintExe);
+      if (fs.existsSync(fullHint) && fs.statSync(fullHint).isFile() && fullHint.toLowerCase().endsWith('.exe')) {
+        return fullHint;
+      }
+    }
+    if (!gameDir || !fs.existsSync(gameDir)) return null;
+    const st = fs.statSync(gameDir);
+    if (st.isFile() && gameDir.toLowerCase().endsWith('.exe')) return gameDir;
+    if (!st.isDirectory()) return null;
+
+    const candidates: string[] = [];
+    const scanDir = (dir: string, depth: number) => {
+      if (depth > 2 || candidates.length >= 25) return;
+      try {
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const ent of entries) {
+          const full = path.join(dir, ent.name);
+          const low = ent.name.toLowerCase();
+          if (ent.isFile() && low.endsWith('.exe')) {
+            if (!HELPER_EXE_BLACKLIST.some((bad) => low.includes(bad))) {
+              candidates.push(full);
+            }
+          } else if (ent.isDirectory() && depth < 2 && !['redist', '_commonredist', 'directx', 'logs', 'cache', 'localization'].includes(low)) {
+            scanDir(full, depth + 1);
+          }
+        }
+      } catch {}
+    };
+
+    scanDir(gameDir, 0);
+    if (candidates.length === 0) return null;
+
+    const words = cleanGameTitle(gameName)
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((w) => w.length >= 3);
+
+    const scored = candidates.map((exe) => {
+      const base = path.basename(exe, '.exe').toLowerCase();
+      let score = 0;
+      for (const w of words) {
+        if (base.includes(w)) score += 10;
+      }
+      if (base.includes('shipping') || base.includes('win64')) score += 4;
+      try {
+        const sz = fs.statSync(exe).size;
+        if (sz > 5 * 1024 * 1024) score += 3;
+      } catch {}
+      return { exe, score };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0].exe;
+  } catch {
+    return null;
+  }
+}
+
+export function matchRunningProcessesToLibrary(
+  processes: RunningProcessCandidate[],
+  libraryGames: any[]
+): MatchedRunningGame[] {
+  if (!Array.isArray(processes) || !Array.isArray(libraryGames) || libraryGames.length === 0) return [];
+  const matches: MatchedRunningGame[] = [];
+  const matchedGameNames = new Set<string>();
+
+  for (const proc of processes) {
+    const procNameLow = String(proc.name || '').toLowerCase().replace(/\.exe$/, '');
+    const procPathLow = proc.path ? path.resolve(proc.path).toLowerCase() : '';
+    if (!procNameLow || EXCLUDED_PROCESSES.has(procNameLow) || CRITICAL_SYSTEM_PROCESSES.has(procNameLow)) continue;
+    if (HELPER_EXE_BLACKLIST.some((b) => procNameLow.includes(b))) continue;
+
+    for (const game of libraryGames) {
+      if (!game?.name || matchedGameNames.has(game.name)) continue;
+      const gameExeLow = game.exePath ? path.resolve(game.exePath).toLowerCase() : '';
+      const gameExeBase = game.exeName ? String(game.exeName).toLowerCase().replace(/\.exe$/, '') : '';
+      const gamePathLow = game.path ? path.resolve(game.path).toLowerCase() : '';
+
+      const byExactExePath = Boolean(procPathLow && gameExeLow && procPathLow === gameExeLow);
+      const byInstallDir = Boolean(
+        procPathLow &&
+        gamePathLow &&
+        gamePathLow.length >= 6 &&
+        (procPathLow === gamePathLow || procPathLow.startsWith(gamePathLow + path.sep))
+      );
+      const byExeName = Boolean(gameExeBase && gameExeBase.length >= 3 && procNameLow === gameExeBase);
+
+      if (byExactExePath || byInstallDir || byExeName) {
+        matchedGameNames.add(game.name);
+        matches.push({
+          gameName: game.name,
+          launcher: game.launcher || 'PC',
+          pid: proc.pid,
+          processName: proc.name,
+          path: proc.path,
+          startTime: proc.startTime,
+        });
+        break;
+      }
+    }
+  }
+  return matches;
+}
+
+const iconCache = new Map<string, string>();
+let cachedLibraryGames: any[] = [];
+let scanInFlight: Promise<any> | null = null;
+let lastRunningGameNames: string[] = [];
+
+async function extractExeIconDataUrl(exePath: string | null | undefined): Promise<string | null> {
+  if (!exePath || !fs.existsSync(exePath)) return null;
+  const key = path.resolve(exePath).toLowerCase();
+  if (iconCache.has(key)) return iconCache.get(key)!;
+  try {
+    if (app && typeof app.getFileIcon === 'function') {
+      const img = await app.getFileIcon(exePath, { size: 'large' });
+      const url = img?.toDataURL?.();
+      if (url && url.startsWith('data:image/')) {
+        iconCache.set(key, url);
+        return url;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function queryRegistrySubkeysSafe(regPath: string): string {
+  try {
+    return child_process.execFileSync('reg.exe', ['query', regPath, '/s'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 2500,
+    });
+  } catch {
+    return '';
+  }
+}
+
+async function queryRunningProcessesForGames(): Promise<RunningProcessCandidate[]> {
+  try {
+    const script = `
+      $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -gt 4 } | Select-Object Id, ProcessName, Path, StartTime
+      $out = foreach ($p in $procs) {
+        $st = ''
+        try { if ($p.StartTime) { $st = $p.StartTime.ToString('o') } } catch {}
+        $pp = ''
+        try { if ($p.Path) { $pp = $p.Path } } catch {}
+        [PSCustomObject]@{ pid = $p.Id; name = $p.ProcessName; path = $pp; startTime = $st }
+      }
+      @($out) | ConvertTo-Json -Compress
+    `;
+    const res = await runPowerShell<any>(script, { asJson: true, timeout: 3500 });
+    if (!res?.success || !res.data) return [];
+    const arr = Array.isArray(res.data) ? res.data : [res.data];
+    return arr.filter((p: any) => p && p.pid && p.name);
+  } catch {
+    return [];
+  }
+}
 
 // Saved per-game profiles (persistés sur disque dans userData)
 interface GameProfile {
@@ -99,6 +286,12 @@ export function setupGamingIPC(
   getOverlay: () => BrowserWindow | null
 ) {
   loadGameProfilesFromDisk();
+  try {
+    const prefs = loadPreferences();
+    if (typeof prefs.gamingAutoDetect === 'boolean') {
+      autoDetectEnabled = prefs.gamingAutoDetect;
+    }
+  } catch {}
   // ── Status ────────────────────────────────────────────────────────────────
   ipcMain.handle('gaming:get-status', () => {
     const mgrStatus = gamingManager.getStatus();
@@ -138,20 +331,62 @@ export function setupGamingIPC(
       sessionStartTime = Date.now();
       sessionPings = [];
 
-      // Si un PID est connu, appliquer l'optimisation réversible
+      if (!currentGamePID || !currentGameName) {
+        try {
+          if (cachedLibraryGames.length === 0) await scanLibraries();
+          const procs = await queryRunningProcessesForGames();
+          const running = matchRunningProcessesToLibrary(procs, cachedLibraryGames);
+          if (running.length > 0) {
+            currentGamePID = running[0].pid;
+            currentGameName = running[0].gameName;
+            currentGameIdentity = { pid: running[0].pid, name: running[0].processName, startTime: running[0].startTime };
+            gamingSessionState = 'active';
+          }
+        } catch {}
+      }
+
       if (currentGamePID && currentGameName) {
         try {
-          await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName);
+          const prof = gameProfiles[currentGameName];
+          await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName, {
+            priority: prof?.priority,
+            applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
+          });
+          notificationManager.emit({
+            category: 'system',
+            severity: 'info',
+            tone: 'success',
+            title: 'Boost instantané activé',
+            message: `${currentGameName} priorisé (CPU + profil performances).`,
+            dedupKey: `boost-manual-on-${currentGamePID}`,
+            actionTarget: { tab: 'gaming' },
+          });
         } catch (e: any) {
           logger.warn('[Gaming] Erreur application optimisations :', e.message);
         }
+      } else {
+        notificationManager.emit({
+          category: 'system',
+          severity: 'info',
+          tone: 'success',
+          title: 'Boost instantané activé',
+          message: 'Mode boost armé — priorité automatique dès qu’un jeu démarre.',
+          dedupKey: 'boost-manual-on',
+          actionTarget: { tab: 'gaming' },
+        });
       }
-
-      notificationManager.emit({ category: 'system', severity: 'info', title: 'Optimisation jeu activée', message: 'Votre jeu est priorisé pour une meilleure fluidité.', actionTarget: { tab: 'gaming' } });
     } else {
       await gamingManager.restorePreviousState();
       sendSessionSummary(win);
       sessionStartTime = 0;
+      notificationManager.emit({
+        category: 'system',
+        severity: 'info',
+        title: 'Boost instantané désactivé',
+        message: 'Réglages Windows d’origine rétablis.',
+        dedupKey: 'boost-manual-off',
+        actionTarget: { tab: 'gaming' },
+      });
     }
 
     win.webContents.send('gaming-event', {
@@ -184,6 +419,8 @@ export function setupGamingIPC(
   // ── Enable/Disable Auto-Detection ─────────────────────────────────────────
   ipcMain.handle('gaming:set-auto-detect', (_, enabled: boolean) => {
     autoDetectEnabled = enabled;
+    gamingSettings.autoDetect = enabled;
+    try { savePreferences({ gamingAutoDetect: enabled }); } catch {}
     logger.info(`Détection automatique de jeux : ${enabled ? 'ACTIVÉE' : 'DÉSACTIVÉE'}`);
     return { success: true, autoDetectEnabled };
   });
@@ -662,9 +899,9 @@ export function setupGamingIPC(
     }
   });
 
-  // ── Scan Installed Game Libraries (Multi-drive Steam, Epic, GOG, Riot, Xbox, PC Games) ──
-  const scanLibraries = async () => {
-    logger.info('[Gaming] Scan haute performance des jeux installés multi-disques...');
+  // ── Scan Installed Game Libraries (Steam, Epic, EA, Ubisoft, GOG, Battle.net, Riot, Rockstar, Xbox/MS Store, PC) ──
+  const runScanLibraries = async () => {
+    logger.info('[Gaming] Scan haute performance des jeux installés multi-plateformes...');
     const games: any[] = [];
     const seenPaths = new Set<string>();
     const seenNames = new Set<string>();
@@ -673,10 +910,48 @@ export function setupGamingIPC(
       'directx & you must install', 'directxredist', 'directx', 'redist', '_commonredist',
       'gamesave', 'steamvr', 'wallpaper engine', 'wallpaper_engine', 'steamworks shared',
       'launcher', 'social club', 'support', 'crashreport', 'prerequisites', 'epic online services',
-      'riot client', 'riot client.old', 'animaze', 'rockstar games launcher'
+      'riot client', 'riot client.old', 'animaze', 'rockstar games launcher', 'ubisoft connect',
+      'ubisoft game launcher', 'ea desktop', 'origin', 'battle.net', 'gog galaxy',
     ]);
 
-    // 1. Steam Libraries (Multi-Drive via libraryfolders.vdf & standard locations)
+    const addCandidateGame = (entry: {
+      name: string;
+      rawName?: string;
+      launcher: string;
+      appId?: string;
+      epicAppName?: string;
+      ubisoftId?: string;
+      path: string;
+      hintExe?: string;
+      bannerUrl?: string;
+    }) => {
+      const cleanName = cleanGameTitle(entry.name || '');
+      const lowName = cleanName.toLowerCase().trim();
+      if (!lowName || IGNORED_NAMES.has(lowName)) return;
+      if (lowName.includes('proton') || lowName.includes('steam linux runtime') || lowName.includes('redistributable')) return;
+      if (!entry.path || !fs.existsSync(entry.path)) return;
+      const normPath = path.resolve(entry.path).toLowerCase();
+      if (seenPaths.has(normPath) || seenNames.has(lowName)) return;
+
+      seenPaths.add(normPath);
+      seenNames.add(lowName);
+
+      const resolvedExe = findBestGameExe(entry.path, cleanName, entry.hintExe);
+      games.push({
+        name: cleanName,
+        rawName: entry.rawName || entry.name,
+        launcher: entry.launcher,
+        appId: entry.appId,
+        epicAppName: entry.epicAppName,
+        ubisoftId: entry.ubisoftId,
+        path: entry.path,
+        exePath: resolvedExe || undefined,
+        exeName: resolvedExe ? path.basename(resolvedExe) : undefined,
+        bannerUrl: entry.bannerUrl,
+      });
+    };
+
+    // 1. Steam Libraries (libraryfolders.vdf + standard drives)
     const steamFolders = [
       'C:\\Program Files (x86)\\Steam\\steamapps',
       'C:\\Steam\\steamapps',
@@ -687,75 +962,209 @@ export function setupGamingIPC(
       'F:\\SteamLibrary\\steamapps',
       'F:\\Steam\\steamapps',
     ];
-
-    const vdfPath = 'C:\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf';
-    if (fs.existsSync(vdfPath)) {
-      try {
-        const vdf = fs.readFileSync(vdfPath, 'utf8');
-        const matches = vdf.matchAll(/"path"\s+"([^"]+)"/g);
-        for (const m of matches) {
-          const raw = m[1].replace(/\\\\/g, '\\');
-          const sa = path.join(raw, 'steamapps');
-          if (!steamFolders.includes(sa)) steamFolders.push(sa);
-        }
-      } catch {}
+    const regSteam = queryRegistrySubkeysSafe('HKCU\\Software\\Valve\\Steam');
+    const steamPathMatch = regSteam.match(/SteamPath\s+REG_SZ\s+([^\r\n]+)/i);
+    if (steamPathMatch?.[1]) {
+      const sa = path.join(steamPathMatch[1].trim().replace(/\//g, '\\'), 'steamapps');
+      if (!steamFolders.includes(sa)) steamFolders.push(sa);
     }
-
-    for (const sf of steamFolders) {
-      if (fs.existsSync(sf)) {
+    const vdfCandidates = [
+      ...steamFolders.map((sa) => path.join(sa, 'libraryfolders.vdf')),
+      'C:\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf',
+    ];
+    for (const vdfPath of vdfCandidates) {
+      if (fs.existsSync(vdfPath)) {
         try {
-          const files = fs.readdirSync(sf);
-          for (const f of files) {
-            if (f.startsWith('appmanifest_') && f.endsWith('.acf')) {
-              try {
-                const content = fs.readFileSync(path.join(sf, f), 'utf8');
-                const appIdMatch = content.match(/"appid"\s+"(\d+)"/);
-                const nameMatch = content.match(/"name"\s+"([^"]+)"/);
-                const installDirMatch = content.match(/"installdir"\s+"([^"]+)"/);
-                if (appIdMatch && nameMatch) {
-                  const appId = appIdMatch[1];
-                  const rawName = nameMatch[1];
-                  const norm = rawName.toLowerCase().trim();
-                  if (IGNORED_NAMES.has(norm) || norm.includes('proton') || norm.includes('steam linux runtime') || appId === '228980') {
-                    continue;
-                  }
-                  const gamePath = installDirMatch ? path.join(sf, 'common', installDirMatch[1]) : sf;
-                  if (!fs.existsSync(gamePath)) {
-                    continue;
-                  }
-                  try {
-                    const contents = fs.readdirSync(gamePath);
-                    if (contents.length === 0) continue;
-                  } catch {
-                    continue;
-                  }
-                  if (!seenPaths.has(gamePath)) {
-                    seenPaths.add(gamePath);
-                    seenNames.add(rawName.toLowerCase());
-                    games.push({
-                      name: rawName,
-                      launcher: 'Steam',
-                      appId,
-                      path: gamePath,
-                      bannerUrl: `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`,
-                    });
-                  }
-                }
-              } catch {}
-            }
+          const vdf = fs.readFileSync(vdfPath, 'utf8');
+          for (const m of vdf.matchAll(/"path"\s+"([^"]+)"/g)) {
+            const sa = path.join(m[1].replace(/\\\\/g, '\\'), 'steamapps');
+            if (!steamFolders.includes(sa)) steamFolders.push(sa);
           }
         } catch {}
       }
     }
 
-    // 2. Custom Folders & Non-Steam Launchers
-    const launcherFolders: { dir: string; launcher: string }[] = [
+    for (const sf of Array.from(new Set(steamFolders))) {
+      if (!fs.existsSync(sf)) continue;
+      try {
+        for (const f of fs.readdirSync(sf)) {
+          if (!f.startsWith('appmanifest_') || !f.endsWith('.acf')) continue;
+          try {
+            const content = fs.readFileSync(path.join(sf, f), 'utf8');
+            const appIdMatch = content.match(/"appid"\s+"(\d+)"/);
+            const nameMatch = content.match(/"name"\s+"([^"]+)"/);
+            const installDirMatch = content.match(/"installdir"\s+"([^"]+)"/);
+            if (appIdMatch && nameMatch && appIdMatch[1] !== '228980') {
+              const appId = appIdMatch[1];
+              const gamePath = installDirMatch ? path.join(sf, 'common', installDirMatch[1]) : sf;
+              if (fs.existsSync(gamePath) && fs.readdirSync(gamePath).length > 0) {
+                addCandidateGame({
+                  name: nameMatch[1],
+                  launcher: 'Steam',
+                  appId,
+                  path: gamePath,
+                  bannerUrl: `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`,
+                });
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
+    // 2. Epic Games (Manifests .item + LauncherInstalled.dat -> trouve Fortnite, Rocket League, etc. sur tous les disques)
+    const progData = process.env.ProgramData || 'C:\\ProgramData';
+    const epicManifestsDir = path.join(progData, 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
+    if (fs.existsSync(epicManifestsDir)) {
+      try {
+        for (const f of fs.readdirSync(epicManifestsDir)) {
+          if (!f.endsWith('.item')) continue;
+          try {
+            const meta = JSON.parse(fs.readFileSync(path.join(epicManifestsDir, f), 'utf8'));
+            const dispName = String(meta.DisplayName || '').trim();
+            const instLoc = String(meta.InstallLocation || '').trim();
+            const appName = String(meta.AppName || '').trim();
+            const launchExe = String(meta.LaunchExecutable || '').trim();
+            if (!dispName || !instLoc || /^ue_?\d|^unreal\s*engine/i.test(dispName)) continue;
+            addCandidateGame({
+              name: dispName,
+              launcher: 'Epic Games',
+              epicAppName: appName || undefined,
+              path: instLoc,
+              hintExe: launchExe || undefined,
+            });
+          } catch {}
+        }
+      } catch {}
+    }
+    const epicInstalledDat = path.join(progData, 'Epic', 'UnrealEngineLauncher', 'LauncherInstalled.dat');
+    if (fs.existsSync(epicInstalledDat)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(epicInstalledDat, 'utf8'));
+        for (const inst of parsed?.InstallationList || []) {
+          const instLoc = String(inst?.InstallLocation || '').trim();
+          const appName = String(inst?.AppName || '').trim();
+          if (!instLoc || /^UE_/.test(appName)) continue;
+          addCandidateGame({
+            name: path.basename(instLoc),
+            launcher: 'Epic Games',
+            epicAppName: appName || undefined,
+            path: instLoc,
+          });
+        }
+      } catch {}
+    }
+
+    // 3. Electronic Arts (EA Games / Origin Registry)
+    for (const eaKey of [
+      'HKLM\\SOFTWARE\\WOW6432Node\\EA Games',
+      'HKLM\\SOFTWARE\\EA Games',
+      'HKLM\\SOFTWARE\\WOW6432Node\\Origin Games',
+      'HKLM\\SOFTWARE\\Origin Games',
+    ]) {
+      const regOut = queryRegistrySubkeysSafe(eaKey);
+      if (!regOut) continue;
+      for (const block of regOut.split(/\r?\n\r?\n/)) {
+        const keyHeader = block.split(/\r?\n/)[0] || '';
+        const folderName = keyHeader.split('\\').pop()?.trim() || '';
+        const dirMatch = block.match(/Install\s*Dir\s+REG_SZ\s+([^\r\n]+)/i) || block.match(/InstallLocation\s+REG_SZ\s+([^\r\n]+)/i);
+        const dispMatch = block.match(/DisplayName\s+REG_SZ\s+([^\r\n]+)/i);
+        if (dirMatch?.[1]) {
+          addCandidateGame({
+            name: (dispMatch?.[1] || folderName || '').trim(),
+            launcher: 'EA',
+            path: dirMatch[1].trim().replace(/\\+$/, ''),
+          });
+        }
+      }
+    }
+
+    // 4. Ubisoft Connect (Registry Installs + Uninstall DisplayNames)
+    const ubiInstalls = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\Ubisoft\\Launcher\\Installs');
+    if (ubiInstalls) {
+      const uninstallReg = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall');
+      const ubiNamesById = new Map<string, string>();
+      for (const block of uninstallReg.split(/\r?\n\r?\n/)) {
+        const idMatch = block.match(/Uplay Install\s+(\d+)/i);
+        const dnMatch = block.match(/DisplayName\s+REG_SZ\s+([^\r\n]+)/i);
+        if (idMatch && dnMatch) ubiNamesById.set(idMatch[1], dnMatch[1].trim());
+      }
+      for (const block of ubiInstalls.split(/\r?\n\r?\n/)) {
+        const keyMatch = block.match(/Installs\\(\d+)/i);
+        const dirMatch = block.match(/InstallDir\s+REG_SZ\s+([^\r\n]+)/i);
+        if (keyMatch && dirMatch?.[1]) {
+          const instPath = dirMatch[1].trim().replace(/\//g, '\\').replace(/\\+$/, '');
+          const ubiId = keyMatch[1];
+          addCandidateGame({
+            name: ubiNamesById.get(ubiId) || path.basename(instPath),
+            launcher: 'Ubisoft',
+            ubisoftId: ubiId,
+            path: instPath,
+          });
+        }
+      }
+    }
+
+    // 5. GOG Galaxy (Registry)
+    const gogReg = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\Games');
+    if (gogReg) {
+      for (const block of gogReg.split(/\r?\n\r?\n/)) {
+        const nameM = block.match(/gameName\s+REG_SZ\s+([^\r\n]+)/i);
+        const pathM = block.match(/path\s+REG_SZ\s+([^\r\n]+)/i);
+        const exeM = block.match(/exe\s+REG_SZ\s+([^\r\n]+)/i);
+        if (nameM?.[1] && pathM?.[1]) {
+          addCandidateGame({
+            name: nameM[1].trim(),
+            launcher: 'GOG',
+            path: pathM[1].trim().replace(/\\+$/, ''),
+            hintExe: exeM?.[1]?.trim(),
+          });
+        }
+      }
+    }
+
+    // 6. Battle.net & Rockstar Registry
+    const uninstWow = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall');
+    for (const block of uninstWow.split(/\r?\n\r?\n/)) {
+      const pubM = block.match(/Publisher\s+REG_SZ\s+([^\r\n]+)/i);
+      const dispM = block.match(/DisplayName\s+REG_SZ\s+([^\r\n]+)/i);
+      const locM = block.match(/InstallLocation\s+REG_SZ\s+([^\r\n]+)/i);
+      if (pubM?.[1] && dispM?.[1] && locM?.[1]) {
+        const pub = pubM[1].toLowerCase();
+        const disp = dispM[1].trim();
+        if (pub.includes('blizzard') && !disp.toLowerCase().includes('battle.net')) {
+          addCandidateGame({ name: disp, launcher: 'Battle.net', path: locM[1].trim() });
+        } else if (pub.includes('rockstar') && !disp.toLowerCase().includes('launcher') && !disp.toLowerCase().includes('social club')) {
+          addCandidateGame({ name: disp, launcher: 'Rockstar', path: locM[1].trim() });
+        }
+      }
+    }
+
+    // 7. Riot Games (%ProgramData%\Riot Games\RiotClientInstalls.json + Metadata)
+    const riotMetaDir = path.join(progData, 'Riot Games', 'Metadata');
+    if (fs.existsSync(riotMetaDir)) {
+      try {
+        for (const sub of fs.readdirSync(riotMetaDir, { withFileTypes: true })) {
+          if (!sub.isDirectory()) continue;
+          const yamlPath = path.join(riotMetaDir, sub.name, `${sub.name}.product_settings.yaml`);
+          if (fs.existsSync(yamlPath)) {
+            const yaml = fs.readFileSync(yamlPath, 'utf8');
+            const m = yaml.match(/product_install_full_path:\s*"?([^"\r\n]+)"?/i);
+            if (m?.[1]) {
+              const cleanRiot = sub.name.replace(/\.live$/i, '').toUpperCase() === 'VALORANT' ? 'VALORANT' : cleanGameTitle(sub.name.replace(/\.live$/i, ''));
+              addCandidateGame({ name: cleanRiot, launcher: 'Riot Games', path: m[1].trim().replace(/\//g, '\\') });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // 8. Xbox (.GamingRoot across drives), Minecraft Launcher & Roblox
+    const allDriveLetters = 'CDEFGHIJKLMNOPQRSTUVWXYZ';
+    const dynamicFolders: { dir: string; launcher: string }[] = [
       { dir: 'E:\\rockstar game', launcher: 'Rockstar' },
       { dir: 'C:\\Program Files\\Rockstar Games', launcher: 'Rockstar' },
       { dir: 'D:\\Rockstar Games', launcher: 'Rockstar' },
-      { dir: 'E:\\xboxgames', launcher: 'Xbox' },
-      { dir: 'C:\\XboxGames', launcher: 'Xbox' },
-      { dir: 'D:\\XboxGames', launcher: 'Xbox' },
       { dir: 'D:\\jeux crack 2', launcher: 'PC Games' },
       { dir: 'E:\\jeux crack', launcher: 'PC Games' },
       { dir: 'F:\\jeux', launcher: 'PC Games' },
@@ -763,79 +1172,196 @@ export function setupGamingIPC(
       { dir: 'D:\\Epic Games', launcher: 'Epic Games' },
       { dir: 'E:\\Epic Games', launcher: 'Epic Games' },
       { dir: 'C:\\Program Files\\EA Games', launcher: 'EA' },
+      { dir: 'D:\\EA Games', launcher: 'EA' },
+      { dir: 'E:\\EA Games', launcher: 'EA' },
       { dir: 'C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games', launcher: 'Ubisoft' },
+      { dir: 'D:\\Ubisoft Game Launcher\\games', launcher: 'Ubisoft' },
       { dir: 'C:\\Program Files (x86)\\GOG Galaxy\\Games', launcher: 'GOG' },
       { dir: 'C:\\GOG Games', launcher: 'GOG' },
       { dir: 'D:\\GOG Games', launcher: 'GOG' },
       { dir: 'C:\\Riot Games', launcher: 'Riot Games' },
       { dir: 'D:\\Riot Games', launcher: 'Riot Games' },
     ];
-
-    for (const item of launcherFolders) {
-      if (fs.existsSync(item.dir)) {
-        try {
-          const subs = fs.readdirSync(item.dir, { withFileTypes: true });
-          for (const s of subs) {
-            if (s.isDirectory()) {
-              const rawName = s.name;
-              const norm = rawName.toLowerCase().trim();
-              if (IGNORED_NAMES.has(norm)) continue;
-
-              const cleanName = cleanGameTitle(rawName);
-              if (IGNORED_NAMES.has(cleanName.toLowerCase())) continue;
-              if (seenNames.has(cleanName.toLowerCase())) continue;
-
-              const fullPath = path.join(item.dir, rawName);
-              if (!fs.existsSync(fullPath)) continue;
-              try {
-                const contents = fs.readdirSync(fullPath);
-                if (contents.length === 0) continue;
-              } catch {
-                continue;
-              }
-              if (!seenPaths.has(fullPath)) {
-                seenPaths.add(fullPath);
-                seenNames.add(cleanName.toLowerCase());
-                games.push({
-                  name: cleanName,
-                  rawName,
-                  launcher: item.launcher,
-                  path: fullPath,
-                });
-              }
-            }
+    for (let i = 0; i < allDriveLetters.length; i++) {
+      const drv = `${allDriveLetters[i]}:`;
+      try {
+        if (!fs.existsSync(`${drv}\\`)) continue;
+        const xb = path.join(`${drv}\\`, 'XboxGames');
+        if (fs.existsSync(xb)) dynamicFolders.push({ dir: xb, launcher: 'Xbox' });
+        const gr = path.join(`${drv}\\`, '.GamingRoot');
+        if (fs.existsSync(gr)) {
+          const rawGr = fs.readFileSync(gr, 'utf8').replace(/\0/g, '').trim();
+          const folderMatch = rawGr.match(/([A-Za-z0-9 _\-]+XboxGames[A-Za-z0-9 _\-]*)/i);
+          if (folderMatch?.[1]) {
+            const p = path.join(`${drv}\\`, folderMatch[1].trim());
+            if (fs.existsSync(p)) dynamicFolders.push({ dir: p, launcher: 'Xbox' });
           }
-        } catch {}
+        }
+      } catch {}
+    }
+
+    for (const item of dynamicFolders) {
+      if (!fs.existsSync(item.dir)) continue;
+      try {
+        for (const s of fs.readdirSync(item.dir, { withFileTypes: true })) {
+          if (!s.isDirectory()) continue;
+          const rawName = s.name;
+          const fullPath = path.join(item.dir, rawName);
+          try {
+            if (fs.readdirSync(fullPath).length === 0) continue;
+          } catch {
+            continue;
+          }
+          addCandidateGame({
+            name: rawName,
+            rawName,
+            launcher: item.launcher,
+            path: fullPath,
+          });
+        }
+      } catch {}
+    }
+
+    // Minecraft Launcher (standard Xbox / Windows install locations)
+    const mcCandidates = [
+      'C:\\XboxGames\\Minecraft Launcher\\Content\\Minecraft.exe',
+      'C:\\Program Files (x86)\\Minecraft Launcher\\MinecraftLauncher.exe',
+      'C:\\Program Files\\Minecraft Launcher\\MinecraftLauncher.exe',
+    ];
+    for (const mcExe of mcCandidates) {
+      if (fs.existsSync(mcExe)) {
+        addCandidateGame({
+          name: 'Minecraft Launcher',
+          launcher: 'Xbox',
+          path: path.dirname(mcExe),
+          hintExe: mcExe,
+        });
+        break;
       }
+    }
+
+    // Roblox Player (%LOCALAPPDATA%\Roblox\Versions)
+    const robloxVersions = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'Versions');
+    if (fs.existsSync(robloxVersions)) {
+      try {
+        for (const vDir of fs.readdirSync(robloxVersions, { withFileTypes: true })) {
+          if (!vDir.isDirectory()) continue;
+          const rbExe = path.join(robloxVersions, vDir.name, 'RobloxPlayerBeta.exe');
+          if (fs.existsSync(rbExe)) {
+            addCandidateGame({
+              name: 'Roblox',
+              launcher: 'PC Games',
+              path: path.dirname(rbExe),
+              hintExe: rbExe,
+            });
+            break;
+          }
+        }
+      } catch {}
     }
 
     logger.info(`[Gaming] Détection terminée : ${games.length} jeux réels trouvés.`);
 
-    // 3. Enrich non-Steam games with official banners in parallel (with timeout protection)
-    const enriched = await Promise.all(
-      games.map(async (g) => {
-        if (g.bannerUrl) return g;
-        try {
-          const banner = await resolveGameBanner(g.name);
-          return { ...g, bannerUrl: banner || undefined };
-        } catch {
-          return g;
-        }
-      })
-    );
+    // 9. Enrichissement jaquettes + icônes .exe natives en lots bornés (max 6 en parallèle)
+    const enriched: any[] = [];
+    const batchSize = 6;
+    for (let i = 0; i < games.length; i += batchSize) {
+      const slice = games.slice(i, i + batchSize);
+      const batchRes = await Promise.all(
+        slice.map(async (g) => {
+          const [banner, iconUrl] = await Promise.all([
+            g.bannerUrl ? Promise.resolve(g.bannerUrl) : resolveGameBanner(g.name).catch(() => null),
+            extractExeIconDataUrl(g.exePath).catch(() => null),
+          ]);
+          return {
+            ...g,
+            bannerUrl: banner || g.bannerUrl || undefined,
+            iconUrl: iconUrl || undefined,
+          };
+        })
+      );
+      enriched.push(...batchRes);
+    }
 
+    cachedLibraryGames = enriched;
     return { success: true, games: enriched };
+  };
+
+  const scanLibraries = async () => {
+    if (scanInFlight) return scanInFlight;
+    scanInFlight = runScanLibraries().finally(() => {
+      scanInFlight = null;
+    });
+    return scanInFlight;
   };
 
   ipcMain.handle('gaming:scan-libraries', scanLibraries);
   ipcMain.handle('gaming:scan-installed', scanLibraries);
 
-  // ── Persistent Gaming Settings (in-memory, survives tab navigation) ───────
+  ipcMain.handle('gaming:get-running-games', async () => {
+    try {
+      if (cachedLibraryGames.length === 0) await scanLibraries();
+      const procs = await queryRunningProcessesForGames();
+      const running = matchRunningProcessesToLibrary(procs, cachedLibraryGames);
+      return { success: true, runningGames: running };
+    } catch (e: any) {
+      return { success: false, runningGames: [], error: e?.message };
+    }
+  });
+
+  ipcMain.handle('gaming:stop-game', async (_evt, game: any) => {
+    try {
+      if (!game) return { success: false, error: 'Jeu invalide.' };
+      const targetName = String(game.gameName || game.name || '').trim();
+      const procs = await queryRunningProcessesForGames();
+      const matched = matchRunningProcessesToLibrary(procs, cachedLibraryGames.length > 0 ? cachedLibraryGames : [game]);
+      const targets = matched.filter((m) =>
+        (game.pid && m.pid === game.pid) ||
+        (targetName && m.gameName.toLowerCase() === targetName.toLowerCase())
+      );
+
+      if (targets.length === 0 && game.pid && game.pid > 4) {
+        targets.push({ gameName: targetName || 'Jeu', launcher: game.launcher || 'PC', pid: Number(game.pid), processName: '' });
+      }
+      if (targets.length === 0) {
+        return { success: false, error: 'Aucun processus actif trouvé pour ce jeu.' };
+      }
+
+      const pidList = targets.map((t) => t.pid).filter((pid) => Number.isInteger(pid) && pid > 4);
+      if (pidList.length === 0) {
+        return { success: false, error: 'PID invalide.' };
+      }
+      await runPowerShell(`Stop-Process -Id @(${pidList.join(',')}) -Force -ErrorAction SilentlyContinue`, { timeout: 4000 });
+
+      if (currentGamePID && pidList.includes(currentGamePID)) {
+        await gamingManager.restorePreviousState();
+        currentGameIdentity = null;
+        currentGameName = null;
+        currentGamePID = null;
+        gamingModeActive = false;
+        gamingSessionState = 'none';
+        sessionStartTime = 0;
+        win.webContents.send('gaming:game-stopped', { gameName: targetName });
+        win.webContents.send('gaming-event', { type: 'mode-changed', state: 'finished', active: false, game: null });
+      }
+
+      const postProcs = await queryRunningProcessesForGames();
+      const postRunning = matchRunningProcessesToLibrary(postProcs, cachedLibraryGames);
+      lastRunningGameNames = postRunning.map((r) => r.gameName);
+      win.webContents.send('gaming:running-games-changed', postRunning);
+
+      return { success: true, stoppedPids: pidList, message: `${targetName || 'Le jeu'} a été arrêté.` };
+    } catch (e: any) {
+      return { success: false, error: e?.message || 'Impossible d’arrêter le jeu.' };
+    }
+  });
+
+  // ── Persistent Gaming Settings (in-memory + profile synced) ──────────────────
   const gamingSettings = {
     hudEnabled: false,
     antiBufferbloat: true,
     suspendBg: false,
-    autoDetect: false,
+    autoDetect: autoDetectEnabled,
   };
 
   ipcMain.handle('gaming:get-settings', () => ({ success: true, settings: gamingSettings }));
@@ -901,24 +1427,65 @@ export function setupGamingIPC(
     logger.info(`[Gaming] Mode set via UI: ${enabled ? 'ON' : 'OFF'}, profile=${profile || 'none'}`);
     if (enabled) {
       sessionStartTime = Date.now();
+      if (!currentGamePID || !currentGameName) {
+        try {
+          if (cachedLibraryGames.length === 0) await scanLibraries();
+          const procs = await queryRunningProcessesForGames();
+          const running = matchRunningProcessesToLibrary(procs, cachedLibraryGames);
+          if (running.length > 0) {
+            currentGamePID = running[0].pid;
+            currentGameName = running[0].gameName;
+            currentGameIdentity = { pid: running[0].pid, name: running[0].processName, startTime: running[0].startTime };
+            gamingSessionState = 'active';
+          }
+        } catch {}
+      }
       if (currentGamePID && currentGameName) {
         try {
-          await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName);
-          notificationManager.emit({ category: 'system', severity: 'info', title: 'Jeu optimisé', message: `${currentGameName} utilise maintenant les réglages haute performance.`, actionTarget: { tab: 'gaming' } });
+          const prof = gameProfiles[currentGameName];
+          await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName, {
+            priority: prof?.priority,
+            applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
+          });
+          notificationManager.emit({
+            category: 'system',
+            severity: 'info',
+            tone: 'success',
+            title: 'Boost instantané activé',
+            message: `${currentGameName} priorisé (CPU + mode performances).`,
+            dedupKey: `boost-ui-on-${currentGamePID}`,
+            actionTarget: { tab: 'gaming' },
+          });
         } catch (e: any) {
           logger.warn('[Gaming] Optimisations non appliquées:', e.message);
         }
       } else {
-        notificationManager.emit({ category: 'system', severity: 'info', title: 'Mode jeu prêt', message: 'Les optimisations s\'appliqueront dès qu\'un jeu sera lancé.', actionTarget: { tab: 'gaming' } });
+        notificationManager.emit({
+          category: 'system',
+          severity: 'info',
+          tone: 'success',
+          title: 'Boost instantané activé',
+          message: 'Mode boost actif — votre prochain jeu lancé sera optimisé automatiquement.',
+          dedupKey: 'boost-ui-on',
+          actionTarget: { tab: 'gaming' },
+        });
       }
     } else {
       const restoreRes = await gamingManager.restorePreviousState();
       sessionStartTime = 0;
+      notificationManager.emit({
+        category: 'system',
+        severity: 'info',
+        title: 'Boost instantané désactivé',
+        message: 'Vos paramètres système d’origine ont été rétablis.',
+        dedupKey: 'boost-ui-off',
+        actionTarget: { tab: 'gaming' },
+      });
       if (restoreRes.restored) {
         logger.info('[Gaming] Paramètres système restaurés après désactivation.');
       }
     }
-    return { success: true, active: gamingModeActive };
+    return { success: true, active: gamingModeActive, currentGame: currentGameName };
   });
 
   ipcMain.handle('gaming:set-setting', (_evt, payload: { key: string; value: boolean }) => {
@@ -927,6 +1494,7 @@ export function setupGamingIPC(
       (gamingSettings as any)[key] = value;
       if (key === 'autoDetect') {
         autoDetectEnabled = value;
+        try { savePreferences({ gamingAutoDetect: value }); } catch {}
         logger.info(`[Gaming] Auto-detect: ${value ? 'ON' : 'OFF'}`);
       }
       logger.info(`[Gaming] Setting ${key}=${value}`);
@@ -1066,45 +1634,38 @@ export function setupGamingIPC(
     try {
       if (!game) return { success: false, error: 'Données de jeu invalides.' };
 
-      // 1. Steam direct protocol
+      // 1. Protocoles officiels (Steam, Epic Games, Ubisoft)
       if (game.launcher === 'Steam' && game.appId) {
         logger.info(`[Gaming] Lancement Steam: steam://rungameid/${game.appId}`);
         await shell.openExternal(`steam://rungameid/${game.appId}`);
         return { success: true, message: `Lancement de ${game.name} via Steam...` };
       }
+      if (game.launcher === 'Epic Games' && game.epicAppName) {
+        logger.info(`[Gaming] Lancement Epic: com.epicgames.launcher://apps/${game.epicAppName}?action=launch&silent=true`);
+        await shell.openExternal(`com.epicgames.launcher://apps/${game.epicAppName}?action=launch&silent=true`);
+        return { success: true, message: `Lancement de ${game.name} via Epic Games...` };
+      }
+      if (game.launcher === 'Ubisoft' && game.ubisoftId) {
+        logger.info(`[Gaming] Lancement Ubisoft: uplay://launch/${game.ubisoftId}/0`);
+        await shell.openExternal(`uplay://launch/${game.ubisoftId}/0`);
+        return { success: true, message: `Lancement de ${game.name} via Ubisoft Connect...` };
+      }
 
-      // 2. Direct path
+      // 2. Exécutable résolu ou chemin direct
+      if (game.exePath && fs.existsSync(game.exePath)) {
+        logger.info(`[Gaming] Lancement de l'exécutable : ${game.exePath}`);
+        child_process.spawn(game.exePath, [], { detached: true, stdio: 'ignore', cwd: path.dirname(game.exePath) }).unref();
+        return { success: true, message: `Lancement de ${game.name}...` };
+      }
       if (game.path && fs.existsSync(game.path)) {
-        const stat = fs.statSync(game.path);
-        if (!stat.isDirectory() && game.path.toLowerCase().endsWith('.exe')) {
-          logger.info(`[Gaming] Exécution directe : ${game.path}`);
-          child_process.spawn(game.path, [], { detached: true, stdio: 'ignore' }).unref();
+        const bestExe = findBestGameExe(game.path, game.name || '');
+        if (bestExe) {
+          logger.info(`[Gaming] Lancement de l'exécutable : ${bestExe}`);
+          child_process.spawn(bestExe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(bestExe) }).unref();
           return { success: true, message: `Lancement de ${game.name}...` };
         }
-
-        // Folder: search for best executable
-        if (stat.isDirectory()) {
-          const files = fs.readdirSync(game.path);
-          const exes = files.filter(f =>
-            f.toLowerCase().endsWith('.exe') &&
-            !f.toLowerCase().includes('unins') &&
-            !f.toLowerCase().includes('crash') &&
-            !f.toLowerCase().includes('update') &&
-            !f.toLowerCase().includes('setup')
-          );
-          if (exes.length > 0) {
-            const cleanPrefix = (game.name || '').toLowerCase().split(' ')[0];
-            const targetExe = exes.find(e => e.toLowerCase().includes(cleanPrefix)) || exes[0];
-            const fullExe = path.join(game.path, targetExe);
-            logger.info(`[Gaming] Lancement de l'exécutable : ${fullExe}`);
-            child_process.spawn(fullExe, [], { detached: true, stdio: 'ignore', cwd: game.path }).unref();
-            return { success: true, message: `Lancement de ${targetExe}...` };
-          }
-
-          // Fallback: open folder in explorer
-          await shell.openPath(game.path);
-          return { success: true, message: `Dossier de ${game.name} ouvert.` };
-        }
+        await shell.openPath(game.path);
+        return { success: true, message: `Dossier de ${game.name} ouvert.` };
       }
 
       return { success: false, error: 'Exécutable ou répertoire du jeu introuvable.' };
@@ -1172,44 +1733,13 @@ async function resolveGameBanner(gameName: string): Promise<string | null> {
   if (!clean || clean.length < 2) return null;
   if (bannerCache.has(clean)) return bannerCache.get(clean)!;
 
-  try {
-    // Steam Community SearchApps endpoint (fast, public, returns exact appid and logo)
-    const searchUrl = `https://steamcommunity.com/actions/SearchApps/${encodeURIComponent(clean)}`;
-    const data = await new Promise<string>((resolve) => {
-      const req = https.get(
-        searchUrl,
-        {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AstralVanguard/2.5' },
-          timeout: 3000,
-        },
-        (res) => {
-          let body = '';
-          res.on('data', chunk => body += chunk);
-          res.on('end', () => resolve(body));
-        }
-      );
-      req.on('error', () => resolve(''));
-      req.on('timeout', () => { req.destroy(); resolve(''); });
-    });
-
-    if (data) {
-      const parsed = JSON.parse(data);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const appId = parsed[0].appid;
-        if (appId) {
-          const bannerUrl = `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${appId}/header.jpg`;
-          bannerCache.set(clean, bannerUrl);
-          return bannerUrl;
-        }
-      }
-    }
-  } catch {}
-
   const lower = clean.toLowerCase();
   const FALLBACKS: Record<string, string> = {
+    'fortnite': 'https://cdn2.unrealengine.com/fortnite-chapter-5-keyart-3840x2160-b6d7c462e8e8.jpg',
     'roblox': 'https://images.rbxcdn.com/f04c6a457ee458fef56f2f9f170f3f22.jpg',
     'minecraft': 'https://launchercontent.mojang.com/header.png',
     'minecraft launcher': 'https://launchercontent.mojang.com/header.png',
+    'surviving mars': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/464920/header.jpg',
     'forza horizon 5': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/1551360/header.jpg',
     'forza horizon 4': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/1293830/header.jpg',
     'gta v': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/271590/header.jpg',
@@ -1217,6 +1747,11 @@ async function resolveGameBanner(gameName: string): Promise<string | null> {
     'red dead redemption 2': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/1174180/header.jpg',
     'cyberpunk 2077': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/1091500/header.jpg',
     'valorant': 'https://images.contentstack.io/v3/assets/blt370612131b6e0ebc/blta70a7b7a2d4806a6/5e73ef5e6563e46c8e312f27/VALORANT_Jett_Red.jpg',
+    'rocket league': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/252950/header.jpg',
+    'apex legends': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/1172470/header.jpg',
+    'overwatch': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/2357570/header.jpg',
+    'call of duty': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/1938090/header.jpg',
+    'ea sports fc': 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/2669320/header.jpg',
   };
 
   for (const [k, url] of Object.entries(FALLBACKS)) {
@@ -1226,6 +1761,51 @@ async function resolveGameBanner(gameName: string): Promise<string | null> {
     }
   }
 
+  const fetchJsonUrl = (url: string) =>
+    new Promise<string>((resolve) => {
+      const req = https.get(
+        url,
+        {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) VanguardCore/1.0' },
+          timeout: 3000,
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk) => (body += chunk));
+          res.on('end', () => resolve(body));
+        }
+      );
+      req.on('error', () => resolve(''));
+      req.on('timeout', () => { req.destroy(); resolve(''); });
+    });
+
+  // 1. Steam Store Search API (plus fiable que SearchApps)
+  try {
+    const storeBody = await fetchJsonUrl(`https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(clean)}&l=english&cc=US`);
+    if (storeBody) {
+      const parsed = JSON.parse(storeBody);
+      const firstId = parsed?.items?.[0]?.id;
+      if (firstId) {
+        const bannerUrl = `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${firstId}/header.jpg`;
+        bannerCache.set(clean, bannerUrl);
+        return bannerUrl;
+      }
+    }
+  } catch {}
+
+  // 2. Fallback Steam Community SearchApps
+  try {
+    const data = await fetchJsonUrl(`https://steamcommunity.com/actions/SearchApps/${encodeURIComponent(clean)}`);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].appid) {
+        const bannerUrl = `https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${parsed[0].appid}/header.jpg`;
+        bannerCache.set(clean, bannerUrl);
+        return bannerUrl;
+      }
+    }
+  } catch {}
+
   return null;
 }
 
@@ -1233,169 +1813,156 @@ async function resolveGameBanner(gameName: string): Promise<string | null> {
 let gamingSessionState: 'none' | 'proposed' | 'active' | 'background' | 'finished' = 'none';
 
 /**
- * Generic Smart Detection Loop:
- * Monitors foreground window without requiring DLL injection into game binaries.
- * Guarded by autoDetectEnabled (OFF by default).
- * Distinguishes active vs background state so Alt-Tab does not loop settings.
+ * Synchronized Library Auto-Boost Loop:
+ * Detects games from the synchronized library when they start/exit,
+ * automatically engages reversible CPU & performance boost, and emits clean notifications.
  */
 export function startGameDetection(
   win: BrowserWindow,
-  getOverlay: () => BrowserWindow | null,
-  setOverlay: (w: BrowserWindow | null) => void
+  _getOverlay: () => BrowserWindow | null,
+  _setOverlay: (w: BrowserWindow | null) => void
 ) {
   if (gameDetectionInterval) clearInterval(gameDetectionInterval);
+  let lazyLibraryWarmed = false;
 
-  // Intervalle de détection : 8 s pour minimiser la charge CPU
-  // Ne modifie JAMAIS silencieusement les paramètres système.
-  // Propose une activation si une application candidate est identifiée.
   gameDetectionInterval = setInterval(async () => {
-    if (!autoDetectEnabled && currentGameIdentity === null) return;
     try {
+      // Pré-chauffe paresseuse de la bibliothèque si aucun scan n'a encore été déclenché par l'UI
+      if (!lazyLibraryWarmed && cachedLibraryGames.length === 0) {
+        lazyLibraryWarmed = true;
+        try {
+          if (ipcMain) {
+            // Re-use lightweight library manifest/folder scan without blocking UI
+            const progData = process.env.ProgramData || 'C:\\ProgramData';
+            const quickSeeds: any[] = [];
+            const epicManifests = path.join(progData, 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests');
+            if (fs.existsSync(epicManifests)) {
+              for (const f of fs.readdirSync(epicManifests)) {
+                if (!f.endsWith('.item')) continue;
+                try {
+                  const meta = JSON.parse(fs.readFileSync(path.join(epicManifests, f), 'utf8'));
+                  if (meta.DisplayName && meta.InstallLocation) {
+                    const exe = findBestGameExe(meta.InstallLocation, meta.DisplayName, meta.LaunchExecutable);
+                    quickSeeds.push({
+                      name: cleanGameTitle(meta.DisplayName),
+                      launcher: 'Epic Games',
+                      path: meta.InstallLocation,
+                      exePath: exe || undefined,
+                      exeName: exe ? path.basename(exe) : undefined,
+                    });
+                  }
+                } catch {}
+              }
+            }
+            if (quickSeeds.length > 0 && cachedLibraryGames.length === 0) {
+              cachedLibraryGames = quickSeeds;
+            }
+          }
+        } catch {}
+      }
+
+      if (!autoDetectEnabled && currentGameIdentity === null && cachedLibraryGames.length === 0) return;
+
+      const procs = await queryRunningProcessesForGames();
       const targetPid = currentGameIdentity?.pid || 0;
       const targetName = currentGameIdentity?.name || '';
       const targetStartTime = currentGameIdentity?.startTime || '';
 
-      // Script unifié : vérifie la vivacité de la cible suivie (avec StartTime) ET relève la fenêtre au premier plan
-      const script = `
-        \$targetPid = ${targetPid}
-        \$targetName = '${targetName.replace(/'/g, "''")}'
-        \$targetStartTime = '${targetStartTime.replace(/'/g, "''")}'
-        \$autoDetect = ${autoDetectEnabled ? '\$true' : '\$false'}
+      const targetAlive = targetPid > 0 && procs.some((p) =>
+        p.pid === targetPid &&
+        p.name.toLowerCase() === targetName.toLowerCase() &&
+        (!targetStartTime || !p.startTime || p.startTime === targetStartTime)
+      );
 
-        \$targetAlive = \$false
-        if (\$targetPid -gt 0) {
-          \$tp = Get-Process -Id \$targetPid -ErrorAction SilentlyContinue
-          if (\$tp -and \$tp.ProcessName -ieq \$targetName) {
-            \$tpSt = if (\$tp.StartTime) { \$tp.StartTime.ToString('o') } else { '' }
-            if (-not \$targetStartTime -or \$tpSt -eq \$targetStartTime) {
-              \$targetAlive = \$true
-            }
-          }
-        }
-
-        \$fgObj = \$null
-        if (\$autoDetect) {
-          \$fgProc = Get-Process | Where-Object { \$_.MainWindowHandle -ne 0 -and \$_.MainWindowTitle -and \$_.MainWindowTitle -ne '' } | Select-Object -First 1 Id, ProcessName, MainWindowTitle, StartTime
-          if (\$fgProc) {
-            \$st = if (\$fgProc.StartTime) { \$fgProc.StartTime.ToString('o') } else { '' }
-            \$fgObj = [PSCustomObject]@{
-              pid = \$fgProc.Id
-              name = \$fgProc.ProcessName
-              title = \$fgProc.MainWindowTitle
-              startTime = \$st
-            }
-          }
-        }
-
-        [PSCustomObject]@{
-          targetAlive = \$targetAlive
-          foreground = \$fgObj
-        } | ConvertTo-Json -Compress
-      `;
-
-      const res = await runPowerShell<any>(script, { asJson: true, timeout: 3500 });
-      if (!res.success || !res.data) return;
-
-      const { targetAlive, foreground } = res.data;
-
-      // Surveillance des chutes sévères de FPS (PresentMon actif) avec proposition d'entretien
-      if (currentGameIdentity !== null && targetAlive) {
-        const pm = presentMonEngine.getCurrentMetrics();
-        const lowFps = pm.isCapturing && pm.sampleCount >= 40 && (
-          (pm.fps !== null && pm.fps > 0 && pm.fps < 25) ||
-          (pm.onePercentLowFps !== null && pm.onePercentLowFps > 0 && pm.onePercentLowFps < 15)
-        );
-        const nowTs = Date.now();
-        const st = (gamingManager as any);
-        st._lowFpsStreak = lowFps ? (st._lowFpsStreak || 0) + 1 : 0;
-        st._lastLowFpsAlert = st._lastLowFpsAlert || 0;
-        if (st._lowFpsStreak >= 2 && nowTs - st._lastLowFpsAlert > 10 * 60 * 1000) {
-          st._lastLowFpsAlert = nowTs;
-          st._lowFpsStreak = 0;
-          notificationManager.emit({
-            category: 'maintenance',
-            severity: 'warning',
-            title: 'Chutes de fluidité détectées',
-            message: 'Vos images par seconde ont fortement chuté. Un nettoyage ou l’arrêt de tâches en fond peut aider.',
-            dedupKey: 'perf-fps-drop',
-            actionTarget: { tab: 'performance' },
-          });
+      // Matching contre les jeux de la bibliothèque synchronisée
+      const runningMatches = matchRunningProcessesToLibrary(procs, cachedLibraryGames);
+      const nextNames = runningMatches.map((r) => r.gameName);
+      if (JSON.stringify(nextNames) !== JSON.stringify(lastRunningGameNames)) {
+        lastRunningGameNames = nextNames;
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('gaming:running-games-changed', runningMatches);
         }
       }
 
-      // 1. Si un processus était suivi mais qu'il est désormais mort (ou PID réassigné)
+      // 1. Si un jeu boosté vient d'être fermé -> restauration automatique + notification
       if (currentGameIdentity !== null && !targetAlive) {
-        logger.info(`[Gaming] Processus suivi terminé ou réassigné (PID ${currentGameIdentity.pid}: ${currentGameIdentity.name})`);
+        const closedName = currentGameName || currentGameIdentity.name;
+        logger.info(`[Gaming] Jeu fermé (${closedName}, PID ${currentGameIdentity.pid}) -> restauration automatique.`);
         rejectedIdentities.delete(getProcessIdentityKey(currentGameIdentity));
         gamingSessionState = 'finished';
         await gamingManager.restorePreviousState();
-        sendSessionSummary(win);
+        notificationManager.emit({
+          category: 'system',
+          severity: 'info',
+          title: 'Jeu fermé — Boost automatique désactivé',
+          message: `${closedName} fermé : priorité CPU et profil Windows rétablis.`,
+          dedupKey: `game-auto-off-${currentGameIdentity.pid}`,
+          actionTarget: { tab: 'gaming' },
+        });
         currentGameIdentity = null;
         currentGameName = null;
         currentGamePID = null;
         gamingModeActive = false;
         gamingSessionState = 'none';
         sessionStartTime = 0;
-        win.webContents.send('gaming-event', { type: 'mode-changed', state: 'finished', active: false, game: null });
-        return;
-      }
-
-      // 2. Détection auto active uniquement si activée par l'utilisateur
-      if (!autoDetectEnabled || !foreground) return;
-
-      const { pid, name, startTime } = foreground as { pid: number; name: string; title: string; startTime?: string };
-      const procName = String(name || '').toLowerCase();
-
-      // 3. Exclure les processus système, navigateurs, explorateur, IDEs
-      if (EXCLUDED_PROCESSES.has(procName)) {
-        if (gamingSessionState === 'active' && currentGameIdentity !== null && currentGameIdentity.pid !== pid) {
-          gamingSessionState = 'background';
-          win.webContents.send('gaming-event', { type: 'state-changed', state: 'background', active: true, game: currentGameName });
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('gaming:game-stopped', { gameName: closedName });
+          win.webContents.send('gaming-event', { type: 'mode-changed', state: 'finished', active: false, game: null });
         }
         return;
       }
 
-      // 4. Si c'est déjà le processus suivi actif
-      if (currentGameIdentity !== null && currentGameIdentity.pid === pid) {
-        if (gamingSessionState === 'background') {
-          gamingSessionState = 'active';
-          win.webContents.send('gaming-event', { type: 'state-changed', state: 'active', active: true, game: currentGameName });
+      // 2. Si autoDetect est actif et qu'aucun jeu n'est encore suivi, booster le jeu de la bibliothèque lancé !
+      if (autoDetectEnabled && currentGameIdentity === null && runningMatches.length > 0) {
+        const launched = runningMatches[0];
+        const savedProfile = gameProfiles[launched.gameName];
+        currentGameIdentity = {
+          pid: launched.pid,
+          name: launched.processName,
+          startTime: launched.startTime,
+        };
+        currentGamePID = launched.pid;
+        currentGameName = launched.gameName;
+        gamingModeActive = true;
+        gamingSessionState = 'active';
+        sessionStartTime = Date.now();
+        sessionPings = [];
+
+        try {
+          await gamingManager.enableGamingOptimizations(launched.pid, launched.gameName, {
+            priority: savedProfile?.priority,
+            applyPowerPlan: savedProfile ? savedProfile.powerPlan === 'performance' : true,
+          });
+        } catch (e: any) {
+          logger.warn('[Gaming] Auto-boost optimization error:', e?.message);
         }
-        return;
-      }
 
-      const candidateIdentity: ProcessIdentity = { pid, name, startTime };
-      const candidateKey = getProcessIdentityKey(candidateIdentity);
-
-      // 5. Si cette instance précise a été refusée par l'utilisateur, ne pas répéter la proposition
-      if (rejectedIdentities.has(candidateKey)) {
-        return;
-      }
-
-      // 6. Si une proposition est déjà en attente pour cette même instance, ne pas renvoyer
-      if (gamingSessionState === 'proposed' && lastProposedIdentity && getProcessIdentityKey(lastProposedIdentity) === candidateKey) {
-        return;
-      }
-
-      // 7. Nouvelle cible identifiée : PROPOSER à l'utilisateur sans aucune activation automatique
-      if (!currentGameIdentity || currentGameIdentity.name !== name || currentGameIdentity.pid !== pid) {
-        logger.info(`[Gaming] Application candidate détectée : ${name} (PID ${pid}, StartTime: ${startTime || 'n/a'}) — attente de confirmation`);
-        gamingSessionState = 'proposed';
-        lastProposedIdentity = candidateIdentity;
-        win.webContents.send('gaming-event', {
-          type: 'detection-proposal',
-          state: 'proposed',
-          active: false,
-          game: name,
-          pid,
-          startTime,
-          message: `Application détectée au premier plan : "${name}". Souhaitez-vous activer l'optimisation de session ?`,
+        notificationManager.emit({
+          category: 'system',
+          severity: 'info',
+          tone: 'success',
+          title: 'Jeu lancé — Boost automatique activé',
+          message: `${launched.gameName} détecté : priorité CPU et performances optimisées.`,
+          dedupKey: `game-auto-on-${launched.pid}`,
+          actionTarget: { tab: 'gaming' },
         });
+
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('gaming:game-started', { gameName: launched.gameName, pid: launched.pid });
+          win.webContents.send('gaming-event', {
+            type: 'mode-changed',
+            state: 'active',
+            active: true,
+            game: launched.gameName,
+            pid: launched.pid,
+            startTime: launched.startTime,
+          });
+        }
       }
     } catch {
-      // Les erreurs de détection ne doivent pas interrompre l'application
+      // Ne jamais interrompre la boucle de détection
     }
-  }, 8000);
+  }, 5000);
 }
 
 function sendSessionSummary(win: BrowserWindow) {

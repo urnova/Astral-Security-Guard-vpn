@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import {
   Gamepad2,
   Play,
+  Square,
   SlidersHorizontal,
   Search,
   RefreshCw,
@@ -24,8 +25,13 @@ export interface LibraryGame {
   launcher: string;
   initial: string;
   bannerUrl?: string;
+  iconUrl?: string;
   appId?: string;
+  epicAppName?: string;
+  ubisoftId?: string;
   path?: string;
+  exePath?: string;
+  exeName?: string;
 }
 
 export interface GameProfileConfig {
@@ -100,26 +106,44 @@ function GameArtwork({ game, portrait = true }: { game: LibraryGame; portrait?: 
         textAlign: 'center',
       }}
     >
-      <div
-        style={{
-          width: 48,
-          height: 48,
-          borderRadius: 12,
-          border: '1px solid rgba(var(--a1r), 0.32)',
-          background: 'rgba(var(--a1r), 0.1)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          fontSize: 20,
-          fontWeight: 800,
-          color: 'var(--a1)',
-          marginBottom: 10,
-        }}
-      >
-        {game.initial}
-      </div>
-      <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)', lineHeight: 1.3 }}>{game.name}</div>
-      <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 4 }}>{game.launcher}</div>
+      {game.iconUrl ? (
+        <img
+          src={game.iconUrl}
+          alt={game.name}
+          style={{
+            width: portrait ? 54 : 30,
+            height: portrait ? 54 : 30,
+            objectFit: 'contain',
+            marginBottom: portrait ? 10 : 0,
+            filter: 'drop-shadow(0 4px 10px rgba(0,0,0,0.45))',
+          }}
+        />
+      ) : (
+        <div
+          style={{
+            width: 48,
+            height: 48,
+            borderRadius: 12,
+            border: '1px solid rgba(var(--a1r), 0.32)',
+            background: 'rgba(var(--a1r), 0.1)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: 20,
+            fontWeight: 800,
+            color: 'var(--a1)',
+            marginBottom: 10,
+          }}
+        >
+          {game.initial}
+        </div>
+      )}
+      {portrait && (
+        <>
+          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)', lineHeight: 1.3 }}>{game.name}</div>
+          <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 4 }}>{game.launcher}</div>
+        </>
+      )}
     </div>
   );
 }
@@ -143,10 +167,24 @@ export default function GameLibraryTab({
   const [editing, setEditing] = useState<GameProfileConfig>(DEFAULT_PROFILE);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'bad' | 'info' } | null>(null);
+  const [runningGamesMap, setRunningGamesMap] = useState<Record<string, { pid: number; gameName: string }>>({});
 
   const flash = (text: string, tone: 'ok' | 'bad' | 'info' = 'info') => {
     setNotice({ text, tone });
     setTimeout(() => setNotice(null), 4000);
+  };
+
+  const refreshRunningGames = async () => {
+    try {
+      const res = await api?.getRunningGames?.();
+      if (res?.success && Array.isArray(res.runningGames)) {
+        const next: Record<string, { pid: number; gameName: string }> = {};
+        for (const r of res.runningGames) {
+          if (r?.gameName) next[r.gameName.toLowerCase()] = { pid: r.pid, gameName: r.gameName };
+        }
+        setRunningGamesMap(next);
+      }
+    } catch {}
   };
 
   const loadLibrary = async (showSpinner = true) => {
@@ -159,10 +197,16 @@ export default function GameLibraryTab({
         launcher: g.launcher || 'PC',
         initial: g.name?.[0]?.toUpperCase() || '?',
         bannerUrl: g.bannerUrl,
+        iconUrl: g.iconUrl,
         appId: g.appId,
+        epicAppName: g.epicAppName,
+        ubisoftId: g.ubisoftId,
         path: g.path,
+        exePath: g.exePath,
+        exeName: g.exeName,
       }));
       setGames(normalized);
+      refreshRunningGames();
     } catch {
       setGames([]);
     } finally {
@@ -191,6 +235,20 @@ export default function GameLibraryTab({
   useEffect(() => {
     loadLibrary(true);
     loadProfiles();
+    const unsubRunning = api?.on?.('gaming:running-games-changed', (list: any[]) => {
+      if (Array.isArray(list)) {
+        const next: Record<string, { pid: number; gameName: string }> = {};
+        for (const r of list) {
+          if (r?.gameName) next[r.gameName.toLowerCase()] = { pid: r.pid, gameName: r.gameName };
+        }
+        setRunningGamesMap(next);
+      }
+    });
+    const poll = setInterval(refreshRunningGames, 4500);
+    return () => {
+      unsubRunning?.();
+      clearInterval(poll);
+    };
   }, []);
 
   useEffect(() => {
@@ -225,17 +283,49 @@ export default function GameLibraryTab({
     });
   }, [games, search, launcherFilter, sortBy, profiles]);
 
+  const isGameRunning = (game: LibraryGame): boolean => {
+    if (runningGamesMap[game.name.toLowerCase()]) return true;
+    return Boolean(gamingActive && currentGame?.toLowerCase() === game.name.toLowerCase());
+  };
+
   const handleLaunch = async (game: LibraryGame) => {
     flash(`Lancement de ${game.name}…`, 'info');
     try {
       const res = await api?.launchGame?.(game);
       if (res?.success) {
         flash(res.message || `${game.name} démarré.`, 'ok');
+        setTimeout(refreshRunningGames, 1800);
+        setTimeout(refreshRunningGames, 4500);
       } else {
         flash(res?.error || `Impossible de lancer ${game.name}.`, 'bad');
       }
     } catch (e: any) {
       flash(e?.message || `Erreur au lancement.`, 'bad');
+    }
+  };
+
+  const handleStopGame = async (game: LibraryGame) => {
+    const runningInfo = runningGamesMap[game.name.toLowerCase()];
+    flash(`Arrêt de ${game.name}…`, 'info');
+    try {
+      const res = await api?.stopGame?.({
+        gameName: game.name,
+        pid: runningInfo?.pid,
+        exeName: game.exeName,
+        launcher: game.launcher,
+      });
+      if (res?.success) {
+        setRunningGamesMap((prev) => {
+          const copy = { ...prev };
+          delete copy[game.name.toLowerCase()];
+          return copy;
+        });
+        flash(res.message || `${game.name} arrêté.`, 'ok');
+      } else {
+        flash(res?.error || `Impossible d'arrêter ${game.name}.`, 'bad');
+      }
+    } catch (e: any) {
+      flash(e?.message || 'Erreur lors de l’arrêt.', 'bad');
     }
   };
 
@@ -425,7 +515,7 @@ export default function GameLibraryTab({
                   const isSelected = selectedGame?.name === game.name;
                   const isHovered = hoveredName === game.name;
                   const isOptimized = Boolean(profiles[game.name]);
-                  const isRunning = gamingActive && currentGame?.toLowerCase() === game.name.toLowerCase();
+                  const isRunning = isGameRunning(game);
 
                   return (
                     <div
@@ -516,20 +606,35 @@ export default function GameLibraryTab({
                           {game.name}
                         </div>
 
-                        {isHovered || isSelected ? (
+                        {isHovered || isSelected || isRunning ? (
                           <div style={{ display: 'flex', gap: 6 }}>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-xs"
-                              style={{ flex: 1, justifyContent: 'center', height: 28 }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleLaunch(game);
-                              }}
-                            >
-                              <Play size={11} fill="currentColor" />
-                              <span>Jouer</span>
-                            </button>
+                            {isRunning ? (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-xs"
+                                style={{ flex: 1, justifyContent: 'center', height: 28 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleStopGame(game);
+                                }}
+                              >
+                                <Square size={10} fill="currentColor" />
+                                <span>Arrêter</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-xs"
+                                style={{ flex: 1, justifyContent: 'center', height: 28 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleLaunch(game);
+                                }}
+                              >
+                                <Play size={11} fill="currentColor" />
+                                <span>Jouer</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn btn-ghost btn-xs"
@@ -576,17 +681,31 @@ export default function GameLibraryTab({
                         <small>{game.launcher}</small>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {isOptimized && <span className="chip ok" style={{ fontSize: 10 }}>Optimisé</span>}
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-xs"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleLaunch(game);
-                          }}
-                        >
-                          <Play size={11} fill="currentColor" /> Jouer
-                        </button>
+                        {isGameRunning(game) && <span className="chip ok" style={{ fontSize: 10 }}>En cours</span>}
+                        {isOptimized && <span className="chip acc" style={{ fontSize: 10 }}>Optimisé</span>}
+                        {isGameRunning(game) ? (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-xs"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleStopGame(game);
+                            }}
+                          >
+                            <Square size={10} fill="currentColor" /> Arrêter
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLaunch(game);
+                            }}
+                          >
+                            <Play size={11} fill="currentColor" /> Jouer
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -655,12 +774,19 @@ export default function GameLibraryTab({
                   )}
                 </div>
 
-                {/* Boutons Lancer / Désinstaller */}
+                {/* Boutons Lancer / Arrêter / Désinstaller */}
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <button type="button" className="btn btn-primary" onClick={() => handleLaunch(selectedGame)} style={{ flex: 1, justifyContent: 'center' }}>
-                    <Play size={14} fill="currentColor" />
-                    <span>Jouer</span>
-                  </button>
+                  {isGameRunning(selectedGame) ? (
+                    <button type="button" className="btn btn-danger" onClick={() => handleStopGame(selectedGame)} style={{ flex: 1, justifyContent: 'center' }}>
+                      <Square size={13} fill="currentColor" />
+                      <span>Arrêter le jeu</span>
+                    </button>
+                  ) : (
+                    <button type="button" className="btn btn-primary" onClick={() => handleLaunch(selectedGame)} style={{ flex: 1, justifyContent: 'center' }}>
+                      <Play size={14} fill="currentColor" />
+                      <span>Jouer</span>
+                    </button>
+                  )}
                   <button type="button" className="btn btn-ghost" onClick={() => handleUninstall(selectedGame)} title="Désinstaller ce jeu">
                     <Trash2 size={14} style={{ color: 'var(--bad)' }} />
                   </button>

@@ -118,6 +118,9 @@ export default function SettingsTab({
   const [updateStatus, setUpdateStatus]     = useState('');
   const [currentVersion, setCurrentVersion] = useState('');
   const [updateInfo, setUpdateInfo]         = useState<{ version?: string; hasUpdate?: boolean } | null>(null);
+  const [updaterStatus, setUpdaterStatus]   = useState<string>('idle');
+  const [updaterProgress, setUpdaterProgress] = useState<number>(0);
+  const [fallbackUrl, setFallbackUrl]       = useState<string>('');
 
   const [notifHistory, setNotifHistory] = useState<any[]>([]);
   const [testingNotif, setTestingNotif] = useState(false);
@@ -217,10 +220,31 @@ export default function SettingsTab({
       if (typeof res?.autoUpdateEnabled === 'boolean') setAutoUpdate(res.autoUpdateEnabled);
     }).catch(() => {});
 
-    // Load updater version info
+    // Load updater version info & subscribe live
     api.getUpdaterState?.().then((state: any) => {
       if (state?.currentVersion) setCurrentVersion(state.currentVersion);
+      if (state?.status) setUpdaterStatus(state.status);
+      if (typeof state?.progressPercent === 'number') setUpdaterProgress(state.progressPercent);
+      if (state?.fallbackUrl) setFallbackUrl(state.fallbackUrl);
+      if ((state?.status === 'available' || state?.status === 'downloaded' || state?.status === 'downloading') && state?.updateInfo?.version) {
+        setUpdateInfo({ version: state.updateInfo.version, hasUpdate: true });
+      }
     }).catch(() => {});
+
+    const unUpdater = api.on?.('updater:state-changed', (state: any) => {
+      if (!state) return;
+      if (state.status) setUpdaterStatus(state.status);
+      if (typeof state.progressPercent === 'number') setUpdaterProgress(state.progressPercent);
+      if (state.fallbackUrl) setFallbackUrl(state.fallbackUrl);
+      if (state.updateInfo?.version && (state.status === 'available' || state.status === 'downloaded' || state.status === 'downloading')) {
+        setUpdateInfo({ version: state.updateInfo.version, hasUpdate: true });
+        if (state.status === 'downloaded') {
+          setUpdateStatus(`✓ Mise à jour v${state.updateInfo.version} prête à être installée`);
+        }
+      } else if (state.status === 'error' && state.error) {
+        setUpdateStatus(`⚠ ${state.error}`);
+      }
+    });
 
     // Check admin status & persistent permissions
     api.getAdminStatus?.().then((res: any) => {
@@ -251,6 +275,7 @@ export default function SettingsTab({
 
     return () => {
       unAdmin?.();
+      unUpdater?.();
     };
   }, []);
 
@@ -330,8 +355,15 @@ export default function SettingsTab({
       const remoteVer = res?.updateInfo?.version;
       if (remoteVer && isNewerVersion(remoteVer, currentVersion)) {
         setUpdateInfo({ version: remoteVer, hasUpdate: true });
-        setUpdateStatus(`🎉 Nouvelle version v${remoteVer} disponible !`);
-        showToast(`Mise à jour v${remoteVer} disponible — téléchargement possible`);
+        setUpdateStatus(`Nouvelle version v${remoteVer} disponible.`);
+        showToast(`Mise à jour v${remoteVer} disponible`);
+      } else if (res?.fallback?.status === 'fallback_new_version_detected' && res.fallback.release) {
+        setUpdateInfo({ version: res.fallback.release.version, hasUpdate: true });
+        setFallbackUrl(res.fallback.release.htmlUrl || 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest');
+        setUpdateStatus(`Version v${res.fallback.release.version} détectée sur GitHub Releases (téléchargement direct).`);
+      } else if (res?.success === false) {
+        setFallbackUrl(res?.fallback?.officialUrl || 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest');
+        setUpdateStatus(`⚠ ${res?.error || 'Impossible de contacter le serveur de mise à jour.'}`);
       } else {
         setUpdateInfo({ hasUpdate: false });
         setUpdateStatus(`✓ Version v${currentVersion} — vous utilisez la version la plus récente`);
@@ -614,7 +646,7 @@ export default function SettingsTab({
 
               {onRelaunchOnboarding && (
                 <div style={{ borderTop: '1px solid var(--line)', paddingTop: 16 }}>
-                  <button className="btn s" onClick={onRelaunchOnboarding}>
+                  <button className="btn btn-secondary btn-sm" onClick={onRelaunchOnboarding}>
                     Relancer l'assistant de démarrage (Onboarding)
                   </button>
                 </div>
@@ -1074,15 +1106,38 @@ export default function SettingsTab({
                     </div>
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                  {updateInfo?.hasUpdate && (
-                    <button className="btn" style={{ fontSize: 11 }}
-                      onClick={() => api?.downloadUpdate?.()}>
+                <div style={{ display: 'flex', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
+                  {updaterStatus === 'downloaded' && (
+                    <button
+                      className="btn btn-success btn-sm"
+                      onClick={() => api?.installUpdate?.()}
+                    >
+                      Installer et redémarrer
+                    </button>
+                  )}
+                  {updaterStatus === 'downloading' && (
+                    <button className="btn btn-secondary btn-sm" disabled>
+                      Téléchargement ({updaterProgress}%)…
+                    </button>
+                  )}
+                  {updateInfo?.hasUpdate && updaterStatus !== 'downloaded' && updaterStatus !== 'downloading' && !fallbackUrl && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => api?.downloadUpdate?.()}
+                    >
                       Télécharger v{updateInfo.version}
                     </button>
                   )}
+                  {(fallbackUrl || updaterStatus === 'error') && updaterStatus !== 'downloaded' && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => api?.openExternal?.(fallbackUrl || 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest')}
+                    >
+                      Télécharger sur GitHub
+                    </button>
+                  )}
                   <button
-                    className="btn s"
+                    className="btn btn-secondary btn-sm"
                     onClick={handleCheckUpdate}
                     disabled={checkingUpdate}
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}

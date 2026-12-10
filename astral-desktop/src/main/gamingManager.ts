@@ -134,7 +134,8 @@ class GamingManager {
    */
   public async enableGamingOptimizations(
     pid: number,
-    gameName: string
+    gameName: string,
+    opts?: { priority?: 'Normal' | 'AboveNormal' | 'High'; applyPowerPlan?: boolean }
   ): Promise<GamingOptimizationResult> {
     // 1. Validation de sécurité : exclusion stricte des processus système
     const cleanName = gameName.toLowerCase().trim();
@@ -174,23 +175,25 @@ class GamingManager {
       timestamp: Date.now(),
     });
 
-    // 5. Application de la priorité AboveNormal (JAMAIS Realtime)
-    const targetPriority: 'AboveNormal' | 'High' = 'AboveNormal';
-    try {
-      await runPowerShell(
-        `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).PriorityClass = [System.Diagnostics.ProcessPriorityClass]::${targetPriority}`,
-        { timeout: 2000 }
-      );
-      logger.info(`[GamingManager] Priorité du processus ${pid} passée à ${targetPriority} (précédent: ${currentProcPriority})`);
-    } catch (e: any) {
-      logger.warn('[GamingManager] Impossible de modifier la priorité du processus :', e.message);
+    // 5. Application de la priorité configurée (AboveNormal par défaut, JAMAIS Realtime)
+    const targetPriority: 'AboveNormal' | 'High' = opts?.priority === 'High' ? 'High' : 'AboveNormal';
+    if (opts?.priority !== 'Normal') {
+      try {
+        await runPowerShell(
+          `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).PriorityClass = [System.Diagnostics.ProcessPriorityClass]::${targetPriority}`,
+          { timeout: 2000 }
+        );
+        logger.info(`[GamingManager] Priorité du processus ${pid} passée à ${targetPriority} (précédent: ${currentProcPriority})`);
+      } catch (e: any) {
+        logger.warn('[GamingManager] Impossible de modifier la priorité du processus :', e.message);
+      }
     }
 
     // 6. Bascule vers le plan Haute Performance Windows si disponible
     // GUID Haute Performance standard de Windows : 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
     const HIGH_PERF_GUID = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c';
     let appliedGuid = currentPowerGuid || HIGH_PERF_GUID;
-    if (currentPowerGuid && currentPowerGuid.toLowerCase() !== HIGH_PERF_GUID.toLowerCase()) {
+    if (opts?.applyPowerPlan !== false && currentPowerGuid && currentPowerGuid.toLowerCase() !== HIGH_PERF_GUID.toLowerCase()) {
       try {
         await runPowerShell(`powercfg /setactive ${HIGH_PERF_GUID}`, { timeout: 3000 });
         appliedGuid = HIGH_PERF_GUID;

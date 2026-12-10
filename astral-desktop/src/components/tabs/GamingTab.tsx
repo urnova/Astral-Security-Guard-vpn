@@ -58,6 +58,7 @@ export default function GamingTab({
   const [pmTone, setPmTone] = useState<'ok' | 'bad' | 'info'>('info');
 
   const [powerPlans, setPowerPlans] = useState<PowerPlanOption[]>([]);
+  const [isLaptop, setIsLaptop] = useState<boolean | null>(null);
   const [switchingPlan, setSwitchingPlan] = useState(false);
 
   const [cleaningRam, setCleaningRam] = useState(false);
@@ -91,6 +92,9 @@ export default function GamingTab({
   const loadPowerPlans = async () => {
     try {
       const res = await api?.getPowerPlans?.();
+      if (typeof res?.isLaptop === 'boolean') {
+        setIsLaptop(res.isLaptop);
+      }
       if (res?.success && Array.isArray(res.plans)) {
         setPowerPlans(res.plans);
       }
@@ -115,6 +119,13 @@ export default function GamingTab({
           setHudEnabled(Boolean(res.settings.hudEnabled));
           setSuspendBg(Boolean(res.settings.suspendBg));
           setAutoDetect(Boolean(res.settings.autoDetect));
+        }
+      })
+      .catch(() => {});
+    api.getAutoDetect?.()
+      .then((res: any) => {
+        if (typeof res?.enabled === 'boolean') {
+          setAutoDetect(res.enabled);
         }
       })
       .catch(() => {});
@@ -414,14 +425,14 @@ export default function GamingTab({
                 {gamingActive ? 'Boost de session activé' : 'Boost instantané pour vos jeux'}
               </h2>
               <p style={{ margin: '0 0 10px', fontSize: 12.5, color: 'var(--fg-2)', lineHeight: 1.55 }}>
-                Augmente temporairement la priorité CPU de votre jeu actif et ajuste Windows le temps de la partie, puis remet automatiquement votre PC à l’état normal dès la fermeture.
+                Priorise le jeu actif (CPU, gestion d’énergie optimale, réduction des processus en arrière-plan) et rétablit automatiquement votre PC à la fermeture.
               </p>
 
               {gamingActive && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 12, color: 'var(--ok)', fontWeight: 600 }}>
-                  <Clock size={14} />
-                  <span>Durée : {fmtDuration(sessionSec)}</span>
-                  {currentGame && <span>· {currentGame}</span>}
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: 12, color: 'var(--ok)', fontWeight: 600 }}>
+                  <span className="chip ok" style={{ fontSize: 10.5 }}><Clock size={11} /> {fmtDuration(sessionSec)}</span>
+                  <span className="chip ok" style={{ fontSize: 10.5 }}><Cpu size={11} /> Priorité CPU active</span>
+                  {currentGame && <span className="chip ok" style={{ fontSize: 10.5 }}>{currentGame}</span>}
                 </div>
               )}
             </div>
@@ -507,19 +518,52 @@ export default function GamingTab({
           </div>
         </div>
 
-        {/* Profil d'alimentation Windows global */}
+        {/* Profil d'alimentation Windows global : sélecteur uniquement sur PC portable */}
         <div className="card card-p-lg" style={{ padding: 20, marginBottom: 18 }}>
           <div style={{ marginBottom: 12 }}>
             <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
               <BatteryCharging size={15} style={{ color: 'var(--a1)' }} />
-              <span>Alimentation globale de Windows (réglage permanent)</span>
+              <span>
+                {isLaptop === false
+                  ? 'Alimentation système (PC de bureau)'
+                  : 'Alimentation globale de Windows (PC portable)'}
+              </span>
             </div>
             <p className="sub" style={{ marginTop: 3 }}>
-              Contrairement au Boost temporaire ci-dessus, ce choix définit le mode d’énergie constant de votre PC hors jeu.
+              {isLaptop === false
+                ? 'Le sélecteur d’économie d’énergie est réservé aux PC portables sur batterie. Votre tour reste automatiquement réglée sur les performances maximales.'
+                : 'Définit le profil d’énergie constant de votre PC portable hors session de jeu.'}
             </p>
           </div>
 
-          {powerPlans.length === 0 ? (
+          {isLaptop === false ? (
+            <div
+              style={{
+                padding: '12px 16px',
+                borderRadius: 'var(--r-md)',
+                border: '1px solid var(--ok)',
+                background: 'rgba(var(--okr, 34, 197, 94), 0.08)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <CheckCircle2 size={17} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--fg-1)' }}>
+                    Performances maximales actives automatiquement
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                    Profil Windows actif : {powerPlans.find((p) => p.active)?.name || 'Haute performance'}
+                  </div>
+                </div>
+              </div>
+              <span className="chip ok" style={{ fontSize: 10.5 }}>PC Tour · Auto-Optimal</span>
+            </div>
+          ) : powerPlans.length === 0 ? (
             <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>Chargement des modes d’alimentation…</div>
           ) : (
             <div className="grid g3" style={{ gap: 12 }}>
@@ -656,8 +700,10 @@ export default function GamingTab({
                   type="checkbox"
                   checked={autoDetect}
                   onChange={(e) => {
-                    setAutoDetect(e.target.checked);
-                    toggleSetting('autoDetect', e.target.checked);
+                    const checked = e.target.checked;
+                    setAutoDetect(checked);
+                    toggleSetting('autoDetect', checked);
+                    api?.setAutoDetect?.(checked);
                   }}
                 />
                 <span className="toggle-track" />
@@ -665,7 +711,7 @@ export default function GamingTab({
               </label>
             </div>
             <p style={{ margin: 0, fontSize: 11.5, color: 'var(--muted)' }}>
-              Propose le Boost dès qu’un jeu démarre.
+              Active automatiquement le Boost dès qu’un jeu de votre Bibliothèque démarre (notification en bas à droite).
             </p>
             <span style={{ fontSize: 11, color: autoDetect ? 'var(--ok)' : 'var(--muted)', fontWeight: 600 }}>
               {autoDetect ? 'Activée' : 'Désactivée'}

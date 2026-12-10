@@ -735,9 +735,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
         <div className="card" style={{ padding: 6, marginBottom: 18, display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
           {(
             [
-              { id: 'nettoyage', label: 'Nettoyage disque', Icon: Zap },
+              { id: 'nettoyage', label: `Nettoyage & Disques (${physicalDisks.length})`, Icon: Zap },
               { id: 'automatisation', label: 'Automatisation', Icon: Calendar },
-              { id: 'materiel', label: `Matériel & Disques (${physicalDisks.length})`, Icon: HardDrive },
+              { id: 'materiel', label: 'Matériel & Pilotes', Icon: Monitor },
               { id: 'demarrage', label: `Démarrage Windows (${activeStartupCount})`, Icon: Power },
             ] as const
           ).map(({ id, label, Icon }) => {
@@ -757,8 +757,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
           })}
         </div>
 
-        {/* ── TAB 1 : NETTOYAGE DISQUE ── */}
+        {/* ── TAB 1 : NETTOYAGE & DISQUES UNIFIÉS ── */}
         {subTab === 'nettoyage' && (
+          <>
           <div className="grid g12" style={{ gap: 16 }}>
             <div
               className="card card-p-lg card-hero"
@@ -1064,6 +1065,185 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
               </div>
             </div>
           </div>
+
+            {/* Nettoyage ciblé par disque physique unifié */}
+            <div className="card card-p-lg" style={{ padding: 22, marginTop: 18 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
+                  <HardDrive size={15} style={{ color: 'var(--a1)' }} />
+                  <span>Nettoyage ciblé par lecteur ({physicalDisks.length})</span>
+                </div>
+                <button className="btn btn-ghost btn-xs" onClick={loadDisksData} disabled={loadingDisks}>
+                  <RotateCw size={12} className={loadingDisks ? 'spin' : ''} /> Actualiser
+                </button>
+              </div>
+
+              {loadingDisks ? (
+                <div className="state-loading">
+                  <span className="spinner" /> Lecture de l’état des disques…
+                </div>
+              ) : physicalDisks.length === 0 ? (
+                <div className="state-empty">Aucun disque détecté.</div>
+              ) : (
+                <div className="grid g3" style={{ gap: 14 }}>
+                  {physicalDisks.map((d, idx) => {
+                    const diskNum = d.diskNumber ?? idx;
+                    const isHdd = d.mediaType.includes('HDD') || Boolean(d.MediaType?.toLowerCase().includes('hdd'));
+                    const sizeLabel = d.sizeGB >= 900 ? `${(d.sizeGB / 1000).toFixed(1)} To` : `${d.sizeGB} Go`;
+                    const isHealthy = d.health?.includes('Sain') || d.status === 'OK' || d.HealthStatus?.includes('Sain') || d.healthStatusText?.includes('Sain');
+                    const statusText = d.healthStatusText || d.HealthStatus || (isHealthy ? 'En bonne santé' : 'À vérifier');
+                    const isBootDrive = Boolean(d.isSystemDisk);
+                    const letter = driveLetterOf(d);
+
+                    return (
+                      <div
+                        key={diskNum}
+                        style={{
+                          background: 'rgba(255,255,255,0.02)',
+                          border: isBootDrive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid var(--line)',
+                          borderRadius: 'var(--r-md)',
+                          padding: 16,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: 12,
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--a1)' }}>
+                              {letter ? `Disque ${letter}` : `Disque ${diskNum}`}
+                              {isBootDrive ? ' · Système Windows' : ''}
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)' }}>{sizeLabel}</span>
+                          </div>
+
+                          <b style={{ fontSize: 13, color: 'var(--fg-1)', display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {d.model || d.FriendlyName || 'Stockage'}
+                          </b>
+
+                          <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                            <span className="chip" style={{ fontSize: 10 }}>{d.mediaType || (isHdd ? 'Disque dur (HDD)' : 'SSD rapide')}</span>
+                            <span className={`chip ${isHealthy ? 'ok' : 'warn'}`} style={{ fontSize: 10 }}>
+                              {statusText}
+                            </span>
+                          </div>
+
+                          {d.usedGB !== undefined && d.sizeGB > 0 && (
+                            <div style={{ marginTop: 12 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
+                                <span>{d.usedGB} Go utilisés</span>
+                                <span>{d.freeGB} Go libres</span>
+                              </div>
+                              <div className="bar" style={{ height: 5 }}>
+                                <i
+                                  style={{
+                                    width: `${Math.min(100, Math.max(2, d.usedPercent || 0))}%`,
+                                    background: (d.usedPercent || 0) > 90 ? 'var(--bad)' : (d.usedPercent || 0) > 75 ? 'var(--warn)' : 'var(--a1)',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {letter && (
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${showDiskOptModal && selectedDiskForOpt?.driveLetters === d.driveLetters ? 'btn-primary' : 'btn-ghost'}`}
+                            onClick={() => openDiskOptimizer(d)}
+                            style={{ justifyContent: 'center' }}
+                          >
+                            <Trash2 size={13} /> Nettoyer ce disque
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Panneau inline de nettoyage par disque */}
+              {showDiskOptModal && selectedDiskForOpt && (
+                <div
+                  style={{
+                    marginTop: 18,
+                    padding: 18,
+                    borderRadius: 'var(--r-md)',
+                    border: '1px solid rgba(var(--a1r), 0.35)',
+                    background: 'rgba(var(--a1r), 0.05)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                    <div>
+                      <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>
+                        Nettoyage du lecteur {selectedDiskForOpt.driveLetters || 'Disque'}
+                      </b>
+                      <span style={{ fontSize: 11.5, color: 'var(--muted)', marginLeft: 10 }}>
+                        {selectedDiskForOpt.model || 'Disque local'}
+                      </span>
+                    </div>
+                    <button type="button" onClick={() => setShowDiskOptModal(false)} className="btn btn-ghost btn-xs">
+                      <X size={15} /> Fermer
+                    </button>
+                  </div>
+
+                  {diskJunkScanning ? (
+                    <div className="state-loading">
+                      <span className="spinner" /> Analyse du lecteur {selectedDiskForOpt.driveLetters}…
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--fg-2)' }}>
+                        {diskJunkScanResult?.errorMessage
+                          ? `Analyse indisponible : ${diskJunkScanResult.errorMessage}`
+                          : diskJunkScanResult?.summary || 'Fichiers temporaires détectés sur ce lecteur.'}
+                      </div>
+
+                      <div className="list">
+                        {(diskJunkScanResult?.categories || []).map((cat: any) => (
+                          <div className="row" key={cat.id} style={{ justifyContent: 'space-between' }}>
+                            <div className="rt">
+                              <b>{cat.label}</b>
+                              <small>{cat.desc}</small>
+                            </div>
+                            <span className="chip">{cat.sizeDisplay}</span>
+                          </div>
+                        ))}
+                      </div>
+
+                      {diskJunkNotice && (
+                        <div style={{ padding: '10px 12px', borderRadius: 8, fontSize: 12, background: toneBg(diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone, 12), color: TONE_VAR[diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone] }}>
+                          {diskJunkNotice.text}
+                        </div>
+                      )}
+
+                      <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--fg-2)', cursor: 'pointer' }}>
+                        <input type="checkbox" checked={diskEmptyBin} onChange={(e) => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} />
+                        <span>Vider aussi la Corbeille de ce disque (suppression définitive)</span>
+                      </label>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 12 }}>
+                        <div>
+                          <span style={{ fontSize: 11, color: 'var(--muted)', display: 'block' }}>Espace récupérable</span>
+                          <b style={{ fontSize: 16, color: 'var(--a1)' }}>{diskJunkScanResult?.totalFormatted || '0 Mo'}</b>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={cleanDiskJunk}
+                          disabled={diskJunkCleaning || maintaining || !diskJunkScanResult?.totalMB || !!diskJunkScanResult?.errorMessage}
+                        >
+                          <Trash2 size={14} />
+                          <span>{diskJunkCleaning ? 'Nettoyage…' : `Nettoyer (${diskJunkScanResult?.totalFormatted || '0 Mo'})`}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </>
         )}
 
         {/* ── TAB 2 : AUTOMATISATION (alignée sur Planification Sécurité) ── */}
@@ -1199,187 +1379,9 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
           </div>
         )}
 
-        {/* ── TAB 3 : MATÉRIEL & DISQUES ── */}
+        {/* ── TAB 3 : MATÉRIEL & PILOTES ── */}
         {subTab === 'materiel' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-            {/* Disques physiques */}
-            <div className="card card-p-lg" style={{ padding: 22 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
-                <div className="lbl" style={{ margin: 0, fontSize: 13 }}>
-                  <Database size={15} style={{ color: 'var(--a1)' }} />
-                  <span>Vos disques et SSD ({physicalDisks.length})</span>
-                </div>
-                <button className="btn btn-ghost btn-xs" onClick={loadDisksData} disabled={loadingDisks}>
-                  <RotateCw size={12} className={loadingDisks ? 'spin' : ''} /> Actualiser
-                </button>
-              </div>
-
-              {loadingDisks ? (
-                <div className="state-loading">
-                  <span className="spinner" /> Lecture de l’état des disques…
-                </div>
-              ) : physicalDisks.length === 0 ? (
-                <div className="state-empty">Aucun disque détecté.</div>
-              ) : (
-                <div className="grid g3" style={{ gap: 14 }}>
-                  {physicalDisks.map((d, idx) => {
-                    const diskNum = d.diskNumber ?? idx;
-                    const isHdd = d.mediaType.includes('HDD') || Boolean(d.MediaType?.toLowerCase().includes('hdd'));
-                    const sizeLabel = d.sizeGB >= 900 ? `${(d.sizeGB / 1000).toFixed(1)} To` : `${d.sizeGB} Go`;
-                    const isHealthy = d.health?.includes('Sain') || d.status === 'OK' || d.HealthStatus?.includes('Sain') || d.healthStatusText?.includes('Sain');
-                    const statusText = d.healthStatusText || d.HealthStatus || (isHealthy ? 'En bonne santé' : 'À vérifier');
-                    const isBootDrive = Boolean(d.isSystemDisk);
-                    const letter = driveLetterOf(d);
-
-                    return (
-                      <div
-                        key={diskNum}
-                        style={{
-                          background: 'rgba(255,255,255,0.02)',
-                          border: isBootDrive ? '1px solid rgba(var(--a1r), 0.4)' : '1px solid var(--line)',
-                          borderRadius: 'var(--r-md)',
-                          padding: 16,
-                          display: 'flex',
-                          flexDirection: 'column',
-                          justifyContent: 'space-between',
-                          gap: 12,
-                        }}
-                      >
-                        <div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--a1)' }}>
-                              {letter ? `Disque ${letter}` : `Disque ${diskNum}`}
-                              {isBootDrive ? ' · Système Windows' : ''}
-                            </span>
-                            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--fg-1)' }}>{sizeLabel}</span>
-                          </div>
-
-                          <b style={{ fontSize: 13, color: 'var(--fg-1)', display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {d.model || d.FriendlyName || 'Stockage'}
-                          </b>
-
-                          <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                            <span className="chip" style={{ fontSize: 10 }}>{d.mediaType || (isHdd ? 'Disque dur (HDD)' : 'SSD rapide')}</span>
-                            <span className={`chip ${isHealthy ? 'ok' : 'warn'}`} style={{ fontSize: 10 }}>
-                              {statusText}
-                            </span>
-                          </div>
-
-                          {d.usedGB !== undefined && d.sizeGB > 0 && (
-                            <div style={{ marginTop: 12 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginBottom: 4 }}>
-                                <span>{d.usedGB} Go utilisés</span>
-                                <span>{d.freeGB} Go libres</span>
-                              </div>
-                              <div className="bar" style={{ height: 5 }}>
-                                <i
-                                  style={{
-                                    width: `${Math.min(100, Math.max(2, d.usedPercent || 0))}%`,
-                                    background: (d.usedPercent || 0) > 90 ? 'var(--bad)' : (d.usedPercent || 0) > 75 ? 'var(--warn)' : 'var(--a1)',
-                                  }}
-                                />
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {letter && (
-                          <button
-                            type="button"
-                            className={`btn btn-sm ${showDiskOptModal && selectedDiskForOpt?.driveLetters === d.driveLetters ? 'btn-primary' : 'btn-ghost'}`}
-                            onClick={() => openDiskOptimizer(d)}
-                            style={{ justifyContent: 'center' }}
-                          >
-                            <Trash2 size={13} /> Nettoyer ce disque
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Panneau inline de nettoyage par disque (sans modal flouté) */}
-              {showDiskOptModal && selectedDiskForOpt && (
-                <div
-                  style={{
-                    marginTop: 18,
-                    padding: 18,
-                    borderRadius: 'var(--r-md)',
-                    border: '1px solid rgba(var(--a1r), 0.35)',
-                    background: 'rgba(var(--a1r), 0.05)',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <div>
-                      <b style={{ fontSize: 14, color: 'var(--fg-1)' }}>
-                        Nettoyage du lecteur {selectedDiskForOpt.driveLetters || 'Disque'}
-                      </b>
-                      <span style={{ fontSize: 11.5, color: 'var(--muted)', marginLeft: 10 }}>
-                        {selectedDiskForOpt.model || 'Disque local'}
-                      </span>
-                    </div>
-                    <button type="button" onClick={() => setShowDiskOptModal(false)} className="btn btn-ghost btn-xs">
-                      <X size={15} /> Fermer
-                    </button>
-                  </div>
-
-                  {diskJunkScanning ? (
-                    <div className="state-loading">
-                      <span className="spinner" /> Analyse du lecteur {selectedDiskForOpt.driveLetters}…
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      <div style={{ fontSize: 12.5, color: 'var(--fg-2)' }}>
-                        {diskJunkScanResult?.errorMessage
-                          ? `Analyse indisponible : ${diskJunkScanResult.errorMessage}`
-                          : diskJunkScanResult?.summary || 'Fichiers temporaires détectés sur ce lecteur.'}
-                      </div>
-
-                      <div className="list">
-                        {(diskJunkScanResult?.categories || []).map((cat: any) => (
-                          <div className="row" key={cat.id} style={{ justifyContent: 'space-between' }}>
-                            <div className="rt">
-                              <b>{cat.label}</b>
-                              <small>{cat.desc}</small>
-                            </div>
-                            <span className="chip">{cat.sizeDisplay}</span>
-                          </div>
-                        ))}
-                      </div>
-
-                      {diskJunkNotice && (
-                        <div style={{ padding: '10px 12px', borderRadius: 8, fontSize: 12, background: toneBg(diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone, 12), color: TONE_VAR[diskJunkNotice.tone === 'error' ? 'bad' : diskJunkNotice.tone] }}>
-                          {diskJunkNotice.text}
-                        </div>
-                      )}
-
-                      <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--fg-2)', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={diskEmptyBin} onChange={(e) => setDiskEmptyBin(e.target.checked)} disabled={diskJunkCleaning} />
-                        <span>Vider aussi la Corbeille de ce disque (suppression définitive)</span>
-                      </label>
-
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 12 }}>
-                        <div>
-                          <span style={{ fontSize: 11, color: 'var(--muted)', display: 'block' }}>Espace récupérable</span>
-                          <b style={{ fontSize: 16, color: 'var(--a1)' }}>{diskJunkScanResult?.totalFormatted || '0 Mo'}</b>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={cleanDiskJunk}
-                          disabled={diskJunkCleaning || maintaining || !diskJunkScanResult?.totalMB || !!diskJunkScanResult?.errorMessage}
-                        >
-                          <Trash2 size={14} />
-                          <span>{diskJunkCleaning ? 'Nettoyage…' : `Nettoyer (${diskJunkScanResult?.totalFormatted || '0 Mo'})`}</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
             {/* Cartes graphiques & Carte mère */}
             <div className="card card-p-lg" style={{ padding: 22 }}>
               <div className="lbl" style={{ marginBottom: 14, fontSize: 13 }}>

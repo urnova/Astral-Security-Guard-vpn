@@ -45,6 +45,7 @@ export interface UpdaterState {
   installStage?: InstallStage;
   installError?: string | null;
   downloadedInstallerPath?: string | null;
+  fallbackUrl?: string | null;
 }
 
 let updaterState: UpdaterState = {
@@ -416,9 +417,19 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
     checkFallbackReleases({
       currentVersion: updaterState.currentVersion,
       allowPrerelease: Boolean(autoUpdater.allowPrerelease),
-    }).catch((e: any) => {
-      logger.debug('[AutoUpdater] Notice vérification de secours :', e?.message);
-    });
+    })
+      .then((fb) => {
+        if (fb && 'release' in fb && fb.release?.htmlUrl) {
+          updaterState.fallbackUrl = fb.release.htmlUrl;
+          broadcastState();
+        } else {
+          updaterState.fallbackUrl = 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest';
+          broadcastState();
+        }
+      })
+      .catch((e: any) => {
+        logger.debug('[AutoUpdater] Notice vérification de secours :', e?.message);
+      });
   });
 
   // Register IPC handlers
@@ -549,7 +560,15 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
     try {
       autoUpdater.allowPrerelease = enabled;
       savePreferences({ previewChannel: enabled });
+      updaterState.isDeferred = false;
+      updaterState.error = null;
       logger.info(`[AutoUpdater] Canal préversion (bêta) changé : ${enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'}`);
+      if (app && (app.isPackaged || process.env.CHECK_UPDATE_DEV === '1')) {
+        autoUpdater.checkForUpdates().catch((err: any) => {
+          logger.debug('[AutoUpdater] Check post-channel-switch note:', err?.message);
+        });
+      }
+      broadcastState();
       return { success: true, previewChannel: enabled };
     } catch (err: any) {
       logger.error('[AutoUpdater] Failed to toggle preview channel:', err);

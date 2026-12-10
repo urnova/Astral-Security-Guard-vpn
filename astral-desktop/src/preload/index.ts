@@ -26,6 +26,7 @@ const ALLOWED_EVENT_CHANNELS = new Set([
   'gaming-event',
   'gaming:game-started',
   'gaming:game-stopped',
+  'gaming:running-games-changed',
   'gaming:toggle-manual',
   'perf:trigger-clean-ram',
   'perf:metrics-update',
@@ -263,6 +264,8 @@ const api = {
   downloadGpuDriver: (opts: { downloadUrl: string; version: string }) => ipcRenderer.invoke('perf:download-gpu-driver', opts),
   launchGpuDriverInstaller: (opts: { filePath: string }) => ipcRenderer.invoke('perf:launch-gpu-driver-installer', opts),
   launchGame: (game: any) => ipcRenderer.invoke('gaming:launch-game', game),
+  stopGame: (game: any) => ipcRenderer.invoke('gaming:stop-game', game),
+  getRunningGames: () => ipcRenderer.invoke('gaming:get-running-games'),
   uninstallGame: (game: any) => ipcRenderer.invoke('gaming:uninstall-game', game),
   openExternal: (url: string) => ipcRenderer.invoke('app:open-external', url),
 

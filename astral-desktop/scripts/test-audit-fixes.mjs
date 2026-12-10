@@ -716,6 +716,85 @@ await runTest('28. DownloadScanModal & SecurityTab avoid duplicate popups, broke
   assert.ok(secSrc.includes('rowIconEl') && secSrc.includes('isDeleted ? ('), 'Deleted/quarantined download items must render semantic icons instead of green checkmark');
 });
 
+await runTest('29. Multi-launcher game detection, EXE icons, running state/stop & GamingTab desktop power UX', async () => {
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  for (const marker of [
+    'export function findBestGameExe(',
+    'export function matchRunningProcessesToLibrary(',
+    'LauncherInstalled.dat',
+    'Ubisoft Game Launcher',
+    'Electronic Arts',
+    'GOG.com',
+    'Battle.net',
+    '.GamingRoot',
+    'Minecraft',
+    'Roblox',
+    "ipcMain.handle('gaming:get-running-games'",
+    "ipcMain.handle('gaming:stop-game'",
+    "gaming:running-games-changed",
+    'Jeu lancé — Boost automatique activé',
+    'Jeu fermé — Boost automatique désactivé',
+  ]) {
+    assert.ok(gamingSrc.includes(marker), `gaming.ts missing expected multi-launcher/running marker: ${marker}`);
+  }
+
+  const libSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/GameLibraryTab.tsx'), 'utf8');
+  for (const marker of ['game.iconUrl', 'En cours', 'Arrêter', 'gaming:running-games-changed', 'api?.stopGame']) {
+    assert.ok(libSrc.includes(marker), `GameLibraryTab.tsx missing running/icon marker: ${marker}`);
+  }
+
+  const preloadSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/preload/index.ts'), 'utf8');
+  assert.ok(preloadSrc.includes("'gaming:running-games-changed'") && preloadSrc.includes('stopGame:') && preloadSrc.includes('getRunningGames:'), 'Preload must expose stopGame/getRunningGames & channel whitelist');
+
+  const perfMainSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/performance.ts'), 'utf8');
+  assert.ok(perfMainSrc.includes('detectIsLaptop') && perfMainSrc.includes('Win32_Battery') && perfMainSrc.includes('isLaptop'), 'performance.ts must detect laptop vs desktop chassis');
+
+  const gamTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/GamingTab.tsx'), 'utf8');
+  assert.ok(gamTabSrc.includes('isLaptop === false') && gamTabSrc.includes('PC de bureau') && gamTabSrc.includes('api?.setAutoDetect'), 'GamingTab must hide power-plan picker on desktop and wire autoDetect');
+
+  const profileSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/profile.ts'), 'utf8');
+  assert.ok(profileSrc.includes('gamingAutoDetect: true'), 'Default gamingAutoDetect in profile.ts must be true');
+  const prefs = loadPreferences();
+  assert.strictEqual(typeof prefs.gamingAutoDetect, 'boolean', 'loadPreferences must return boolean gamingAutoDetect');
+  // Test in an isolated APPDATA via child node process? Wait: verify legacy v1.0.4 migration logic directly too!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vanguard-pref-'));
+  try {
+    const astralDir = path.join(tmpDir, 'AstralVanguard');
+    fs.mkdirSync(astralDir, { recursive: true });
+    fs.writeFileSync(path.join(astralDir, 'user-profile.json'), JSON.stringify({ gamingAutoDetect: false }), 'utf-8');
+    const cp = await import('node:child_process');
+    const scriptUrl = new URL('../src/main/profile.ts', import.meta.url).href;
+    const out = cp.execFileSync(
+      process.execPath,
+      ['--experimental-strip-types', '--no-warnings', '-e', `import { loadPreferences } from ${JSON.stringify(scriptUrl)}; console.log(JSON.stringify(loadPreferences()));`],
+      { env: { ...process.env, APPDATA: tmpDir }, encoding: 'utf8' }
+    );
+    const parsed = JSON.parse(out.trim().split(/\r?\n/).pop() || '{}');
+    assert.strictEqual(parsed.gamingAutoDetect, true, 'Legacy <=1.0.4 profile must migrate gamingAutoDetect to true');
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+await runTest('30. Updater fallback/channel UX and unified Maintenance disk cleanup tab', () => {
+  const updaterSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/updater.ts'), 'utf8');
+  assert.ok(updaterSrc.includes('fallbackUrl') && updaterSrc.includes('checkForUpdates'), 'updater.ts must provide fallbackUrl and recheck on channel change');
+
+  const settingsSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/SettingsTab.tsx'), 'utf8');
+  assert.ok(!settingsSrc.includes('"btn s"') && !settingsSrc.includes("'btn s'"), 'SettingsTab must not use broken btn s class');
+  assert.ok(settingsSrc.includes('Installer et redémarrer') && settingsSrc.includes('Télécharger sur GitHub'), 'SettingsTab must expose install & GitHub fallback buttons');
+
+  const modalSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/UpdateModal.tsx'), 'utf8');
+  assert.ok(!modalSrc.includes('"btn s"') && modalSrc.includes('fallbackUrl'), 'UpdateModal must fix btn classes and support fallbackUrl');
+
+  const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/App.tsx'), 'utf8');
+  assert.ok(appSrc.includes("s?.status === 'downloaded'"), 'App.tsx must open UpdateModal on downloaded state');
+
+  const perfTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/PerformanceTab.tsx'), 'utf8');
+  assert.ok(perfTabSrc.includes('Nettoyage & Disques') && perfTabSrc.includes('Matériel & Pilotes'), 'PerformanceTab must unify Nettoyage & Disques and rename Matériel & Pilotes');
+  assert.ok(!perfTabSrc.includes('Matériel & Disques'), 'Duplicate Matériel & Disques tab must be removed');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

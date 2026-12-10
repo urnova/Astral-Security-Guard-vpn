@@ -21,6 +21,37 @@ import { notificationManager } from './notificationManager';
 import os from 'os';
 
 let lastRamPressureAlertAt = 0;
+let cachedLaptopStatus: { isLaptop: boolean; chassisType?: number; hasBattery?: boolean } | null = null;
+
+async function detectIsLaptop(): Promise<{ isLaptop: boolean; chassisType?: number; hasBattery?: boolean }> {
+  if (cachedLaptopStatus) return cachedLaptopStatus;
+  try {
+    const script = `
+      $bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
+      $enc = Get-CimInstance -ClassName Win32_SystemEnclosure -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ChassisTypes
+      $ctypes = @($enc) | Where-Object { $_ -ne $null }
+      $laptopSet = @(8,9,10,11,12,14,18,21,30,31,32)
+      $isPortableChassis = $false
+      foreach ($ct in $ctypes) { if ($laptopSet -contains [int]$ct) { $isPortableChassis = $true } }
+      [PSCustomObject]@{
+        hasBattery = [bool]($bat)
+        isLaptop = ([bool]($bat) -or $isPortableChassis)
+        chassisType = if ($ctypes.Count -gt 0) { [int]$ctypes[0] } else { 0 }
+      } | ConvertTo-Json -Compress
+    `;
+    const res = await runPowerShell<any>(script, { asJson: true, timeout: 3000 });
+    if (res?.success && res.data && typeof res.data.isLaptop === 'boolean') {
+      cachedLaptopStatus = {
+        isLaptop: res.data.isLaptop,
+        chassisType: res.data.chassisType,
+        hasBattery: res.data.hasBattery,
+      };
+      return cachedLaptopStatus;
+    }
+  } catch {}
+  cachedLaptopStatus = { isLaptop: false, chassisType: 3, hasBattery: false };
+  return cachedLaptopStatus;
+}
 
 export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: string, body: string, opts?: any) => void) {
   // ── Real Live System Metrics (Differential CPU, Real RAM, StatFS, Real GPU) ──
@@ -769,28 +800,45 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
 
   ipcMain.handle('perf:get-power-plans', async () => {
     try {
-      const script = `
-        chcp.com 65001 | Out-Null
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        $lines = powercfg /list
-        $plans = @()
-        foreach ($l in $lines) {
-          if ($l -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\s+\\((.+?)\\)(\\s*\\*)?') {
-            $plans += [PSCustomObject]@{
-              guid = $matches[1].ToLower()
-              name = $matches[2].Trim()
-              active = [bool]$matches[3]
+      const [hw, res] = await Promise.all([
+        detectIsLaptop(),
+        runPowerShell<any>(`
+          chcp.com 65001 | Out-Null
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $lines = powercfg /list
+          $plans = @()
+          foreach ($l in $lines) {
+            if ($l -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\s+\\((.+?)\\)(\\s*\\*)?') {
+              $plans += [PSCustomObject]@{
+                guid = $matches[1].ToLower()
+                name = $matches[2].Trim()
+                active = [bool]$matches[3]
+              }
             }
           }
-        }
-        $plans | ConvertTo-Json -Compress
-      `;
-      const res = await runPowerShell<any>(script, { asJson: true, timeout: 4000 });
-      const raw = (Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []))
+          $plans | ConvertTo-Json -Compress
+        `, { asJson: true, timeout: 4000 }),
+      ]);
+      let raw = (Array.isArray(res?.data) ? res.data : (res?.data ? [res.data] : []))
         .filter((p: any) => p && p.guid && p.name);
-      return { success: true, plans: raw };
+
+      // Sur PC fixe (Tour), basculer automatiquement sur le meilleur profil de performance disponible
+      if (!hw.isLaptop && raw.length > 0) {
+        const activePlan = raw.find((p: any) => p.active);
+        const bestPlan =
+          raw.find((p: any) => /ultim|performances?\s+maximales/i.test(p.name)) ||
+          raw.find((p: any) => /haute|elev|élev|high\s+performance/i.test(p.name) || p.guid === '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c');
+        if (bestPlan && (!activePlan || activePlan.guid !== bestPlan.guid)) {
+          const swRes = await runPowerShell(`powercfg /setactive ${bestPlan.guid}`, { timeout: 3000 });
+          if (swRes.success) {
+            raw = raw.map((p: any) => ({ ...p, active: p.guid === bestPlan.guid }));
+          }
+        }
+      }
+
+      return { success: true, plans: raw, isLaptop: hw.isLaptop, chassisType: hw.chassisType };
     } catch (e: any) {
-      return { success: false, plans: [], error: e.message };
+      return { success: false, plans: [], isLaptop: false, error: e.message };
     }
   });
 

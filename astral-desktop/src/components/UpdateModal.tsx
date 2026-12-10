@@ -485,13 +485,26 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
                       <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                         <button
                           type="button"
-                          className="btn s"
+                          className="btn btn-secondary"
                           onClick={handleOpenFolder}
                           style={{ fontSize: 11, padding: '5px 12px' }}
                         >
                           Ouvrir le dossier de l'installateur
                         </button>
                       </div>
+                    </div>
+                  )}
+
+                  {!updaterState?.downloadedInstallerPath && (
+                    <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => api?.openExternal?.(updaterState?.fallbackUrl || 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest')}
+                        style={{ fontSize: 11, padding: '5px 12px' }}
+                      >
+                        Télécharger l’installateur manuellement (GitHub)
+                      </button>
                     </div>
                   )}
                 </div>
@@ -510,7 +523,7 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
                 background: 'var(--bg)',
               }}
             >
-              <button className="btn s" onClick={isDownloaded ? handleDefer : onClose}>
+              <button className="btn btn-secondary" onClick={isDownloaded ? handleDefer : onClose}>
                 {isDownloaded ? 'Reporter l\'installation' : 'Plus tard'}
               </button>
 

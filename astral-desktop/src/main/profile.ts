@@ -34,7 +34,8 @@ export interface UserPreferences {
   soundVolume?: number;
   notificationCategories?: Record<string, boolean>;
   downloadScannerEnabled: boolean;
-  gamingAutoDetect: boolean; // strictly false by default
+  gamingAutoDetect: boolean;
+  gamingAutoDetectDefaultMigrated?: boolean;
   hudEnabled: boolean;        // strictly false by default
   overlayFPS?: boolean;
   overlayCPU?: boolean;
@@ -95,7 +96,8 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   soundVolume: 70,
   notificationCategories: undefined,
   downloadScannerEnabled: true,
-  gamingAutoDetect: false,
+  gamingAutoDetect: true,
+  gamingAutoDetectDefaultMigrated: true,
   hudEnabled: false,
   overlayFPS: true,
   overlayCPU: true,
@@ -167,7 +169,11 @@ export function loadPreferences(): UserPreferences {
           soundVolume: typeof parsed.soundVolume === 'number' ? parsed.soundVolume : 70,
           notificationCategories: typeof parsed.notificationCategories === 'object' && parsed.notificationCategories !== null ? parsed.notificationCategories : undefined,
           downloadScannerEnabled: typeof parsed.downloadScannerEnabled === 'boolean' ? parsed.downloadScannerEnabled : true,
-          gamingAutoDetect: typeof parsed.gamingAutoDetect === 'boolean' ? parsed.gamingAutoDetect : false,
+          gamingAutoDetect:
+            parsed.gamingAutoDetectDefaultMigrated === true && typeof parsed.gamingAutoDetect === 'boolean'
+              ? parsed.gamingAutoDetect
+              : true,
+          gamingAutoDetectDefaultMigrated: parsed.gamingAutoDetectDefaultMigrated === true,
           hudEnabled: typeof parsed.hudEnabled === 'boolean' ? parsed.hudEnabled : false,
           overlayFPS: typeof parsed.overlayFPS === 'boolean' ? parsed.overlayFPS : true,
           overlayCPU: typeof parsed.overlayCPU === 'boolean' ? parsed.overlayCPU : true,
@@ -205,6 +211,7 @@ export function savePreferences(prefs: Partial<UserPreferences>): UserPreference
     const updated: UserPreferences = {
       ...current,
       ...prefs,
+      gamingAutoDetectDefaultMigrated: true,
       version: 1,
       firstName: prefs.firstName !== undefined ? String(prefs.firstName).trim().substring(0, 64) : current.firstName,
       lastName: prefs.lastName !== undefined ? String(prefs.lastName).trim().substring(0, 64) : current.lastName,

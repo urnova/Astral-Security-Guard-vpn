@@ -75,7 +75,9 @@ export default function App() {
       setGaming(false); setCurrentGame(null);
     });
     const cleanupUpdate = api.on('updater:state-changed', (s: any) => {
-      if (s?.status === 'available' && s.updateInfo) setUpdateInfo(s.updateInfo);
+      if ((s?.status === 'available' || (s?.status === 'downloaded' && !s?.isDeferred)) && s.updateInfo) {
+        setUpdateInfo(s.updateInfo);
+      }
     });
     const cleanupProfile = api.on('profile:updated', () => refreshProfile());
 
