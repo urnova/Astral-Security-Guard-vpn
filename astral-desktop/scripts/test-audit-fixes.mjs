@@ -880,6 +880,65 @@ await runTest('33. v1.0.8 fix: manual Boost vs autoDetect separation and suppres
   assert.ok(preloadSrc.includes("ipcRenderer.invoke('gaming:get-auto-detect')") && preloadSrc.includes("ipcRenderer.invoke('gaming:set-auto-detect'"), 'preload/index.ts must expose getAutoDetect/setAutoDetect');
 });
 
+await runTest('34. v1.0.9 fixes: wscript splash updater with autoInstallOnAppQuit=false + Cyberpunk/7za false-positive rejection', async () => {
+  const updSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/updater.ts'), 'utf8');
+  assert.ok(updSrc.includes('autoUpdater.autoInstallOnAppQuit = false'), 'updater.ts must disable autoInstallOnAppQuit so electron-updater does not hijack restart');
+  assert.ok(updSrc.includes('wscript.exe') && updSrc.includes('\\uFEFF') && updSrc.includes('VANGUARD_UPDATER_VBS'), 'updater.ts must launch UTF-8 BOM splash script via wscript.exe');
+
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  assert.ok(gamingSrc.includes('NON_GAME_STEAM_APPIDS') && gamingSrc.includes('NON_GAME_SUBDIRS') && gamingSrc.includes("'7za'"), 'gaming.ts must filter non-game Steam apps, utility subdirs, and 7za');
+
+  // Vérification fonctionnelle réelle contre un faux dossier Cyberpunk 2077 contenant CrashReporter/7za.exe
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vanguard-cp2077-'));
+  try {
+    const fakeGameDir = path.join(tmpDir, 'Cyberpunk 2077');
+    const crDir = path.join(fakeGameDir, 'bin', 'x64', 'CrashReporter');
+    const binDir = path.join(fakeGameDir, 'bin', 'x64');
+    fs.mkdirSync(crDir, { recursive: true });
+    fs.writeFileSync(path.join(crDir, '7za.exe'), Buffer.alloc(64 * 1024));
+    fs.writeFileSync(path.join(binDir, 'Cyberpunk2077.exe'), Buffer.alloc(400 * 1024));
+
+    const ts = (await import('typescript')).default;
+    const CRITICAL_SYSTEM_PROCESSES = new Set(['csrss', 'dwm', 'lsass', 'svchost', 'system', 'wininit', 'winlogon']);
+    const startIdx = gamingSrc.indexOf('const HELPER_EXE_BLACKLIST = [');
+    const endIdx = gamingSrc.indexOf('const localArtworkCache =');
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'Must locate matcher section in gaming.ts');
+    const snippetTs = gamingSrc
+      .slice(startIdx, endIdx)
+      .replace(/^\s*export\s+/gm, '') + '\nmodule.exports = { collectGameExeAliases, matchRunningProcessesToLibrary };';
+    const jsCode = ts.transpileModule(snippetTs, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+    const mod = { exports: {} };
+    const cleanGameTitleStub = (t) => String(t || '').trim();
+    new Function('module', 'exports', 'fs', 'path', 'EXCLUDED_PROCESSES', 'CRITICAL_SYSTEM_PROCESSES', 'cleanGameTitle', jsCode)(
+      mod,
+      mod.exports,
+      fs,
+      path,
+      new Set(['steam', 'explorer']),
+      CRITICAL_SYSTEM_PROCESSES,
+      cleanGameTitleStub
+    );
+    const { collectGameExeAliases, matchRunningProcessesToLibrary } = mod.exports;
+
+    const aliases = collectGameExeAliases(fakeGameDir, path.join(binDir, 'Cyberpunk2077.exe'));
+    assert.ok(!aliases.includes('7za'), `collectGameExeAliases must never include 7za (got: ${aliases.join(',')})`);
+
+    const fakeLib = [{ name: 'Cyberpunk 2077', launcher: 'Steam', path: fakeGameDir, exePath: path.join(binDir, 'Cyberpunk2077.exe'), exeName: 'Cyberpunk2077.exe', exeAliases: aliases }];
+    const falseMatch = matchRunningProcessesToLibrary([
+      { pid: 9991, name: '7za', path: path.join(tmpDir, 'AppBuilder', '7za.exe') },
+      { pid: 9992, name: 'CrashReporter', path: path.join(crDir, 'CrashReporter.exe') },
+    ], fakeLib);
+    assert.strictEqual(falseMatch.length, 0, 'External 7za.exe or CrashReporter must NOT match Cyberpunk 2077');
+
+    const realMatch = matchRunningProcessesToLibrary([
+      { pid: 9993, name: 'Cyberpunk2077', path: path.join(binDir, 'Cyberpunk2077.exe') },
+    ], fakeLib);
+    assert.strictEqual(realMatch.length, 1, 'Actual Cyberpunk2077.exe must match properly');
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

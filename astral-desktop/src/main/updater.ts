@@ -180,21 +180,37 @@ export function spawnStreamlabsUpdateSplash(installerPath: string, targetVersion
 
   try {
     const scriptPath = path.join(os.tmpdir(), 'vanguard_update_splash.ps1');
+    const vbsPath = path.join(os.tmpdir(), 'vanguard_update_splash.vbs');
+    const logPath = path.join(os.tmpdir(), 'vanguard_update_splash.log');
+
     const psScript = `
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
+$ErrorActionPreference = 'Continue'
+$logFile = $env:VANGUARD_UPDATER_LOG
+function Write-Log([string]$msg) {
+  if (-not $logFile) { return }
+  try { "$(Get-Date -Format 's') | $msg" | Out-File -FilePath $logFile -Append -Encoding utf8 } catch {}
+}
 
 $installer = $env:VANGUARD_UPDATER_INSTALLER
 $version = $env:VANGUARD_UPDATER_VERSION
 $appExe = $env:VANGUARD_UPDATER_EXE
+$vbsFile = $env:VANGUARD_UPDATER_VBS
 
-if (-not $installer -or -not (Test-Path -LiteralPath $installer)) { exit 1 }
+Write-Log "Splash started | installer=$installer | version=$version | appExe=$appExe"
+
+if (-not $installer -or -not (Test-Path -LiteralPath $installer)) {
+  Write-Log 'Installer missing, exiting.'
+  exit 1
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
 
 $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = 'None'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(420, 168)
+$form.Size = New-Object System.Drawing.Size(430, 174)
 $form.BackColor = [System.Drawing.Color]::FromArgb(11, 16, 27)
 $form.TopMost = $true
 $form.ShowInTaskbar = $true
@@ -211,7 +227,7 @@ $titleLbl.Text = if ($version) { "Vanguard Core · Mise à jour v$version" } els
 $titleLbl.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $titleLbl.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
 $titleLbl.Location = New-Object System.Drawing.Point(24, 24)
-$titleLbl.Size = New-Object System.Drawing.Size(372, 26)
+$titleLbl.Size = New-Object System.Drawing.Size(382, 26)
 $panel.Controls.Add($titleLbl)
 
 $statusLbl = New-Object System.Windows.Forms.Label
@@ -219,12 +235,12 @@ $statusLbl.Text = 'Fermeture propre de l''application…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
 $statusLbl.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
 $statusLbl.Location = New-Object System.Drawing.Point(24, 58)
-$statusLbl.Size = New-Object System.Drawing.Size(372, 22)
+$statusLbl.Size = New-Object System.Drawing.Size(382, 22)
 $panel.Controls.Add($statusLbl)
 
 $bar = New-Object System.Windows.Forms.ProgressBar
-$bar.Location = New-Object System.Drawing.Point(24, 96)
-$bar.Size = New-Object System.Drawing.Size(372, 16)
+$bar.Location = New-Object System.Drawing.Point(24, 98)
+$bar.Size = New-Object System.Drawing.Size(382, 16)
 $bar.Style = 'Marquee'
 $bar.MarqueeAnimationSpeed = 28
 $panel.Controls.Add($bar)
@@ -233,15 +249,17 @@ $hintLbl = New-Object System.Windows.Forms.Label
 $hintLbl.Text = 'Ne fermez pas cette fenêtre, Vanguard Core redémarrera automatiquement.'
 $hintLbl.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
 $hintLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8)
-$hintLbl.Location = New-Object System.Drawing.Point(24, 124)
-$hintLbl.Size = New-Object System.Drawing.Size(372, 20)
+$hintLbl.Location = New-Object System.Drawing.Point(24, 128)
+$hintLbl.Size = New-Object System.Drawing.Size(382, 20)
 $panel.Controls.Add($hintLbl)
 
 $form.Show()
+$form.Activate()
 [System.Windows.Forms.Application]::DoEvents()
+Write-Log "Form shown visible=$($form.Visible)"
 
-# 1. Attendre que Vanguard Core.exe libère complètement ses fichiers (max 15s)
-for ($i = 0; $i -lt 75; $i++) {
+# 1. Attendre que Vanguard Core.exe libère complètement ses fichiers (max 20s)
+for ($i = 0; $i -lt 100; $i++) {
   $running = Get-Process -Name 'Vanguard Core' -ErrorAction SilentlyContinue
   if (-not $running) { break }
   Start-Sleep -Milliseconds 200
@@ -252,49 +270,64 @@ for ($i = 0; $i -lt 75; $i++) {
 $statusLbl.Text = 'Installation de la mise à jour en cours…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(96, 165, 250)
 [System.Windows.Forms.Application]::DoEvents()
+Write-Log 'Launching installer /S'
 
 $proc = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru
 while (-not $proc.HasExited) {
   Start-Sleep -Milliseconds 120
   [System.Windows.Forms.Application]::DoEvents()
 }
+Write-Log "Installer exited code=$($proc.ExitCode)"
 
 if ($proc.ExitCode -ne 0) {
-  # Repli sécurisé : ouvrir l'installateur standard si /S a été refusé
   $statusLbl.Text = 'Ouverture de l''assistant d''installation…'
   [System.Windows.Forms.Application]::DoEvents()
   Start-Process -FilePath $installer
-  Start-Sleep -Milliseconds 700
+  Start-Sleep -Milliseconds 800
   $form.Close()
   exit 0
 }
 
 # 3. Relancer Vanguard Core mis à jour automatiquement
-$statusLbl.Text = 'Mise à jour installée — Redémarrage…'
+$statusLbl.Text = 'Mise à jour installée — Redémarrage de Vanguard Core…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
 [System.Windows.Forms.Application]::DoEvents()
 
-if ($appExe -and (Test-Path -LiteralPath $appExe)) {
-  Start-Process -FilePath $appExe
+$candidates = @($appExe, (Join-Path $env:LOCALAPPDATA 'Programs\\Vanguard Core\\Vanguard Core.exe'), (Join-Path $env:ProgramFiles 'Vanguard Core\\Vanguard Core.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+$targetExe = $candidates | Select-Object -First 1
+if ($targetExe) {
+  Write-Log "Relaunching $targetExe"
+  Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)
+} else {
+  Write-Log 'WARNING: No Vanguard Core.exe found to relaunch'
 }
+
 Start-Sleep -Milliseconds 900
 $form.Close()
+if ($vbsFile) { Remove-Item -LiteralPath $vbsFile -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+Write-Log 'Splash completed cleanly'
 `;
 
-    fs.writeFileSync(scriptPath, psScript, 'utf8');
+    // UTF-8 BOM obligatoire pour PowerShell 5.1 avec accents français + WScript.Shell pour survivre au exit() du parent
+    fs.writeFileSync(scriptPath, '\uFEFF' + psScript, 'utf8');
+    const escapedPs = scriptPath.replace(/"/g, '""');
+    const vbsContent = `CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File ""${escapedPs}""", 0, False\r\n`;
+    fs.writeFileSync(vbsPath, vbsContent, 'utf8');
+
     const child = cp.spawn(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-STA', '-File', scriptPath],
+      'wscript.exe',
+      [vbsPath],
       {
         detached: true,
         stdio: 'ignore',
-        windowsHide: true,
         env: {
           ...process.env,
           VANGUARD_UPDATER_INSTALLER: installerPath,
           VANGUARD_UPDATER_VERSION: targetVersion,
           VANGUARD_UPDATER_EXE: appExePath,
+          VANGUARD_UPDATER_LOG: logPath,
+          VANGUARD_UPDATER_VBS: vbsPath,
         },
       }
     );
@@ -355,6 +388,8 @@ export async function quitAndInstallUpdate(isSilent = false, isForceRunAfter = t
     fs.existsSync(resolvedInstaller) &&
     spawnStreamlabsUpdateSplash(resolvedInstaller, targetVersion, app.getPath('exe'))
   ) {
+    // Empêcher electron-updater de lancer un 2e Setup.exe --updated /S (isForceRunAfter:false) lors de app.exit(0)
+    try { autoUpdater.autoInstallOnAppQuit = false; } catch {}
     logger.info(`[AutoUpdater] Streamlabs-style silent update splash spawned for v${targetVersion || 'latest'}`);
     const exitTimer = setTimeout(() => {
       logger.info('[AutoUpdater] Exiting main process cleanly for silent Streamlabs updater handoff');
@@ -509,7 +544,7 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
   const prefs = loadPreferences();
   const autoUpdateActive = prefs.autoUpdateEnabled ?? true;
   autoUpdater.autoDownload = autoUpdateActive;
-  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.autoInstallOnAppQuit = false;
 
   // Stable channel by default on >=1.0.0 stable builds; preview channel enabled on 0.x or if explicitly toggled
   const isStableRelease = !updaterState.currentVersion.includes('-') && !updaterState.currentVersion.startsWith('0.');

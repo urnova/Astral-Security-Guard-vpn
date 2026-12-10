@@ -91,20 +91,48 @@ const HELPER_EXE_BLACKLIST = [
   'dxsetup', 'easyanticheat', 'battleye', 'beclient', 'vanguard', 'socialclub',
   'redist', 'dotnet', 'updater', 'launcher_helper', 'webview', 'cefprocess',
   'gamelaunchhelper', 'createdump', 'bootstrap',
+  // Utilitaires génériques / archives / CrashReporters (ex: 7za.exe dans Cyberpunk 2077\bin\x64\CrashReporter)
+  '7z', '7za', 'errorreporter', 'reporter', 'installer', 'setup', 'prereq',
+  'crashpad', 'crashreport', 'eosbootstrapper', 'cefclient', 'cefsimple', 'cef',
+  'vrwebhelper', 'apputil', 'diagnostics', 'cleanup', 'webhelper', 'service',
+  'agent', 'daemon', 'powershell', 'cmd', 'node', 'python', 'ffmpeg', 'sqlite',
+  'git', 'curl', 'patcher', 'overlay', 'redprelauncher',
 ];
 
-const SECONDARY_LAUNCHER_EXES = ['bootstrapper', 'launcher', 'gamelaunchhelper', '_eac', '_be'];
+const NON_GAME_SUBDIRS = new Set([
+  'redist', '_commonredist', 'directx', 'logs', 'cache', 'localization', 'movies',
+  'paks', 'plugins', 'thirdparty', 'saved', 'intermediate', 'crashreporter',
+  'crashhandler', 'crashreport', 'errorreporter', 'tools', 'support', 'installer',
+  'installers', 'prerequisites', 'prereq', 'utility', 'utilities', 'vrwebhelper', 'overlay',
+]);
+
+const NON_GAME_STEAM_APPIDS = new Set([
+  '228980', // Steamworks Common Redistributables
+  '250820', // SteamVR
+  '431960', // Wallpaper Engine
+  '1070560', '1391110', '1493710', '1826330', '2180100', // Steam Linux Runtime / Proton
+]);
+
+const SECONDARY_LAUNCHER_EXES = ['bootstrapper', 'launcher', 'gamelaunchhelper', '_eac', '_be', 'prelauncher'];
 
 export function collectGameExeAliases(gameDir: string, primaryExe?: string | null): string[] {
   const aliases = new Set<string>();
-  const addExe = (fp?: string | null) => {
+  const primaryBase = primaryExe ? path.basename(primaryExe, '.exe').toLowerCase().trim() : '';
+  const addExe = (fp?: string | null, isPrimary = false) => {
     if (!fp) return;
     const base = path.basename(fp, '.exe').toLowerCase().trim();
-    if (!base || base.length < 3) return;
+    if (!base) return;
     if (HELPER_EXE_BLACKLIST.some((bad) => base.includes(bad))) return;
+    if (!isPrimary) {
+      // Éviter tout exécutable générique court ou petit utilitaire (wrapper, CLI < 350 Ko) hors binaire principal
+      if (base.length < 4 && base !== primaryBase) return;
+      try {
+        if (fs.existsSync(fp) && fs.statSync(fp).size < 350 * 1024 && !base.includes('shipping')) return;
+      } catch {}
+    }
     aliases.add(base);
   };
-  addExe(primaryExe);
+  addExe(primaryExe, true);
   if (!gameDir || !fs.existsSync(gameDir)) return Array.from(aliases);
   const scan = (dir: string, depth: number) => {
     if (depth > 3 || aliases.size >= 16) return;
@@ -113,11 +141,11 @@ export function collectGameExeAliases(gameDir: string, primaryExe?: string | nul
         const full = path.join(dir, ent.name);
         const low = ent.name.toLowerCase();
         if (ent.isFile() && low.endsWith('.exe')) {
-          addExe(full);
+          addExe(full, primaryBase !== '' && path.basename(low, '.exe') === primaryBase);
         } else if (
           ent.isDirectory() &&
           depth < 3 &&
-          !['redist', '_commonredist', 'directx', 'logs', 'cache', 'localization', 'movies', 'paks', 'plugins', 'thirdparty', 'saved', 'intermediate'].includes(low) &&
+          !NON_GAME_SUBDIRS.has(low) &&
           !(depth >= 1 && low === 'content')
         ) {
           scan(full, depth + 1);
@@ -161,7 +189,7 @@ export function findBestGameExe(gameDir: string, gameName: string, hintExe?: str
           } else if (
             ent.isDirectory() &&
             depth < 3 &&
-            !['redist', '_commonredist', 'directx', 'logs', 'cache', 'localization', 'movies', 'paks', 'plugins', 'thirdparty', 'saved', 'intermediate'].includes(low) &&
+            !NON_GAME_SUBDIRS.has(low) &&
             !(depth >= 1 && low === 'content')
           ) {
             scanDir(full, depth + 1);
@@ -224,16 +252,37 @@ export function matchRunningProcessesToLibrary(
       const procPathLow = proc.path ? path.resolve(proc.path).toLowerCase() : '';
       if (!procNameLow || EXCLUDED_PROCESSES.has(procNameLow) || CRITICAL_SYSTEM_PROCESSES.has(procNameLow)) continue;
       if (HELPER_EXE_BLACKLIST.some((b) => procNameLow.includes(b))) continue;
+      // Exclure tout processus provenant d'un dossier d'outils/crash/téléchargements/temp s'il ne correspond pas au binaire exact
+      const inUtilityPath = procPathLow
+        ? ['\\crashreporter\\', '\\crashhandler\\', '\\_commonredist\\', '\\redist\\', '\\downloads\\', '\\appdata\\local\\temp\\', '\\windows\\']
+            .some((seg) => procPathLow.includes(seg))
+        : false;
 
       const byExactExePath = Boolean(procPathLow && gameExeLow && procPathLow === gameExeLow);
-      const byExactExeName = Boolean(gameExeBase && gameExeBase.length >= 3 && procNameLow === gameExeBase);
+      if (inUtilityPath && !byExactExePath) continue;
+
       const byInstallDir = Boolean(
         procPathLow &&
         gamePathLow &&
         gamePathLow.length >= 6 &&
         (procPathLow === gamePathLow || procPathLow.startsWith(gamePathLow + path.sep))
       );
-      const byAlias = aliases.includes(procNameLow);
+
+      // Sécurité anti-faux-positifs (ex: 7za.exe d'un mod ou compilateur ne doit jamais matcher un jeu) :
+      // Lorsque procPathLow et gamePathLow sont connus, exiger que le processus réside dans le dossier du jeu
+      // (ou corresponde à gameExeLow exact). Ne retomber sur le nom seul que si proc.path est masqué par un anti-cheat.
+      const pathVerifiedOrHidden = !procPathLow || !gamePathLow || byInstallDir || byExactExePath;
+      const byExactExeName = Boolean(
+        pathVerifiedOrHidden &&
+        gameExeBase &&
+        gameExeBase.length >= 4 &&
+        procNameLow === gameExeBase &&
+        !HELPER_EXE_BLACKLIST.some((b) => gameExeBase.includes(b))
+      );
+      const byAlias = Boolean(
+        (byInstallDir || (!procPathLow && procNameLow.length >= 5)) &&
+        aliases.includes(procNameLow)
+      );
 
       if (byExactExePath || byExactExeName || byInstallDir || byAlias) {
         let rank = byExactExePath ? 100 : byExactExeName ? 80 : byInstallDir ? 50 : 30;
@@ -1664,8 +1713,10 @@ export function setupGamingIPC(
             const appIdMatch = content.match(/"appid"\s+"(\d+)"/);
             const nameMatch = content.match(/"name"\s+"([^"]+)"/);
             const installDirMatch = content.match(/"installdir"\s+"([^"]+)"/);
-            if (appIdMatch && nameMatch && appIdMatch[1] !== '228980') {
+            if (appIdMatch && nameMatch && !NON_GAME_STEAM_APPIDS.has(appIdMatch[1])) {
               const appId = appIdMatch[1];
+              const gameTitle = nameMatch[1];
+              if (/redistributable|dedicated server|soundtrack|wallpaper engine|\bsteamvr\b|dev kit|\bsdk\b/i.test(gameTitle)) continue;
               const gamePath = installDirMatch ? path.join(sf, 'common', installDirMatch[1]) : sf;
               if (fs.existsSync(gamePath) && fs.readdirSync(gamePath).length > 0) {
                 addCandidateGame({
