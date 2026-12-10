@@ -25,6 +25,8 @@ let currentGameIdentity: ProcessIdentity | null = null;
 let currentGameName: string | null = null;
 let currentGamePID: number | null = null;
 let gamingModeActive = false;
+let boostOrigin: 'none' | 'manual' | 'auto' = 'none';
+const suppressedAutoGameNames = new Set<string>();
 let sessionStartTime = 0;
 let sessionPings: number[] = [];
 // gamingSessionState declared at module top
@@ -886,38 +888,47 @@ export function setupGamingIPC(
     logger.info(`Mode Gaming manuel : ${gamingModeActive ? 'ACTIVÉ' : 'DÉSACTIVÉ'}`);
 
     if (gamingModeActive) {
+      boostOrigin = 'manual';
+      suppressedAutoGameNames.clear();
       sessionStartTime = Date.now();
       sessionPings = [];
 
-      if (!currentGamePID || !currentGameName) {
+      let targetPid = currentGamePID;
+      let targetName = currentGameName;
+      if (!targetPid || !targetName) {
         try {
           if (cachedLibraryGames.length === 0) await scanLibraries();
           const procs = await queryRunningProcessesForGames();
           const running = matchRunningProcessesToLibrary(procs, cachedLibraryGames);
           if (running.length > 0) {
-            currentGamePID = running[0].pid;
-            currentGameName = running[0].gameName;
-            currentGameIdentity = { pid: running[0].pid, name: running[0].processName, startTime: running[0].startTime };
+            targetPid = running[0].pid;
+            targetName = running[0].gameName;
+            currentGamePID = targetPid;
+            currentGameName = targetName;
+            // En mode manuel sans autoDetect, ne pas confier l'arrêt du Boost au tracker automatique
+            currentGameIdentity = autoDetectEnabled
+              ? { pid: running[0].pid, name: running[0].processName, startTime: running[0].startTime }
+              : null;
             gamingSessionState = 'active';
           }
         } catch {}
       }
 
-      if (currentGamePID && currentGameName) {
+      if (targetPid && targetName) {
         try {
-          const prof = gameProfiles[currentGameName];
-          await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName, {
+          const prof = gameProfiles[targetName];
+          await gamingManager.enableGamingOptimizations(targetPid, targetName, {
             priority: prof?.priority,
             applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
           });
-          const extras = (await sharedSessionControllers.applyExtras?.(currentGameName)) || [];
+          const extras = (await sharedSessionControllers.applyExtras?.(targetName)) || [];
           notificationManager.emit({
             category: 'system',
             severity: 'info',
             tone: 'success',
             title: 'Boost instantané activé',
-            message: `${currentGameName} priorisé${extras.length ? ` (${extras.join(', ')})` : ' (CPU + mode performances)'}.`,
-            dedupKey: `boost-manual-on-${currentGamePID}`,
+            message: `${targetName} priorisé${extras.length ? ` (${extras.join(', ')})` : ' (CPU + mode performances)'}.`,
+            dedupKey: `boost-manual-on-${targetPid}`,
             actionTarget: { tab: 'gaming' },
           });
         } catch (e: any) {
@@ -932,12 +943,27 @@ export function setupGamingIPC(
           title: 'Boost instantané activé',
           message: extras.length > 0
             ? `Mode boost armé (${extras.join(', ')}).`
-            : 'Mode boost armé — priorité automatique dès qu’un jeu démarre.',
+            : autoDetectEnabled
+            ? 'Mode boost armé — priorité automatique dès qu’un jeu démarre.'
+            : 'Mode boost manuel activé.',
           dedupKey: 'boost-manual-on',
           actionTarget: { tab: 'gaming' },
         });
       }
     } else {
+      if (currentGameName) {
+        suppressedAutoGameNames.add(currentGameName.toLowerCase());
+      }
+      for (const name of lastRunningGameNames) {
+        suppressedAutoGameNames.add(name.toLowerCase());
+      }
+      boostOrigin = 'none';
+      currentGameIdentity = null;
+      currentGamePID = null;
+      currentGameName = null;
+      gamingSessionState = 'none';
+      missedTargetPolls = 0;
+
       await sharedSessionControllers.restoreExtras?.();
       await gamingManager.restorePreviousState();
       sendSessionSummary(win);
@@ -955,7 +981,7 @@ export function setupGamingIPC(
     win.webContents.send('gaming-event', {
       type: 'mode-changed',
       active: gamingModeActive,
-      game: currentGameName || 'Manuel',
+      game: currentGameName,
     });
 
     return { success: true, active: gamingModeActive };
@@ -980,15 +1006,26 @@ export function setupGamingIPC(
   });
 
   // ── Enable/Disable Auto-Detection ─────────────────────────────────────────
-  ipcMain.handle('gaming:set-auto-detect', (_, enabled: boolean) => {
+  ipcMain.handle('gaming:set-auto-detect', (_, rawEnabled: boolean) => {
+    const enabled = Boolean(rawEnabled);
     autoDetectEnabled = enabled;
     gamingSettings.autoDetect = enabled;
+    if (!enabled) {
+      // Couper immédiatement toute surveillance automatique sans perturber un Boost manuel en cours
+      currentGameIdentity = null;
+      missedTargetPolls = 0;
+      if (boostOrigin === 'auto') {
+        boostOrigin = gamingModeActive ? 'manual' : 'none';
+      }
+    } else {
+      suppressedAutoGameNames.clear();
+    }
     try { savePreferences({ gamingAutoDetect: enabled }); } catch {}
     logger.info(`Détection automatique de jeux : ${enabled ? 'ACTIVÉE' : 'DÉSACTIVÉE'}`);
     return { success: true, autoDetectEnabled };
   });
 
-  ipcMain.handle('gaming:get-auto-detect', () => ({ autoDetectEnabled }));
+  ipcMain.handle('gaming:get-auto-detect', () => ({ autoDetectEnabled, enabled: autoDetectEnabled }));
 
   // Confirm Detection Proposal — user must call this explicitly after 'detection-proposal' event
   // Replaces the former silent auto-activation on any fullscreen window.
@@ -2048,38 +2085,47 @@ export function setupGamingIPC(
 
   ipcMain.handle('gaming:set-mode', async (_evt, payload: { enabled: boolean; profile?: string }) => {
     const { enabled, profile } = payload;
-    gamingModeActive = enabled;
-    logger.info(`[Gaming] Mode set via UI: ${enabled ? 'ON' : 'OFF'}, profile=${profile || 'none'}`);
-    if (enabled) {
+    gamingModeActive = Boolean(enabled);
+    logger.info(`[Gaming] Mode set via UI: ${gamingModeActive ? 'ON' : 'OFF'}, profile=${profile || 'none'}`);
+    if (gamingModeActive) {
+      boostOrigin = 'manual';
+      suppressedAutoGameNames.clear();
       sessionStartTime = Date.now();
-      if (!currentGamePID || !currentGameName) {
+      let targetPid = currentGamePID;
+      let targetName = currentGameName;
+      if (!targetPid || !targetName) {
         try {
           if (cachedLibraryGames.length === 0) await scanLibraries();
           const procs = await queryRunningProcessesForGames();
           const running = matchRunningProcessesToLibrary(procs, cachedLibraryGames);
           if (running.length > 0) {
-            currentGamePID = running[0].pid;
-            currentGameName = running[0].gameName;
-            currentGameIdentity = { pid: running[0].pid, name: running[0].processName, startTime: running[0].startTime };
+            targetPid = running[0].pid;
+            targetName = running[0].gameName;
+            currentGamePID = targetPid;
+            currentGameName = targetName;
+            // En contrôle manuel pur (!autoDetectEnabled), ne jamais laisser le watchdog auto couper le Boost
+            currentGameIdentity = autoDetectEnabled
+              ? { pid: running[0].pid, name: running[0].processName, startTime: running[0].startTime }
+              : null;
             gamingSessionState = 'active';
           }
         } catch {}
       }
-      if (currentGamePID && currentGameName) {
+      if (targetPid && targetName) {
         try {
-          const prof = gameProfiles[currentGameName];
-          await gamingManager.enableGamingOptimizations(currentGamePID, currentGameName, {
+          const prof = gameProfiles[targetName];
+          await gamingManager.enableGamingOptimizations(targetPid, targetName, {
             priority: prof?.priority,
             applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
           });
-          const extras = await applySessionBoostExtras(currentGameName);
+          const extras = await applySessionBoostExtras(targetName);
           notificationManager.emit({
             category: 'system',
             severity: 'info',
             tone: 'success',
             title: 'Boost instantané activé',
-            message: `${currentGameName} priorisé${extras.length ? ` (${extras.join(', ')})` : ' (CPU + mode performances)'}.`,
-            dedupKey: `boost-ui-on-${currentGamePID}`,
+            message: `${targetName} priorisé${extras.length ? ` (${extras.join(', ')})` : ' (CPU + mode performances)'}.`,
+            dedupKey: `boost-ui-on-${targetPid}`,
             actionTarget: { tab: 'gaming' },
           });
         } catch (e: any) {
@@ -2094,12 +2140,27 @@ export function setupGamingIPC(
           title: 'Boost instantané activé',
           message: extras.length > 0
             ? `Mode boost armé (${extras.join(', ')}).`
-            : 'Mode boost actif — votre prochain jeu lancé sera optimisé automatiquement.',
+            : autoDetectEnabled
+            ? 'Mode boost actif — votre prochain jeu lancé sera optimisé automatiquement.'
+            : 'Mode boost manuel activé.',
           dedupKey: 'boost-ui-on',
           actionTarget: { tab: 'gaming' },
         });
       }
     } else {
+      if (currentGameName) {
+        suppressedAutoGameNames.add(currentGameName.toLowerCase());
+      }
+      for (const name of lastRunningGameNames) {
+        suppressedAutoGameNames.add(name.toLowerCase());
+      }
+      boostOrigin = 'none';
+      currentGameIdentity = null;
+      currentGamePID = null;
+      currentGameName = null;
+      gamingSessionState = 'none';
+      missedTargetPolls = 0;
+
       await restoreSessionBoostExtras();
       const restoreRes = await gamingManager.restorePreviousState();
       sessionStartTime = 0;
@@ -2115,6 +2176,13 @@ export function setupGamingIPC(
         logger.info('[Gaming] Paramètres système restaurés après désactivation.');
       }
     }
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('gaming-event', {
+        type: 'mode-changed',
+        active: gamingModeActive,
+        game: currentGameName,
+      });
+    }
     return { success: true, active: gamingModeActive, currentGame: currentGameName };
   });
 
@@ -2123,8 +2191,18 @@ export function setupGamingIPC(
     if (key in gamingSettings) {
       (gamingSettings as any)[key] = value;
       if (key === 'autoDetect') {
-        autoDetectEnabled = Boolean(value);
-        try { savePreferences({ gamingAutoDetect: Boolean(value) }); } catch {}
+        const enabled = Boolean(value);
+        autoDetectEnabled = enabled;
+        if (!enabled) {
+          currentGameIdentity = null;
+          missedTargetPolls = 0;
+          if (boostOrigin === 'auto') {
+            boostOrigin = gamingModeActive ? 'manual' : 'none';
+          }
+        } else {
+          suppressedAutoGameNames.clear();
+        }
+        try { savePreferences({ gamingAutoDetect: enabled }); } catch {}
       } else if (key === 'autoSuspendBrowsers') {
         try { savePreferences({ gamingAutoSuspendBrowsers: Boolean(value) }); } catch {}
       } else if (key === 'autoHudOnGame') {
@@ -2146,6 +2224,15 @@ export function setupGamingIPC(
     gamingSettings.autoSuspendBrowsers = flag;
     gamingSettings.autoHudOnGame = flag;
     gamingSettings.autoFreeRam = flag;
+    if (!flag) {
+      currentGameIdentity = null;
+      missedTargetPolls = 0;
+      if (boostOrigin === 'auto') {
+        boostOrigin = gamingModeActive ? 'manual' : 'none';
+      }
+    } else {
+      suppressedAutoGameNames.clear();
+    }
     try {
       savePreferences({
         gamingAutoDetect: flag,
@@ -2446,6 +2533,20 @@ export function startGameDetection(
         }
       }
 
+      // Libérer les jeux marqués "arrêtés manuellement" uniquement lorsqu'ils ne tournent plus du tout
+      const activeLowerSet = new Set(nextNames.map((n) => n.toLowerCase()));
+      for (const suppressed of Array.from(suppressedAutoGameNames)) {
+        if (!activeLowerSet.has(suppressed)) {
+          suppressedAutoGameNames.delete(suppressed);
+        }
+      }
+
+      // Règle absolue : si la détection automatique est DÉSACTIVÉE ou si le Boost a été activé manuellement,
+      // ne JAMAIS activer ou désactiver automatiquement le Boost de session.
+      if (!autoDetectEnabled || boostOrigin === 'manual') {
+        return;
+      }
+
       // Même jeu encore actif sous un autre processus / PID (ex: Bootstrapper -> FortniteClient-Win64-Shipping) ou PID toujours vivant
       const sameGameMatch = currentGameName
         ? runningMatches.find((m) => m.gameName.toLowerCase() === currentGameName!.toLowerCase())
@@ -2468,8 +2569,8 @@ export function startGameDetection(
         if (missedTargetPolls < 3) return;
       }
 
-      // 1. Si un jeu boosté est confirmé fermé -> restauration automatique + notification
-      if (currentGameIdentity !== null && !targetAliveNow && missedTargetPolls >= 3) {
+      // 1. Si un jeu boosté automatiquement est confirmé fermé -> restauration automatique + notification
+      if (currentGameIdentity !== null && boostOrigin === 'auto' && !targetAliveNow && missedTargetPolls >= 3) {
         missedTargetPolls = 0;
         const closedName = currentGameName || currentGameIdentity.name;
         logger.info(`[Gaming] Jeu fermé (${closedName}, PID ${currentGameIdentity.pid}) -> restauration automatique.`);
@@ -2489,6 +2590,7 @@ export function startGameDetection(
         currentGameName = null;
         currentGamePID = null;
         gamingModeActive = false;
+        boostOrigin = 'none';
         gamingSessionState = 'none';
         sessionStartTime = 0;
         if (win && !win.isDestroyed()) {
@@ -2498,10 +2600,11 @@ export function startGameDetection(
         return;
       }
 
-      // 2. Si autoDetect est actif et qu'aucun jeu n'est encore suivi, booster le jeu de la bibliothèque lancé !
-      if (autoDetectEnabled && currentGameIdentity === null && runningMatches.length > 0) {
+      // 2. Si autoDetect est actif et qu'aucun jeu n'est encore suivi (et non stoppé manuellement), booster le jeu lancé !
+      const eligibleMatch = runningMatches.find((m) => !suppressedAutoGameNames.has(m.gameName.toLowerCase()));
+      if (autoDetectEnabled && currentGameIdentity === null && !gamingModeActive && eligibleMatch) {
         missedTargetPolls = 0;
-        const launched = runningMatches[0];
+        const launched = eligibleMatch;
         const savedProfile = gameProfiles[launched.gameName];
         currentGameIdentity = {
           pid: launched.pid,
@@ -2511,6 +2614,7 @@ export function startGameDetection(
         currentGamePID = launched.pid;
         currentGameName = launched.gameName;
         gamingModeActive = true;
+        boostOrigin = 'auto';
         gamingSessionState = 'active';
         sessionStartTime = Date.now();
         sessionPings = [];

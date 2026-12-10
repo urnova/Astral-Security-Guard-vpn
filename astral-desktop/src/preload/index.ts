@@ -253,6 +253,8 @@ const api = {
   setIgnoreMouseEvents: (ignore: boolean, options?: any) => ipcRenderer.send('overlay:set-ignore-mouse-events', ignore, options),
   // New gaming settings handlers
   getGamingSettings: () => ipcRenderer.invoke('gaming:get-settings'),
+  getAutoDetect: () => ipcRenderer.invoke('gaming:get-auto-detect'),
+  setAutoDetect: (enabled: boolean) => ipcRenderer.invoke('gaming:set-auto-detect', enabled),
   setGamingMode: (payload: { enabled: boolean; profile?: string }) => ipcRenderer.invoke('gaming:set-mode', payload),
   setGamingSetting: (payload: { key: string; value: boolean | number }) => ipcRenderer.invoke('gaming:set-setting', payload),
   setAllGamingAutomations: (enabled: boolean) => ipcRenderer.invoke('gaming:set-all-automations', enabled),

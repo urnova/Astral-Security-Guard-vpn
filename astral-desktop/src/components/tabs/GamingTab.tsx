@@ -136,8 +136,9 @@ export default function GamingTab({
       .catch(() => {});
     api.getAutoDetect?.()
       .then((res: any) => {
-        if (typeof res?.enabled === 'boolean') {
-          setAutoDetect(res.enabled);
+        const val = typeof res?.autoDetectEnabled === 'boolean' ? res.autoDetectEnabled : res?.enabled;
+        if (typeof val === 'boolean') {
+          setAutoDetect(val);
         }
       })
       .catch(() => {});
@@ -236,6 +237,10 @@ export default function GamingTab({
     }
     try {
       const res: any = await api?.setGamingMode?.({ enabled: next });
+      if (res?.success) {
+        if (typeof res.active === 'boolean') setGamingActive(res.active);
+        setCurrentGame(res.currentGame ?? null);
+      }
       flash(
         next
           ? 'Boost temporaire activé : la priorité système est donnée à votre jeu en cours.'

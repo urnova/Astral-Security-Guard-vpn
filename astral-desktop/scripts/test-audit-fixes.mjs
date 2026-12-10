@@ -864,6 +864,22 @@ await runTest('32. v1.0.7 fixes: anti-flap game loop, network ICMP/DNS/stack tel
   assert.ok(updSrc.includes('spawnStreamlabsUpdateSplash') && updSrc.includes('VANGUARD_UPDATER_INSTALLER') && updSrc.includes("'/S'"), 'updater.ts must support Streamlabs-style silent splash updater');
 });
 
+await runTest('33. v1.0.8 fix: manual Boost vs autoDetect separation and suppression of stopped running games', () => {
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  for (const marker of [
+    "let boostOrigin: 'none' | 'manual' | 'auto'",
+    'suppressedAutoGameNames',
+    'if (!autoDetectEnabled || boostOrigin === \'manual\')',
+    "boostOrigin === 'auto' && !targetAliveNow",
+    '!suppressedAutoGameNames.has(m.gameName.toLowerCase())',
+  ]) {
+    assert.ok(gamingSrc.includes(marker), `gaming.ts missing v1.0.8 auto/manual separation guard: ${marker}`);
+  }
+
+  const preloadSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/preload/index.ts'), 'utf8');
+  assert.ok(preloadSrc.includes("ipcRenderer.invoke('gaming:get-auto-detect')") && preloadSrc.includes("ipcRenderer.invoke('gaming:set-auto-detect'"), 'preload/index.ts must expose getAutoDetect/setAutoDetect');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
