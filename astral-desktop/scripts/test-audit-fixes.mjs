@@ -1033,6 +1033,109 @@ await runTest('37. v1.0.12 fixes: getDownloadedInstallerPath ignores stale 1.0.1
   }
 });
 
+await runTest('38. Astral Employee TOTP Beta gate: verifies /api/connect/employee/verify contract, handles 401/403/404/429 & locks Beta channel', async () => {
+  const os = await import('os');
+  const {
+    verifyAstralEmployeeAccess,
+    getAstralEmployeeSession,
+    clearAstralEmployeeSession,
+    ASTRAL_HUB_VERIFY_URL,
+  } = await import('../src/main/astralEmployeeAuth.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-astral-emp-'));
+  const sessionPath = path.join(tmpDir, 'employee-session.json');
+
+  try {
+    // 1. Input format rejection without network call
+    let called = false;
+    const badCode = await verifyAstralEmployeeAccess({
+      employeeId: 'ASTRAL-OMEGA-0001',
+      code: '1234',
+      customSessionPath: sessionPath,
+      customFetcher: async () => { called = true; throw new Error('Should not be called'); },
+    });
+    assert.strictEqual(badCode.success, false);
+    assert.strictEqual(badCode.errorCode, 'invalid_input');
+    assert.strictEqual(called, false, 'Invalid 6-digit format must not waste a server attempt');
+
+    // 2. HTTP error codes (401, 403, 404, 429)
+    const errorCases = [
+      [401, 'unauthorized'],
+      [403, 'forbidden'],
+      [404, 'not_found'],
+      [429, 'rate_limited'],
+    ];
+    for (const [status, expectedErrCode] of errorCases) {
+      const r = await verifyAstralEmployeeAccess({
+        employeeId: 'ASTRAL-OMEGA-0001',
+        code: '482910',
+        customSessionPath: sessionPath,
+        customFetcher: async () => ({ ok: false, status, json: async () => ({ valid: false }) }),
+      });
+      assert.strictEqual(r.success, false);
+      assert.strictEqual(r.errorCode, expectedErrCode);
+      assert.strictEqual(getAstralEmployeeSession(sessionPath), null, `HTTP ${status} must never persist session`);
+    }
+
+    // 3. Valid 200 OK Astral Hub verification
+    let capturedBody = null;
+    let capturedUrl = '';
+    const okRes = await verifyAstralEmployeeAccess({
+      employeeId: 'astral-omega-0001',
+      code: '482910',
+      customSessionPath: sessionPath,
+      customFetcher: async (url, init) => {
+        capturedUrl = url;
+        capturedBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            valid: true,
+            uid: 'firebase_uid_123',
+            displayName: 'Enzo',
+            email: 'operator@astraltechnologie.fr',
+            grade: 'OMEGA',
+            gradeLevel: 99,
+            employeeId: 'ASTRAL-OMEGA-0001',
+            experimentalEnabled: true,
+            codeMode: 'totp',
+            platform: 'Vanguard Core — Section Bêta',
+            verifiedAt: '2026-12-11T16:00:00.000Z',
+          }),
+        };
+      },
+    });
+    assert.strictEqual(capturedUrl, ASTRAL_HUB_VERIFY_URL);
+    assert.strictEqual(capturedBody.employeeId, 'ASTRAL-OMEGA-0001');
+    assert.strictEqual(capturedBody.code, '482910');
+    assert.strictEqual(capturedBody.minLevel, 2);
+    assert.strictEqual(okRes.success, true);
+    assert.strictEqual(okRes.session?.grade, 'OMEGA');
+
+    // Never stores TOTP code on disk
+    const persistedRaw = fs.readFileSync(sessionPath, 'utf-8');
+    assert.ok(!persistedRaw.includes('482910'), 'Session file must never store 6-digit TOTP code');
+    assert.strictEqual(getAstralEmployeeSession(sessionPath)?.employeeId, 'ASTRAL-OMEGA-0001');
+
+    // Logout clears session cleanly
+    assert.strictEqual(clearAstralEmployeeSession(sessionPath), true);
+    assert.strictEqual(getAstralEmployeeSession(sessionPath), null);
+
+    // 4. UI + gate markers
+    const profileSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/profile.ts'), 'utf8');
+    assert.ok(profileSrc.includes('previewChannel: false'), 'previewChannel must default to false for non-employees');
+    const updaterSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/updater.ts'), 'utf8');
+    assert.ok(updaterSrc.includes('getAstralEmployeeSession') && updaterSrc.includes('syncUpdaterEmployeeGate'), 'updater.ts must gate allowPrerelease behind verified Astral employee session');
+    const betaTabSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/tabs/BetaTab.tsx'), 'utf8');
+    assert.ok(betaTabSrc.includes('astralEmployee') && betaTabSrc.includes('Code rotatif'), 'BetaTab must integrate Astral employee TOTP 30s gate');
+    const sidebarSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/Sidebar.tsx'), 'utf8');
+    assert.ok(sidebarSrc.includes("id: 'beta'") && sidebarSrc.includes('betaUnlocked'), 'Sidebar must expose Beta section with lock indicator');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

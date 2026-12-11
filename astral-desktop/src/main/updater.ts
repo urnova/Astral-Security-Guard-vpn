@@ -17,6 +17,7 @@ import { logger } from './logger.ts';
 import { loadPreferences, savePreferences } from './profile.ts';
 import { notificationManager } from './notificationManager.ts';
 import { checkFallbackReleases } from './updateFallback.ts';
+import { getAstralEmployeeSession } from './astralEmployeeAuth.ts';
 
 export type InstallStage = 'idle' | 'downloaded' | 'preparing' | 'closing' | 'launching' | 'failed';
 
@@ -884,10 +885,13 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
   autoUpdater.autoDownload = autoUpdateActive;
   autoUpdater.autoInstallOnAppQuit = false;
 
-  // Stable channel by default on >=1.0.0 stable builds; preview channel enabled on 0.x or if explicitly toggled
-  const isStableRelease = !updaterState.currentVersion.includes('-') && !updaterState.currentVersion.startsWith('0.');
-  autoUpdater.allowPrerelease = prefs.previewChannel ?? !isStableRelease;
-  logger.info(`[AutoUpdater] Canal préversion (bêta) : ${autoUpdater.allowPrerelease ? 'ACTIVÉ' : 'DÉSACTIVÉ'}`);
+  // Canal Bêta (préversion) strictement réservé aux employés Astral authentifiés (TOTP 30s)
+  const hasEmployeeAccess = Boolean(getAstralEmployeeSession());
+  autoUpdater.allowPrerelease = hasEmployeeAccess ? Boolean(prefs.previewChannel) : false;
+  if (!hasEmployeeAccess && prefs.previewChannel) {
+    savePreferences({ previewChannel: false });
+  }
+  logger.info(`[AutoUpdater] Canal préversion (bêta employé Astral) : ${autoUpdater.allowPrerelease ? 'ACTIVÉ' : 'VERROUILLÉ / DÉSACTIVÉ'}`);
   logger.info(`[AutoUpdater] Mises à jour automatiques : ${autoUpdateActive ? 'ACTIVÉES' : 'DÉSACTIVÉES'}`);
 
   autoUpdater.on('checking-for-update', () => {
@@ -1122,18 +1126,31 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
 
   ipcMain.handle('updater:set-preview-channel', async (_, enabled: boolean) => {
     try {
-      autoUpdater.allowPrerelease = enabled;
-      savePreferences({ previewChannel: enabled });
+      const employeeSession = getAstralEmployeeSession();
+      if (enabled && !employeeSession) {
+        autoUpdater.allowPrerelease = false;
+        savePreferences({ previewChannel: false });
+        broadcastState();
+        return {
+          success: false,
+          blocked: true,
+          previewChannel: false,
+          error: 'Accès refusé : le canal Préversion (Bêta) est réservé aux employés Astral authentifiés.',
+        };
+      }
+
+      autoUpdater.allowPrerelease = Boolean(enabled && employeeSession);
+      savePreferences({ previewChannel: autoUpdater.allowPrerelease });
       updaterState.isDeferred = false;
       updaterState.error = null;
-      logger.info(`[AutoUpdater] Canal préversion (bêta) changé : ${enabled ? 'ACTIVÉ' : 'DÉSACTIVÉ'}`);
+      logger.info(`[AutoUpdater] Canal préversion (bêta employé) changé : ${autoUpdater.allowPrerelease ? 'ACTIVÉ' : 'DÉSACTIVÉ'}`);
       if (app && (app.isPackaged || process.env.CHECK_UPDATE_DEV === '1')) {
         autoUpdater.checkForUpdates().catch((err: any) => {
           logger.debug('[AutoUpdater] Check post-channel-switch note:', err?.message);
         });
       }
       broadcastState();
-      return { success: true, previewChannel: enabled };
+      return { success: true, previewChannel: autoUpdater.allowPrerelease };
     } catch (err: any) {
       logger.error('[AutoUpdater] Failed to toggle preview channel:', err);
       return { success: false, error: err.message };
@@ -1141,7 +1158,11 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
   });
 
   ipcMain.handle('updater:get-preview-channel', () => {
-    return { previewChannel: autoUpdater.allowPrerelease };
+    const employeeAuthorized = Boolean(getAstralEmployeeSession());
+    return {
+      previewChannel: employeeAuthorized ? Boolean(autoUpdater.allowPrerelease) : false,
+      employeeAuthorized,
+    };
   });
 
   // Check for updates shortly after launch in production (or if forced via env)
@@ -1165,4 +1186,25 @@ export async function triggerManualUpdateCheck(): Promise<void> {
   } catch (err: any) {
     logger.debug('[AutoUpdater] Tray update check note:', err?.message);
   }
+}
+
+export function syncUpdaterEmployeeGate(): boolean {
+  const employeeAuthorized = Boolean(getAstralEmployeeSession());
+  if (!employeeAuthorized) {
+    autoUpdater.allowPrerelease = false;
+    savePreferences({ previewChannel: false });
+  } else {
+    const prefs = loadPreferences();
+    autoUpdater.allowPrerelease = Boolean(prefs.previewChannel);
+  }
+  broadcastState();
+  return Boolean(autoUpdater.allowPrerelease);
+}
+
+export function getUpdaterDiagnostics() {
+  return {
+    allowPrerelease: Boolean(autoUpdater.allowPrerelease),
+    autoDownload: Boolean(autoUpdater.autoDownload),
+    updaterState: { ...updaterState },
+  };
 }

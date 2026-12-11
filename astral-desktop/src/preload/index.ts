@@ -47,6 +47,7 @@ const ALLOWED_EVENT_CHANNELS = new Set([
   'vault:status-changed',
   'vault:progress',
   'daily-brief:consent-changed',
+  'astral:employee-session-changed',
 ]);
 
 const api = {
@@ -354,6 +355,15 @@ const api = {
     selectArchiveFile: () => ipcRenderer.invoke('vault:select-archive-file'),
     importArchive: (params: { archivePath: string; targetVaultDir: string }) => ipcRenderer.invoke('vault:import-archive', params),
     exportVault: (params: { destPath: string; mode: 'backup_encrypted' | 'extract_all_plaintext' | 'archive_portable_vgv'; overwrite?: boolean }) => ipcRenderer.invoke('vault:export', params),
+  },
+
+  // Accès Employé Astral & Section Bêta (TOTP 30s)
+  astralEmployee: {
+    getStatus: () => ipcRenderer.invoke('astral:employee-status'),
+    verify: (payload: { employeeId: string; code: string }) => ipcRenderer.invoke('astral:employee-verify', payload),
+    logout: () => ipcRenderer.invoke('astral:employee-logout'),
+    getBetaDiagnostics: () => ipcRenderer.invoke('astral:beta-diagnostics'),
+    openLogsFolder: () => ipcRenderer.invoke('astral:open-logs-folder'),
   },
 
   // Hardened Event Listeners with Strict Whitelist

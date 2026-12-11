@@ -4,7 +4,8 @@ import path from 'path';
 import fs from 'fs';
 import { logger } from './logger';
 import { isAdmin, getWindowsBuildInfo, relaunchElevated, ensurePersistentAdminTask, getAdminPrivilegeRecord } from './adminHelper';
-import { setupAutoUpdater, triggerManualUpdateCheck } from './updater';
+import { setupAutoUpdater, triggerManualUpdateCheck, syncUpdaterEmployeeGate, getUpdaterDiagnostics } from './updater';
+import { setupAstralEmployeeAuthIPC } from './astralEmployeeAuth';
 import { setupSecurityIPC } from './security';
 import { dailyBriefEngine } from './dailyBriefEngine';
 import { setupVpnIPC, performVpnConnect, performVpnDisconnect, isVpnConnected, getActiveVpnNodeName } from './vpn';
@@ -224,6 +225,15 @@ function createMainWindow() {
   setupDoctorIPC(mainWin);
   setupDownloadScannerIPC(mainWin);
   setupProfileIPC();
+  setupAstralEmployeeAuthIPC({
+    onSessionChanged: () => {
+      syncUpdaterEmployeeGate();
+      try {
+        mainWin?.webContents.send('profile:updated', loadPreferences());
+      } catch {}
+    },
+    getBetaDiagnostics: async () => getUpdaterDiagnostics(),
+  });
   registerVaultIpc(vaultManager);
 
   // Fournir le contexte en direct des modules pour le rapport Vue d'ensemble (zéro secret transmis à l'IA)

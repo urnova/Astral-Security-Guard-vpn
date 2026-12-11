@@ -15,6 +15,7 @@ export interface SettingsTabProps {
   onRelaunchOnboarding?: () => void;
   currentTheme?:         string;
   onThemeChange?:        (theme: string) => void;
+  onOpenBetaAuth?:       () => void;
 }
 
 type Section =
@@ -80,6 +81,7 @@ export default function SettingsTab({
   onRelaunchOnboarding,
   currentTheme = 'vanguard-dark',
   onThemeChange,
+  onOpenBetaAuth,
 }: SettingsTabProps) {
   const [activeSection, setActiveSection] = useState<Section>('appearance');
   const [aiConsent, setAiConsent] = useState<'granted' | 'declined' | 'unprompted'>('unprompted');
@@ -113,7 +115,8 @@ export default function SettingsTab({
 
   // Updates
   const [autoUpdate, setAutoUpdate]         = useState(true);
-  const [betaChannel, setBetaChannel]       = useState(true);
+  const [betaChannel, setBetaChannel]       = useState(false);
+  const [betaEmployeeAuthorized, setBetaEmployeeAuthorized] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus]     = useState('');
   const [currentVersion, setCurrentVersion] = useState('');
@@ -210,10 +213,21 @@ export default function SettingsTab({
       if (res) setAiConsentInfo(res);
     }).catch(() => {});
 
-    // Load preview channel state from electron-updater
+    // Load preview channel state & Astral employee authorization
     api.getPreviewChannel?.().then((res: any) => {
       if (typeof res?.previewChannel === 'boolean') setBetaChannel(res.previewChannel);
+      if (typeof res?.employeeAuthorized === 'boolean') setBetaEmployeeAuthorized(res.employeeAuthorized);
     }).catch(() => {});
+
+    api.astralEmployee?.getStatus?.().then((st: any) => {
+      if (st) setBetaEmployeeAuthorized(Boolean(st.verified));
+    }).catch(() => {});
+
+    const unEmployee = api.on?.('astral:employee-session-changed', (payload: any) => {
+      const ok = Boolean(payload?.verified);
+      setBetaEmployeeAuthorized(ok);
+      if (!ok) setBetaChannel(false);
+    });
 
     // Load auto-update setting
     api.getAutoUpdate?.().then((res: any) => {
@@ -276,6 +290,7 @@ export default function SettingsTab({
     return () => {
       unAdmin?.();
       unUpdater?.();
+      unEmployee?.();
     };
   }, []);
 
@@ -377,11 +392,22 @@ export default function SettingsTab({
   };
 
   const handleToggleBetaChannel = async (val: boolean) => {
-    setBetaChannel(val);
+    if (val && !betaEmployeeAuthorized) {
+      showToast('Section Bêta réservée aux employés Astral — authentification requise');
+      onOpenBetaAuth?.();
+      return;
+    }
     try {
-      await api?.setPreviewChannel?.(val);
+      const res = await api?.setPreviewChannel?.(val);
+      if (res?.success === false) {
+        setBetaChannel(false);
+        showToast(res?.error || 'Accès Bêta réservé aux employés Astral');
+        if (res?.blocked) onOpenBetaAuth?.();
+        return;
+      }
+      setBetaChannel(Boolean(res?.previewChannel ?? val));
       showToast(val
-        ? '🧪 Canal Préversion activé — mises à jour bêta autorisées'
+        ? 'Canal Préversion activé — mises à jour bêta autorisées'
         : 'Canal stable rétabli — mises à jour officielles uniquement'
       );
     } catch {
@@ -1188,14 +1214,14 @@ export default function SettingsTab({
                   <div className="setting-info">
                     <div className="setting-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <FlaskConical size={13} style={{ color: betaChannel ? 'var(--a1)' : 'var(--dim)' }} />
-                      Canal Préversion (Bêta)
+                      Canal Préversion (Bêta · Employés Astral)
                     </div>
                     <div className="setting-desc">
-                      Recevoir les nouvelles fonctionnalités et optimisations en avant-première.
-                      Les versions bêta sont distribuées exclusivement via ce canal — elles n'apparaissent
-                      pas sur le site officiel.
+                      {betaEmployeeAuthorized
+                        ? 'Accès employé Astral vérifié — recevez les versions bêta et préreleases avant leur publication publique.'
+                        : 'Accès strictement réservé aux employés Astral authentifiés via Identifiant + Code rotatif 30s (Astral Hub).'}
                     </div>
-                    {betaChannel && (
+                    {betaEmployeeAuthorized && betaChannel && (
                       <div style={{
                         marginTop: 8,
                         padding: '6px 10px',
@@ -1205,17 +1231,27 @@ export default function SettingsTab({
                         fontSize: 11,
                         color: 'var(--a1)',
                       }}>
-                        🧪 Les versions marquées <strong>prerelease</strong> sur GitHub seront proposées au téléchargement.
+                        Les versions marquées <strong>prerelease</strong> sur GitHub seront proposées au téléchargement.
                       </div>
                     )}
                   </div>
-                  <div
-                    className={`sw ${betaChannel ? 'on' : ''}`}
-                    onClick={() => handleToggleBetaChannel(!betaChannel)}
-                    role="switch"
-                    aria-checked={betaChannel}
-                    tabIndex={0}
-                  />
+                  {betaEmployeeAuthorized ? (
+                    <div
+                      className={`sw ${betaChannel ? 'on' : ''}`}
+                      onClick={() => handleToggleBetaChannel(!betaChannel)}
+                      role="switch"
+                      aria-checked={betaChannel}
+                      tabIndex={0}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => onOpenBetaAuth?.()}
+                    >
+                      Déverrouiller (Bêta)
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
