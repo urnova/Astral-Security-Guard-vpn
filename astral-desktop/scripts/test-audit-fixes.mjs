@@ -998,6 +998,41 @@ await runTest('36. v1.0.11 fixes: Fortnite boost protection (RAM exclusions/no-P
   assert.ok(appSrc.includes('gamingActive={gamingModeActive}') && appSrc.includes('updateModalMinimized'), 'App.tsx must pass gamingActive and support minimized background updates');
 });
 
+await runTest('37. v1.0.12 fixes: getDownloadedInstallerPath ignores stale 1.0.10.exe and purgeStalePendingInstallers prevents infinite update loop', async () => {
+  const os = await import('os');
+  const { getDownloadedInstallerPath, purgeStalePendingInstallers } = await import('../src/main/updater.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-pending-test-'));
+  try {
+    const oldExe = path.join(tmpDir, 'Vanguard-Core-Setup-1.0.10.exe');
+    const olderExe = path.join(tmpDir, 'Vanguard-Core-Setup-1.0.1.exe');
+    const targetExe = path.join(tmpDir, 'Vanguard-Core-Setup-1.0.12.exe');
+    fs.writeFileSync(oldExe, 'old-10');
+    fs.writeFileSync(olderExe, 'old-1');
+    fs.writeFileSync(targetExe, 'new-12');
+    fs.writeFileSync(path.join(tmpDir, 'update-info.json'), JSON.stringify({ fileName: 'Vanguard-Core-Setup-1.0.12.exe' }));
+
+    // 1. Expected version matches strictly (1.0.12 != 1.0.10, 1.0.1 != 1.0.10)
+    assert.strictEqual(path.basename(getDownloadedInstallerPath('1.0.12', tmpDir) || ''), 'Vanguard-Core-Setup-1.0.12.exe', 'Must pick 1.0.12 when expectedVersion=1.0.12 even with 1.0.10 present');
+    assert.strictEqual(path.basename(getDownloadedInstallerPath('1.0.1', tmpDir) || ''), 'Vanguard-Core-Setup-1.0.1.exe', 'Must match version word boundaries strictly (1.0.1 vs 1.0.10)');
+
+    // 2. Without expectedVersion, must honor update-info.json
+    assert.strictEqual(path.basename(getDownloadedInstallerPath(undefined, tmpDir) || ''), 'Vanguard-Core-Setup-1.0.12.exe', 'Must honor update-info.json fileName over alphabetical files[0]');
+
+    // 3. Even without update-info.json, SemVer descending order must pick 1.0.12 over 1.0.10 and 1.0.1
+    fs.unlinkSync(path.join(tmpDir, 'update-info.json'));
+    assert.strictEqual(path.basename(getDownloadedInstallerPath(undefined, tmpDir) || ''), 'Vanguard-Core-Setup-1.0.12.exe', 'Must pick highest SemVer (1.0.12) instead of alphabetical files[0]');
+
+    // 4. Purge must remove stale 1.0.1 & 1.0.10 installers and keep only 1.0.12
+    const purged = purgeStalePendingInstallers(targetExe, tmpDir);
+    assert.strictEqual(purged, 2, 'Must purge both stale 1.0.1 and 1.0.10 installers');
+    const remaining = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.exe'));
+    assert.deepStrictEqual(remaining, ['Vanguard-Core-Setup-1.0.12.exe'], 'Only target 1.0.12 installer must remain in pending/');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

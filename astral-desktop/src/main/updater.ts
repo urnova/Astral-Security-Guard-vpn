@@ -20,17 +20,116 @@ import { checkFallbackReleases } from './updateFallback.ts';
 
 export type InstallStage = 'idle' | 'downloaded' | 'preparing' | 'closing' | 'launching' | 'failed';
 
-export function getDownloadedInstallerPath(): string | null {
-  const pendingDir = path.join(process.env.LOCALAPPDATA || '', 'vanguard-core-updater', 'pending');
+function matchesExactVersion(filename: string, expectedVersion: string): boolean {
+  const cleanVer = String(expectedVersion || '').trim().replace(/^v/i, '');
+  if (!cleanVer) return false;
+  const escaped = cleanVer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^0-9])${escaped}(?:[^0-9]|$)`).test(filename);
+}
+
+function parseInstallerSemver(filename: string): [number, number, number] | null {
+  const m = String(filename || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemverDesc(a: string, b: string, pendingDir: string): number {
+  const va = parseInstallerSemver(a);
+  const vb = parseInstallerSemver(b);
+  if (va && vb) {
+    for (let i = 0; i < 3; i++) {
+      if (vb[i] !== va[i]) return vb[i] - va[i];
+    }
+  } else if (vb && !va) {
+    return 1;
+  } else if (va && !vb) {
+    return -1;
+  }
   try {
-    if (fs.existsSync(pendingDir)) {
-      const files = fs.readdirSync(pendingDir).filter((f) => f.endsWith('.exe'));
-      if (files.length > 0) {
-        return path.join(pendingDir, files[0]);
+    const ma = fs.statSync(path.join(pendingDir, a)).mtimeMs;
+    const mb = fs.statSync(path.join(pendingDir, b)).mtimeMs;
+    if (mb !== ma) return mb - ma;
+  } catch {}
+  return b.localeCompare(a);
+}
+
+/**
+ * Résout l'installateur téléchargé dans `pending/` en ciblant strictement :
+ * 1) `expectedVersion` si fourni (frontières numériques exactes, ex: 1.0.1 vs 1.0.10),
+ * 2) `update-info.json` écrit par electron-updater (`fileName`),
+ * 3) Sinon le binaire au numéro SemVer le plus élevé (puis mtime le plus récent), jamais un tri alphabétique naïf.
+ */
+export function getDownloadedInstallerPath(expectedVersion?: string, customPendingDir?: string): string | null {
+  const pendingDir = customPendingDir || path.join(process.env.LOCALAPPDATA || '', 'vanguard-core-updater', 'pending');
+  try {
+    if (!fs.existsSync(pendingDir)) return null;
+    const files = fs.readdirSync(pendingDir).filter((f) => f.toLowerCase().endsWith('.exe'));
+    if (files.length === 0) return null;
+
+    if (expectedVersion) {
+      const matches = files.filter((f) => matchesExactVersion(f, expectedVersion));
+      if (matches.length > 0) {
+        matches.sort((a, b) => compareSemverDesc(a, b, pendingDir));
+        return path.join(pendingDir, matches[0]);
       }
     }
+
+    const updateInfoPath = path.join(pendingDir, 'update-info.json');
+    if (fs.existsSync(updateInfoPath)) {
+      try {
+        const raw = fs.readFileSync(updateInfoPath, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (parsed?.fileName && typeof parsed.fileName === 'string' && files.includes(parsed.fileName)) {
+          if (!expectedVersion || matchesExactVersion(parsed.fileName, expectedVersion)) {
+            return path.join(pendingDir, parsed.fileName);
+          }
+        }
+      } catch {}
+    }
+
+    const sorted = [...files].sort((a, b) => compareSemverDesc(a, b, pendingDir));
+    return path.join(pendingDir, sorted[0]);
   } catch {}
   return null;
+}
+
+/**
+ * Supprime les anciens installateurs `.exe` résiduels dans `pending/` qui ne correspondent pas
+ * à la version ou au fichier actif afin d'éviter toute boucle de réinstallation d'une ancienne version.
+ */
+export function purgeStalePendingInstallers(keepExePathOrVersion?: string, customPendingDir?: string): number {
+  const pendingDir = customPendingDir || path.join(process.env.LOCALAPPDATA || '', 'vanguard-core-updater', 'pending');
+  let removed = 0;
+  try {
+    if (!fs.existsSync(pendingDir)) return 0;
+    const files = fs.readdirSync(pendingDir).filter((f) => f.toLowerCase().endsWith('.exe'));
+    if (files.length === 0) return 0;
+
+    let keepBasename: string | null = null;
+    if (keepExePathOrVersion) {
+      if (keepExePathOrVersion.toLowerCase().endsWith('.exe')) {
+        keepBasename = path.basename(keepExePathOrVersion);
+      } else {
+        const matched = getDownloadedInstallerPath(keepExePathOrVersion, pendingDir);
+        if (matched) keepBasename = path.basename(matched);
+      }
+    } else {
+      const active = getDownloadedInstallerPath(undefined, pendingDir);
+      if (active) keepBasename = path.basename(active);
+    }
+
+    for (const file of files) {
+      if (keepBasename && file === keepBasename) continue;
+      if (keepExePathOrVersion && !keepBasename && !keepExePathOrVersion.toLowerCase().endsWith('.exe')) {
+        if (matchesExactVersion(file, keepExePathOrVersion)) continue;
+      }
+      try {
+        fs.unlinkSync(path.join(pendingDir, file));
+        removed++;
+      } catch {}
+    }
+  } catch {}
+  return removed;
 }
 
 export interface UpdaterState {
@@ -472,7 +571,15 @@ if ($proc.ExitCode -ne 0) {
   exit 0
 }
 
-# 3. Relancer Vanguard Core mis à jour automatiquement
+# 3. Nettoyer l'installateur exécuté pour éviter toute boucle sur les futures mises à jour, puis relancer Vanguard Core
+try {
+  $pendingFolder = Split-Path -Parent $installer
+  if ($pendingFolder -and (Test-Path -LiteralPath $pendingFolder)) {
+    Get-ChildItem -LiteralPath $pendingFolder -Filter '*.exe' -ErrorAction SilentlyContinue | ForEach-Object {
+      Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+  }
+} catch {}
 $statusLbl.Text = 'Étape 3/3 · Mise à jour terminée — Ouverture de Vanguard Core…'
 $statusLbl.ForeColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
 Update-Stats 100
@@ -568,8 +675,14 @@ export async function quitAndInstallUpdate(isSilent = false, isForceRunAfter = t
   updaterState.installStage = 'launching';
   broadcastState();
 
-  const resolvedInstaller = updaterState.downloadedInstallerPath || getDownloadedInstallerPath();
   const targetVersion = updaterState.updateInfo?.version || '';
+  const resolvedInstaller = getDownloadedInstallerPath(targetVersion) || updaterState.downloadedInstallerPath;
+  if (resolvedInstaller) {
+    const purged = purgeStalePendingInstallers(resolvedInstaller);
+    if (purged > 0) {
+      logger.info(`[AutoUpdater] Purged ${purged} stale pending installer(s) before launching ${path.basename(resolvedInstaller)}.`);
+    }
+  }
   if (
     process.platform === 'win32' &&
     resolvedInstaller &&
@@ -654,7 +767,12 @@ export function handleUpdateDownloaded(info: UpdateInfo) {
   updaterState.status = 'downloaded';
   updaterState.installStage = 'downloaded';
   updaterState.installError = null;
-  updaterState.downloadedInstallerPath = getDownloadedInstallerPath();
+  const resolvedPath = getDownloadedInstallerPath(info.version);
+  updaterState.downloadedInstallerPath = resolvedPath;
+  const purged = purgeStalePendingInstallers(resolvedPath || info.version);
+  if (purged > 0) {
+    logger.info(`[AutoUpdater] Purged ${purged} stale installer(s) after v${info.version} download.`);
+  }
   updaterState.updateInfo = info;
   updaterState.progressPercent = 100;
   broadcastState();
@@ -781,6 +899,10 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
 
   autoUpdater.on('update-available', (info: UpdateInfo) => {
     logger.info(`[AutoUpdater] Update available: v${info.version} (current: v${updaterState.currentVersion})`);
+    const prePurged = purgeStalePendingInstallers(info.version);
+    if (prePurged > 0) {
+      logger.info(`[AutoUpdater] Purged ${prePurged} stale cached installer(s) before downloading v${info.version}.`);
+    }
     updaterState.status = 'available';
     updaterState.updateInfo = info;
     updaterState.error = null;
@@ -933,7 +1055,7 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
     updaterState.installStage = 'preparing';
     updaterState.status = 'installing';
     updaterState.installError = null;
-    updaterState.downloadedInstallerPath = getDownloadedInstallerPath();
+    updaterState.downloadedInstallerPath = getDownloadedInstallerPath(updaterState.updateInfo?.version);
     broadcastState();
 
     const prep = await executeSafeShutdownForUpdate();
@@ -963,7 +1085,7 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
   });
 
   ipcMain.handle('updater:open-installer-folder', async () => {
-    const installerPath = getDownloadedInstallerPath();
+    const installerPath = getDownloadedInstallerPath(updaterState.updateInfo?.version);
     if (installerPath && fs.existsSync(installerPath)) {
       try {
         shell.showItemInFolder(installerPath);
