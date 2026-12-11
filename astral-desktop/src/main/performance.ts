@@ -2,6 +2,9 @@ import { BrowserWindow, ipcMain } from 'electron';
 import cp from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import util from 'util';
+
+const execFileAsync = util.promisify(cp.execFile);
 import { runPowerShell } from './psHelper';
 import { logger } from './logger';
 import { executePrivilegedAction } from './privilegedHelper';
@@ -231,10 +234,10 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
   let cachedStartupItems: any[] | null = null;
   let lastStartupFetch = 0;
 
-  const queryRegKey = (key: string): Array<{ name: string; command: string; location: string }> => {
+  const queryRegKeyAsync = async (key: string): Promise<Array<{ name: string; command: string; location: string }>> => {
     try {
-      const out = cp.execFileSync('reg.exe', ['query', key], { encoding: 'utf8', windowsHide: true });
-      const lines = out.split('\r\n');
+      const { stdout } = await execFileAsync('reg.exe', ['query', key], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+      const lines = stdout.split(/\r?\n/);
       const results: Array<{ name: string; command: string; location: string }> = [];
       for (const line of lines) {
         const match = line.match(/^\s{4}([^\s].*?)\s{4,}(REG_\w+)\s{4,}(.*)$/);
@@ -284,9 +287,11 @@ export function setupPerformanceIPC(win: BrowserWindow, notifyFn?: (title: strin
 
     logger.info('Récupération native instantanée des programmes au démarrage (Registre + Dossiers de démarrage)...');
     try {
-      const regHkcu = queryRegKey('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run');
-      const regHklm = queryRegKey('HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run');
-      const regHklmWow = queryRegKey('HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run');
+      const [regHkcu, regHklm, regHklmWow] = await Promise.all([
+        queryRegKeyAsync('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'),
+        queryRegKeyAsync('HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'),
+        queryRegKeyAsync('HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run'),
+      ]);
 
       const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
       const progData = process.env.ProgramData || 'C:\\ProgramData';

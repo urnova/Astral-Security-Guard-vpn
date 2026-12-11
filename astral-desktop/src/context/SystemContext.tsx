@@ -167,8 +167,16 @@ export function SystemProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     refreshTelemetry();
     refreshSecurity();
-    const metricsInterval = setInterval(refreshTelemetry, 1000);
-    const securityInterval = setInterval(refreshSecurity, 15000);
+    const metricsInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') refreshTelemetry();
+    }, 2000);
+    const securityInterval = setInterval(() => {
+      if (document.visibilityState === 'visible') refreshSecurity();
+    }, 20000);
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') refreshTelemetry();
+    };
+    document.addEventListener('visibilitychange', onVisChange);
 
     const cleanupSec = api?.on?.('security:status-changed', (event: any) => {
       if (event) {
@@ -221,6 +229,7 @@ export function SystemProvider({ children }: { children: React.ReactNode }) {
     return () => {
       clearInterval(metricsInterval);
       clearInterval(securityInterval);
+      document.removeEventListener('visibilitychange', onVisChange);
       if (typeof cleanupSec === 'function') cleanupSec();
       if (typeof cleanupVpnState === 'function') cleanupVpnState();
       if (typeof cleanupVpnQuick === 'function') cleanupVpnQuick();

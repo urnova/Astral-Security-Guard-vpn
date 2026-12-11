@@ -4,6 +4,9 @@ import https from 'https';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import util from 'util';
+
+const execFileAsync = util.promisify(child_process.execFile);
 import { runPowerShell } from './psHelper';
 import { logger } from './logger';
 import { gamingManager } from './gamingManager';
@@ -105,7 +108,96 @@ const NON_GAME_SUBDIRS = new Set([
   'paks', 'plugins', 'thirdparty', 'saved', 'intermediate', 'crashreporter',
   'crashhandler', 'crashreport', 'errorreporter', 'tools', 'support', 'installer',
   'installers', 'prerequisites', 'prereq', 'utility', 'utilities', 'vrwebhelper', 'overlay',
+  // Heavy asset/mod/data trees without main game binaries (prevents startup freezes on large games)
+  'data', 'survival', 'challengedata', 'challenges', 'particleeditordata', 'assets',
+  'audio', 'sound', 'sounds', 'music', 'textures', 'shaders', 'shader_cache', 'shaders_cache',
+  'meshes', 'models', 'maps', 'levels', 'dlc', 'mods', 'workshop', 'locales', 'i18n',
+  'lang', 'languages', 'docs', 'manual', 'media', 'video', 'videos', 'screenshots',
+  'saves', 'savegames', 'config', 'configs', 'wwise', 'fmod', 'criware', 'engine_content',
 ]);
+
+const PRIORITY_BIN_SUBDIR_RE = /^(release|binaries|bin|win64|x64|win32|shipping|content|game)$/i;
+const MAX_GAME_WALK_ENTRIES = 350;
+const MAX_GAME_WALK_MS = 50;
+
+export function collectGameExePathsBounded(
+  gameDir: string,
+  options?: {
+    maxDepth?: number;
+    maxFiles?: number;
+    maxEntries?: number;
+    maxMs?: number;
+    isExcludedExe?: (basenameLow: string) => boolean;
+  }
+): string[] {
+  const maxDepth = options?.maxDepth ?? 3;
+  const maxFiles = options?.maxFiles ?? 40;
+  const maxEntries = options?.maxEntries ?? MAX_GAME_WALK_ENTRIES;
+  const maxMs = options?.maxMs ?? MAX_GAME_WALK_MS;
+  const isExcludedExe = options?.isExcludedExe;
+
+  const found: string[] = [];
+  const walkStarted = Date.now();
+  let walkEntries = 0;
+
+  const walk = (dir: string, depth: number) => {
+    if (
+      depth > maxDepth ||
+      found.length >= maxFiles ||
+      walkEntries >= maxEntries ||
+      Date.now() - walkStarted > maxMs
+    ) {
+      return;
+    }
+
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const subdirs: { full: string; priority: number }[] = [];
+
+      for (const ent of entries) {
+        walkEntries++;
+        const full = path.join(dir, ent.name);
+        const low = ent.name.toLowerCase();
+
+        if (ent.isFile() && low.endsWith('.exe')) {
+          if (!isExcludedExe || !isExcludedExe(low)) {
+            found.push(full);
+          }
+        } else if (
+          ent.isDirectory() &&
+          depth < maxDepth &&
+          !NON_GAME_SUBDIRS.has(low) &&
+          !(depth >= 1 && low === 'content')
+        ) {
+          subdirs.push({ full, priority: PRIORITY_BIN_SUBDIR_RE.test(low) ? 0 : 1 });
+        }
+
+        if (
+          found.length >= maxFiles ||
+          walkEntries >= maxEntries ||
+          Date.now() - walkStarted > maxMs
+        ) {
+          break;
+        }
+      }
+
+      if (subdirs.length > 1) subdirs.sort((a, b) => a.priority - b.priority);
+      for (const sd of subdirs) {
+        if (
+          found.length >= maxFiles ||
+          walkEntries >= maxEntries ||
+          Date.now() - walkStarted > maxMs
+        ) {
+          break;
+        }
+        walk(sd.full, depth + 1);
+      }
+    } catch {}
+  };
+
+  walk(gameDir, 0);
+  return found;
+}
 
 const NON_GAME_STEAM_APPIDS = new Set([
   '228980', // Steamworks Common Redistributables
@@ -135,26 +227,15 @@ export function collectGameExeAliases(gameDir: string, primaryExe?: string | nul
   };
   addExe(primaryExe, true);
   if (!gameDir || !fs.existsSync(gameDir)) return Array.from(aliases);
-  const scan = (dir: string, depth: number) => {
-    if (depth > 3 || aliases.size >= 16) return;
-    try {
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, ent.name);
-        const low = ent.name.toLowerCase();
-        if (ent.isFile() && low.endsWith('.exe')) {
-          addExe(full, primaryBase !== '' && path.basename(low, '.exe') === primaryBase);
-        } else if (
-          ent.isDirectory() &&
-          depth < 3 &&
-          !NON_GAME_SUBDIRS.has(low) &&
-          !(depth >= 1 && low === 'content')
-        ) {
-          scan(full, depth + 1);
-        }
-      }
-    } catch {}
-  };
-  scan(gameDir, 0);
+  const exePaths = collectGameExePathsBounded(gameDir, {
+    maxFiles: 24,
+    isExcludedExe: (low) => HELPER_EXE_BLACKLIST.some((bad) => low.includes(bad)),
+  });
+  for (const full of exePaths) {
+    if (aliases.size >= 16) break;
+    const base = path.basename(full, '.exe').toLowerCase();
+    addExe(full, primaryBase !== '' && base === primaryBase);
+  }
   return Array.from(aliases);
 }
 
@@ -175,31 +256,10 @@ export function findBestGameExe(gameDir: string, gameName: string, hintExe?: str
     if (st.isFile() && gameDir.toLowerCase().endsWith('.exe')) return gameDir;
     if (!st.isDirectory()) return hintCandidate;
 
-    const candidates: string[] = [];
-    const scanDir = (dir: string, depth: number) => {
-      if (depth > 3 || candidates.length >= 40) return;
-      try {
-        const entries = fs.readdirSync(dir, { withFileTypes: true });
-        for (const ent of entries) {
-          const full = path.join(dir, ent.name);
-          const low = ent.name.toLowerCase();
-          if (ent.isFile() && low.endsWith('.exe')) {
-            if (!HELPER_EXE_BLACKLIST.some((bad) => low.includes(bad))) {
-              candidates.push(full);
-            }
-          } else if (
-            ent.isDirectory() &&
-            depth < 3 &&
-            !NON_GAME_SUBDIRS.has(low) &&
-            !(depth >= 1 && low === 'content')
-          ) {
-            scanDir(full, depth + 1);
-          }
-        }
-      } catch {}
-    };
-
-    scanDir(gameDir, 0);
+    const candidates = collectGameExePathsBounded(gameDir, {
+      maxFiles: 40,
+      isExcludedExe: (low) => HELPER_EXE_BLACKLIST.some((bad) => low.includes(bad)),
+    });
     if (candidates.length === 0) return hintCandidate;
 
     const words = cleanGameTitle(gameName)
@@ -566,13 +626,15 @@ async function extractExeIconDataUrl(exePath: string | null | undefined): Promis
   return null;
 }
 
-function queryRegistrySubkeysSafe(regPath: string): string {
+async function queryRegistryAsync(regPath: string, valueName?: string): Promise<string> {
   try {
-    return child_process.execFileSync('reg.exe', ['query', regPath, '/s'], {
+    const args = valueName ? ['query', regPath, '/v', valueName] : ['query', regPath, '/s'];
+    const { stdout } = await execFileAsync('reg.exe', args, {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 2500,
     });
+    return stdout || '';
   } catch {
     return '';
   }
@@ -592,31 +654,52 @@ function isPidAliveFast(pid: number): boolean {
   }
 }
 
-function queryProcessesNativeFast(): RunningProcessCandidate[] {
-  try {
-    const csvOut = child_process.execFileSync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 3000,
-    });
-    const list: RunningProcessCandidate[] = [];
-    for (const line of csvOut.split(/\r?\n/)) {
-      const m = line.match(/^"([^"]+)","(\d+)"/);
-      if (m) {
-        const pid = parseInt(m[2], 10);
-        const name = m[1].replace(/\.exe$/i, '').trim();
-        if (pid > 4 && name) list.push({ pid, name, path: '', startTime: '' });
-      }
-    }
-    return list;
-  } catch {
-    return [];
+let cachedTasklistSnapshot: RunningProcessCandidate[] = [];
+let lastTasklistAt = 0;
+let tasklistInFlight: Promise<RunningProcessCandidate[]> | null = null;
+
+async function queryProcessesNativeFast(): Promise<RunningProcessCandidate[]> {
+  const now = Date.now();
+  if (cachedTasklistSnapshot.length > 0 && (now - lastTasklistAt) < 1500) {
+    return cachedTasklistSnapshot;
   }
+  if (tasklistInFlight) return tasklistInFlight;
+
+  tasklistInFlight = (async () => {
+    try {
+      const { stdout } = await execFileAsync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 3500,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const list: RunningProcessCandidate[] = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const m = line.match(/^"([^"]+)","(\d+)"/);
+        if (m) {
+          const pid = parseInt(m[2], 10);
+          const name = m[1].replace(/\.exe$/i, '').trim();
+          if (pid > 4 && name) list.push({ pid, name, path: '', startTime: '' });
+        }
+      }
+      if (list.length > 0) {
+        cachedTasklistSnapshot = list;
+        lastTasklistAt = Date.now();
+      }
+      return list;
+    } catch {
+      return cachedTasklistSnapshot;
+    }
+  })().finally(() => {
+    tasklistInFlight = null;
+  });
+
+  return tasklistInFlight;
 }
 
 async function queryRunningProcessesForGames(fastOnly = false): Promise<RunningProcessCandidate[]> {
   if (fastOnly) {
-    const fastList = queryProcessesNativeFast();
+    const fastList = await queryProcessesNativeFast();
     if (fastList.length > 0) return fastList;
   }
   try {
@@ -640,7 +723,7 @@ async function queryRunningProcessesForGames(fastOnly = false): Promise<RunningP
   } catch {}
 
   // Secours natif ultra-rapide si PowerShell expire sous forte charge CPU en jeu
-  return queryProcessesNativeFast();
+  return await queryProcessesNativeFast();
 }
 
 const sharedSessionControllers: {
@@ -1323,7 +1406,7 @@ export function setupGamingIPC(
 
     // Secours rapide via Registre Windows BIOS/CPU si CIM WMI a expiré
     try {
-      const biosReg = queryRegistrySubkeysSafe('HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS');
+      const biosReg = await queryRegistryAsync('HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS');
       const mfgM = biosReg.match(/BaseBoardManufacturer\s+REG_SZ\s+([^\r\n]+)/i);
       const prodM = biosReg.match(/BaseBoardProduct\s+REG_SZ\s+([^\r\n]+)/i);
       const biosVerM = biosReg.match(/BIOSVersion\s+REG_SZ\s+([^\r\n]+)/i);
@@ -1692,6 +1775,20 @@ export function setupGamingIPC(
       });
     };
 
+    // Requête parallèle asynchrone des registres (zéro blocage du thread principal, Uninstall lu une seule fois)
+    const [regSteam, regEpic, ea1, ea2, ea3, ea4, ubiInstalls, gogReg, uninstallWow] = await Promise.all([
+      queryRegistryAsync('HKCU\\Software\\Valve\\Steam', 'SteamPath'),
+      queryRegistryAsync('HKCU\\Software\\Epic Games\\EpicGamesLauncher', 'AppDataPath'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\WOW6432Node\\EA Games'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\EA Games'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\WOW6432Node\\Origin Games'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\Origin Games'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\WOW6432Node\\Ubisoft\\Launcher\\Installs'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\Games'),
+      queryRegistryAsync('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'),
+    ]);
+    await new Promise((r) => setImmediate(r));
+
     // 1. Steam Libraries (libraryfolders.vdf + standard drives)
     const steamFolders = [
       'C:\\Program Files (x86)\\Steam\\steamapps',
@@ -1703,7 +1800,6 @@ export function setupGamingIPC(
       'F:\\SteamLibrary\\steamapps',
       'F:\\Steam\\steamapps',
     ];
-    const regSteam = queryRegistrySubkeysSafe('HKCU\\Software\\Valve\\Steam');
     const steamPathMatch = regSteam.match(/SteamPath\s+REG_SZ\s+([^\r\n]+)/i);
     if (steamPathMatch?.[1]) {
       const sa = path.join(steamPathMatch[1].trim().replace(/\//g, '\\'), 'steamapps');
@@ -1756,7 +1852,6 @@ export function setupGamingIPC(
     }
 
     // 2. Epic Games (v2 com.epicgames.eglv2 JSONL + v1 Manifests .item + LauncherInstalled.dat)
-    const regEpic = queryRegistrySubkeysSafe('HKCU\\Software\\Epic Games\\EpicGamesLauncher');
     const epicAppDataM = regEpic.match(/AppDataPath\s+REG_SZ\s+([^\r\n]+)/i);
     for (const v2 of parseEpicV2Installations(epicAppDataM?.[1]?.trim())) {
       addCandidateGame({
@@ -1813,13 +1908,7 @@ export function setupGamingIPC(
     }
 
     // 3. Electronic Arts (EA Games / Origin Registry)
-    for (const eaKey of [
-      'HKLM\\SOFTWARE\\WOW6432Node\\EA Games',
-      'HKLM\\SOFTWARE\\EA Games',
-      'HKLM\\SOFTWARE\\WOW6432Node\\Origin Games',
-      'HKLM\\SOFTWARE\\Origin Games',
-    ]) {
-      const regOut = queryRegistrySubkeysSafe(eaKey);
+    for (const regOut of [ea1, ea2, ea3, ea4]) {
       if (!regOut) continue;
       for (const block of regOut.split(/\r?\n\r?\n/)) {
         const keyHeader = block.split(/\r?\n/)[0] || '';
@@ -1837,11 +1926,9 @@ export function setupGamingIPC(
     }
 
     // 4. Ubisoft Connect (Registry Installs + Uninstall DisplayNames)
-    const ubiInstalls = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\Ubisoft\\Launcher\\Installs');
     if (ubiInstalls) {
-      const uninstallReg = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall');
       const ubiNamesById = new Map<string, string>();
-      for (const block of uninstallReg.split(/\r?\n\r?\n/)) {
+      for (const block of uninstallWow.split(/\r?\n\r?\n/)) {
         const idMatch = block.match(/Uplay Install\s+(\d+)/i);
         const dnMatch = block.match(/DisplayName\s+REG_SZ\s+([^\r\n]+)/i);
         if (idMatch && dnMatch) ubiNamesById.set(idMatch[1], dnMatch[1].trim());
@@ -1863,7 +1950,6 @@ export function setupGamingIPC(
     }
 
     // 5. GOG Galaxy (Registry)
-    const gogReg = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\Games');
     if (gogReg) {
       for (const block of gogReg.split(/\r?\n\r?\n/)) {
         const nameM = block.match(/gameName\s+REG_SZ\s+([^\r\n]+)/i);
@@ -1880,9 +1966,8 @@ export function setupGamingIPC(
       }
     }
 
-    // 6. Battle.net & Rockstar Registry
-    const uninstWow = queryRegistrySubkeysSafe('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall');
-    for (const block of uninstWow.split(/\r?\n\r?\n/)) {
+    // 6. Battle.net & Rockstar Registry (réutilise le bloc uninstallWow déjà lu)
+    for (const block of uninstallWow.split(/\r?\n\r?\n/)) {
       const pubM = block.match(/Publisher\s+REG_SZ\s+([^\r\n]+)/i);
       const dispM = block.match(/DisplayName\s+REG_SZ\s+([^\r\n]+)/i);
       const locM = block.match(/InstallLocation\s+REG_SZ\s+([^\r\n]+)/i);
@@ -1986,6 +2071,7 @@ export function setupGamingIPC(
       const normDir = path.resolve(item.dir).toLowerCase();
       if (seenDynDirs.has(normDir) || !fs.existsSync(item.dir)) continue;
       seenDynDirs.add(normDir);
+      await new Promise((r) => setImmediate(r));
       try {
         for (const s of fs.readdirSync(item.dir, { withFileTypes: true })) {
           if (!s.isDirectory()) continue;
@@ -2588,8 +2674,9 @@ export function startGameDetection(
         return;
       }
 
-      // En jeu actif (ex: Fortnite), utiliser d'abord tasklist.exe natif (~15ms, 0 .NET/PowerShell) pour éviter tout micro-stutter CPU
-      const useFastNative = Boolean((currentGameIdentity !== null || gamingModeActive) && (pollCounter % 5 !== 0));
+      // Utiliser tasklist.exe asynchrone natif par défaut pour éviter de lancer PowerShell toutes les 4s à vide ;
+      // PowerShell complet n'est interrogé qu'en session active toutes les ~20s pour valider StartTime/Path.
+      const useFastNative = !(gamingModeActive && (pollCounter % 5 === 0));
       const procs = await queryRunningProcessesForGames(useFastNative);
       // Ne jamais conclure qu'un jeu est fermé si l'interrogation processus a échoué/expiré
       if (!procs || procs.length === 0) return;

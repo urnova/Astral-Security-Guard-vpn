@@ -17,7 +17,7 @@ import util from 'node:util';
 import { logger } from './logger';
 import { runPowerShell } from './psHelper';
 
-const execPromise = util.promisify(cp.exec);
+const execFilePromise = util.promisify(cp.execFile);
 
 export interface CpuTelemetry {
   overallPercent: number;
@@ -278,117 +278,141 @@ let cachedGpuTelemetry: GpuTelemetry = {
   status: 'Non supporté',
 };
 
+let gpuInFlight: Promise<GpuTelemetry> | null = null;
+
 export async function getRealGpuMetrics(): Promise<GpuTelemetry> {
   const now = Date.now();
-  if (now - lastGpuCheck < 2000 && cachedGpuTelemetry.status !== 'Non supporté') {
+  if (now - lastGpuCheck < 4000 && cachedGpuTelemetry.gpuName !== 'Recherche...') {
     return cachedGpuTelemetry;
   }
-  lastGpuCheck = now;
+  if (gpuInFlight) return gpuInFlight;
 
-  // 1. Détection initiale du nom du GPU via WMI / CIM une seule fois
-  if (!gpuDetected) {
-    gpuDetected = true;
-    try {
-      const script = `Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic' } | Select-Object -First 1 Name, DriverVersion | ConvertTo-Json -Compress`;
-      const res = await runPowerShell<any>(script, { asJson: true, timeout: 3500 });
-      if (res.data) {
-        cachedGpuStatic = {
-          name: res.data.Name || 'GPU Dédié',
-          driver: res.data.DriverVersion || undefined,
-        };
-      } else {
+  gpuInFlight = (async () => {
+    lastGpuCheck = now;
+
+    // 1. Détection initiale du nom du GPU via WMI / CIM une seule fois
+    if (!gpuDetected) {
+      gpuDetected = true;
+      try {
+        const script = `Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic' } | Select-Object -First 1 Name, DriverVersion | ConvertTo-Json -Compress`;
+        const res = await runPowerShell<any>(script, { asJson: true, timeout: 3500 });
+        if (res.data) {
+          cachedGpuStatic = {
+            name: res.data.Name || 'GPU Dédié',
+            driver: res.data.DriverVersion || undefined,
+          };
+        } else {
+          cachedGpuStatic = { name: 'GPU Standard' };
+        }
+      } catch {
         cachedGpuStatic = { name: 'GPU Standard' };
       }
-    } catch {
-      cachedGpuStatic = { name: 'GPU Standard' };
     }
-  }
 
-  const gpuName = cachedGpuStatic.name;
+    const gpuName = cachedGpuStatic.name;
 
-  // 2. Interrogation métriques dynamiques (nvidia-smi pour cartes NVIDIA)
-  try {
-    const { stdout } = await execPromise(
-      'nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,memory.total,memory.used --format=csv,noheader,nounits',
-      { timeout: 1500, windowsHide: true }
-    );
-    if (stdout && stdout.trim()) {
-      const parts = stdout.trim().split(',').map((s) => parseFloat(s.trim()));
-      if (parts.length >= 4 && !isNaN(parts[0])) {
-        cachedGpuTelemetry = {
-          gpuName,
-          driverVersion: cachedGpuStatic.driver,
-          utilizationPercent: Math.round(parts[0]),
-          temperatureC: Math.round(parts[1]),
-          vramTotalMB: Math.round(parts[2]),
-          vramUsedMB: Math.round(parts[3]),
-          status: 'actif',
-        };
-        return cachedGpuTelemetry;
+    // 2. Interrogation métriques dynamiques (nvidia-smi.exe direct sans cmd.exe)
+    try {
+      const { stdout } = await execFilePromise(
+        'nvidia-smi.exe',
+        ['--query-gpu=utilization.gpu,temperature.gpu,memory.total,memory.used', '--format=csv,noheader,nounits'],
+        { timeout: 1500, windowsHide: true }
+      );
+      if (stdout && stdout.trim()) {
+        const parts = stdout.trim().split(',').map((s) => parseFloat(s.trim()));
+        if (parts.length >= 4 && !isNaN(parts[0])) {
+          cachedGpuTelemetry = {
+            gpuName,
+            driverVersion: cachedGpuStatic.driver,
+            utilizationPercent: Math.round(parts[0]),
+            temperatureC: Math.round(parts[1]),
+            vramTotalMB: Math.round(parts[2]),
+            vramUsedMB: Math.round(parts[3]),
+            status: 'actif',
+          };
+          return cachedGpuTelemetry;
+        }
       }
+    } catch {
+      // Si nvidia-smi absent ou autre marque (AMD / Intel / APU), état honnête "Non supporté"
     }
-  } catch {
-    // Si nvidia-smi absent ou autre marque (AMD / Intel / APU), état honnête "Non supporté"
-  }
 
-  cachedGpuTelemetry = {
-    gpuName,
-    driverVersion: cachedGpuStatic?.driver,
-    utilizationPercent: null,
-    temperatureC: null,
-    vramTotalMB: null,
-    vramUsedMB: null,
-    status: 'Non supporté',
-  };
+    cachedGpuTelemetry = {
+      gpuName,
+      driverVersion: cachedGpuStatic?.driver,
+      utilizationPercent: null,
+      temperatureC: null,
+      vramTotalMB: null,
+      vramUsedMB: null,
+      status: 'Non supporté',
+    };
 
-  return cachedGpuTelemetry;
+    return cachedGpuTelemetry;
+  })().finally(() => {
+    gpuInFlight = null;
+  });
+
+  return gpuInFlight;
 }
 
-// ── Liste Réelle des Processus Consommateurs de Mémoire (tasklist) ───────────
+// ── Liste Réelle des Processus Consommateurs de Mémoire (tasklist.exe direct) ──
 let cachedProcesses: ProcessTelemetryItem[] = [];
 let lastProcScan = 0;
+let processesInFlight: Promise<ProcessTelemetryItem[]> | null = null;
 
 export async function getTopProcesses(limit = 15): Promise<ProcessTelemetryItem[]> {
   const now = Date.now();
-  if (cachedProcesses.length > 0 && now - lastProcScan < 3000) {
+  if (cachedProcesses.length > 0 && now - lastProcScan < 4500) {
     return cachedProcesses.slice(0, limit);
   }
+  if (processesInFlight) {
+    const res = await processesInFlight;
+    return res.slice(0, limit);
+  }
 
-  try {
-    const { stdout } = await execPromise('tasklist /FO CSV /NH', {
-      timeout: 3000,
-      maxBuffer: 2 * 1024 * 1024,
-      windowsHide: true,
-    });
+  processesInFlight = (async () => {
+    try {
+      const { stdout } = await execFilePromise('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+        timeout: 4000,
+        maxBuffer: 2 * 1024 * 1024,
+        windowsHide: true,
+      });
 
-    const lines = stdout.trim().split('\r\n');
-    const procs: ProcessTelemetryItem[] = [];
+      const lines = stdout.trim().split(/\r?\n/);
+      const procs: ProcessTelemetryItem[] = [];
 
-    for (const line of lines) {
-      if (!line) continue;
-      const parts = line.split('","').map((s) => s.replace(/"/g, '').trim());
-      if (parts.length >= 5) {
-        const name = parts[0];
-        const pid = parseInt(parts[1], 10);
-        const memClean = parts[4].replace(/[^0-9]/g, '');
-        const memKB = parseInt(memClean, 10) || 0;
-        const memoryMB = Number((memKB / 1024).toFixed(1));
-        const isSystem = CRITICAL_SYSTEM_PROCESSES.has(name.toLowerCase());
+      for (const line of lines) {
+        if (!line) continue;
+        const parts = line.split('","').map((s) => s.replace(/"/g, '').trim());
+        if (parts.length >= 5) {
+          const name = parts[0];
+          const pid = parseInt(parts[1], 10);
+          const memClean = parts[4].replace(/[^0-9]/g, '');
+          const memKB = parseInt(memClean, 10) || 0;
+          const memoryMB = Number((memKB / 1024).toFixed(1));
+          const isSystem = CRITICAL_SYSTEM_PROCESSES.has(name.toLowerCase());
 
-        if (pid > 0 && memoryMB > 1.0) {
-          procs.push({ pid, name, memoryMB, isSystem });
+          if (pid > 0 && memoryMB > 1.0) {
+            procs.push({ pid, name, memoryMB, isSystem });
+          }
         }
       }
-    }
 
-    procs.sort((a, b) => b.memoryMB - a.memoryMB);
-    cachedProcesses = procs;
-    lastProcScan = now;
-    return cachedProcesses.slice(0, limit);
-  } catch (err: any) {
-    logger.warn('[Telemetry] Échec de récupération de tasklist :', err.message);
-    return cachedProcesses.slice(0, limit);
-  }
+      procs.sort((a, b) => b.memoryMB - a.memoryMB);
+      cachedProcesses = procs;
+      lastProcScan = Date.now();
+      return cachedProcesses;
+    } catch (err: any) {
+      logger.warn('[Telemetry] Échec de récupération de tasklist :', err?.message || err);
+      lastProcScan = Date.now();
+      return cachedProcesses;
+    }
+  })().finally(() => {
+    processesInFlight = null;
+  });
+
+  const all = await processesInFlight;
+  return all.slice(0, limit);
 }
 
 // ── Singleton Global de Télémétrie ────────────────────────────────────────────
@@ -398,8 +422,10 @@ export async function getFullSystemTelemetry(): Promise<SystemTelemetrySnapshot>
   const cpu = cpuTracker.getCpuMetrics();
   const memory = getRealMemoryMetrics();
   const disks = getRealDiskMetrics();
-  const gpu = await getRealGpuMetrics();
-  const topProcesses = await getTopProcesses(10);
+  const [gpu, topProcesses] = await Promise.all([
+    getRealGpuMetrics(),
+    getTopProcesses(10),
+  ]);
   const uptimeSeconds = Math.round(os.uptime());
 
   return {

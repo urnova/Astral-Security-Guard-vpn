@@ -1178,6 +1178,53 @@ await runTest('38. Astral Employee TOTP Beta gate (manual v2): AAAA-0000 auto-da
   }
 });
 
+await runTest('39. Startup performance optimization: gaming walk skips Data/Survival/ChallengeData & caps entries/time, telemetry uses parallel execFile', async () => {
+  const os = await import('os');
+  const ts = (await import('typescript')).default;
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  const startIdx = gamingSrc.indexOf('const HELPER_EXE_BLACKLIST = [');
+  const endIdx = gamingSrc.indexOf('const localArtworkCache =');
+  assert.ok(startIdx > 0 && endIdx > startIdx);
+  const snippetTs = gamingSrc.slice(startIdx, endIdx).replace(/^\s*export\s+/gm, '') + '\nmodule.exports = { findBestGameExe, collectGameExeAliases, collectGameExePathsBounded, NON_GAME_SUBDIRS, MAX_GAME_WALK_ENTRIES };';
+  const jsCode = ts.transpileModule(snippetTs, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const mod = { exports: {} };
+  new Function('module', 'exports', 'fs', 'path', 'EXCLUDED_PROCESSES', 'CRITICAL_SYSTEM_PROCESSES', 'cleanGameTitle', jsCode)(
+    mod, mod.exports, fs, path, new Set(['steam', 'explorer']), new Set(['system']), (t) => String(t || '').trim()
+  );
+  const { findBestGameExe, collectGameExeAliases, NON_GAME_SUBDIRS, MAX_GAME_WALK_ENTRIES } = mod.exports;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-fast-game-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'Data', 'Textures'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'Survival', 'Objects'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'ChallengeData', 'Levels'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'Release'), { recursive: true });
+    for (let i = 0; i < 600; i++) {
+      fs.writeFileSync(path.join(tmpDir, 'Data', 'Textures', `tex_${i}.png`), 'x');
+      fs.writeFileSync(path.join(tmpDir, 'Survival', 'Objects', `obj_${i}.json`), '{}');
+    }
+    const mainExe = path.join(tmpDir, 'Release', 'ScrapMechanic.exe');
+    fs.writeFileSync(mainExe, Buffer.alloc(600 * 1024));
+
+    const t0 = Date.now();
+    const detectedExe = findBestGameExe(tmpDir, 'Scrap Mechanic');
+    const aliases = collectGameExeAliases(tmpDir, detectedExe);
+    const elapsedMs = Date.now() - t0;
+
+    assert.ok(NON_GAME_SUBDIRS.has('data') && NON_GAME_SUBDIRS.has('survival') && NON_GAME_SUBDIRS.has('challengedata'), 'NON_GAME_SUBDIRS must skip heavy asset directories');
+    assert.strictEqual(MAX_GAME_WALK_ENTRIES, 350);
+    assert.strictEqual(detectedExe, mainExe, 'Must find Release/ScrapMechanic.exe cleanly without walking 1200 asset files');
+    assert.ok(aliases.includes('scrapmechanic'), 'Must collect scrapmechanic exe alias');
+    assert.ok(elapsedMs < 100, `Game exe walk must stay fast (<100ms), took ${elapsedMs}ms`);
+
+    assert.ok(gamingSrc.includes('collectGameExePathsBounded') && gamingSrc.includes('queryRegistryAsync') && gamingSrc.includes('setImmediate'), 'gaming.ts must use async registry + bounded/priority walk');
+    const telSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/telemetry.ts'), 'utf8');
+    assert.ok(telSrc.includes('execFilePromise') && telSrc.includes('processesInFlight') && telSrc.includes('Promise.all(['), 'telemetry.ts must coalesce tasklist/gpu via execFilePromise');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 
