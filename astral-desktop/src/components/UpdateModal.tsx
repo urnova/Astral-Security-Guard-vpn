@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Download, AlertTriangle, CheckCircle2, X, ShieldAlert, RefreshCw } from 'lucide-react';
+import { Download, AlertTriangle, CheckCircle2, X, ShieldAlert, RefreshCw, Minus } from 'lucide-react';
 
 const api = (window as any).vanguard;
 
@@ -9,11 +9,12 @@ interface UpdateModalProps {
     releaseDate?:  string;
     releaseNotes?: string;
   };
-  onClose:       () => void;
-  gamingActive?: boolean;
+  onClose:                () => void;
+  onMinimizeToBackground?: () => void;
+  gamingActive?:          boolean;
 }
 
-export default function UpdateModal({ info, onClose, gamingActive = false }: UpdateModalProps) {
+export default function UpdateModal({ info, onClose, onMinimizeToBackground, gamingActive = false }: UpdateModalProps) {
   const [updaterState, setUpdaterState]   = useState<any>(null);
   const [downloading, setDownloading]     = useState(false);
   const [installing, setInstalling]       = useState(false);
@@ -83,16 +84,12 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
     }
   };
 
-  const handleInstallNow = async () => {
-    if (gamingActive) {
-      alert('Une session de jeu est en cours. L\'installation s\'effectuera après la fermeture de votre partie.');
-      return;
-    }
+  const handleInstallNow = async (forceDuringGame = false) => {
     if (!api) return;
     setInstalling(true);
     setDownloadError('');
     try {
-      const res = await api.installUpdate?.();
+      const res = await api.installUpdate?.({ forceDuringGame: Boolean(forceDuringGame || gamingActive) });
       if (res && res.success === false) {
         setInstalling(false);
         setDownloadError(res.error || 'La préparation de la fermeture a échoué.');
@@ -100,6 +97,14 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
     } catch (err: any) {
       setInstalling(false);
       setDownloadError(err?.message || 'Erreur lors du déclenchement de la mise à jour.');
+    }
+  };
+
+  const handleMinimize = () => {
+    if (onMinimizeToBackground) {
+      onMinimizeToBackground();
+    } else {
+      onClose();
     }
   };
 
@@ -176,13 +181,26 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
           </div>
 
           {!isInstalling && (
-            <button
-              onClick={onClose}
-              style={{ color: 'var(--muted)', padding: 4, borderRadius: 'var(--r-xs)' }}
-              aria-label="Fermer"
-            >
-              <X size={16} />
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <button
+                type="button"
+                onClick={handleMinimize}
+                style={{ color: 'var(--muted)', padding: '4px 7px', borderRadius: 'var(--r-xs)', display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+                title="Réduire en arrière-plan (barre des tâches)"
+                aria-label="Réduire en arrière-plan"
+              >
+                <Minus size={14} />
+                <span>Réduire</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                style={{ color: 'var(--muted)', padding: 4, borderRadius: 'var(--r-xs)' }}
+                aria-label="Fermer"
+              >
+                <X size={16} />
+              </button>
+            </div>
           )}
         </div>
 
@@ -340,7 +358,7 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
             {/* Body */}
             <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: 16 }}>
               {/* Gaming guard warning */}
-              {gamingActive && (
+              {(gamingActive || updaterState?.pausedForGame) && (
                 <div
                   style={{
                     display: 'flex',
@@ -348,14 +366,16 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
                     gap: 10,
                     padding: '10px 14px',
                     background: 'rgba(214, 173, 104, 0.08)',
-                    border: '1px solid rgba(214, 173, 104, 0.20)',
+                    border: '1px solid rgba(214, 173, 104, 0.24)',
                     borderRadius: 'var(--r-sm)',
                     fontSize: 12,
                     color: 'var(--warn)',
                   }}
                 >
                   <ShieldAlert size={16} style={{ flexShrink: 0 }} />
-                  <span>Partie en cours : l'installation sera reportée à la fin de votre session de jeu.</span>
+                  <span>
+                    Partie en cours : la mise à jour automatique est en pause et reprendra après fermeture complète du jeu (45 s). Vous pouvez tout de même l'installer manuellement ci-dessous.
+                  </span>
                 </div>
               )}
 
@@ -537,38 +557,52 @@ export default function UpdateModal({ info, onClose, gamingActive = false }: Upd
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'flex-end',
+                justifyContent: 'space-between',
                 gap: 10,
                 padding: '14px 20px',
                 borderTop: '1px solid var(--line)',
                 background: 'var(--bg)',
+                flexWrap: 'wrap',
               }}
             >
-              <button className="btn btn-secondary" onClick={isDownloaded ? handleDefer : onClose}>
-                {isDownloaded ? 'Reporter l\'installation' : 'Plus tard'}
+              <button type="button" className="btn btn-ghost btn-sm" onClick={handleMinimize}>
+                <Minus size={13} />
+                <span>Réduire (arrière-plan)</span>
               </button>
 
-              {!isDownloaded ? (
-                <button
-                  className="btn btn-primary"
-                  onClick={handleStartDownload}
-                  disabled={downloading}
-                  style={{ display: 'flex', alignItems: 'center', gap: 8 }}
-                >
-                  <Download size={13} />
-                  <span>{downloading ? 'Téléchargement…' : 'Télécharger la mise à jour'}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <button className="btn btn-secondary" onClick={isDownloaded ? handleDefer : onClose}>
+                  {isDownloaded ? 'Reporter l\'installation' : 'Plus tard'}
                 </button>
-              ) : (
-                <button
-                  className="btn btn-primary"
-                  onClick={handleInstallNow}
-                  disabled={installing}
-                  style={{ display: 'flex', alignItems: 'center', gap: 8 }}
-                >
-                  <RefreshCw size={13} className={installing ? 'animate-spin' : ''} />
-                  <span>{installing ? 'Redémarrage et installation…' : 'Installer et redémarrer'}</span>
-                </button>
-              )}
+
+                {!isDownloaded ? (
+                  <button
+                    className="btn btn-primary"
+                    onClick={handleStartDownload}
+                    disabled={downloading}
+                    style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                  >
+                    <Download size={13} />
+                    <span>{downloading ? 'Téléchargement…' : 'Télécharger la mise à jour'}</span>
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => handleInstallNow(Boolean(gamingActive || updaterState?.pausedForGame))}
+                    disabled={installing}
+                    style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                  >
+                    <RefreshCw size={13} className={installing ? 'animate-spin' : ''} />
+                    <span>
+                      {installing
+                        ? 'Redémarrage et installation…'
+                        : gamingActive || updaterState?.pausedForGame
+                        ? 'Installer maintenant quand même'
+                        : 'Installer et redémarrer'}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           </>
         )}

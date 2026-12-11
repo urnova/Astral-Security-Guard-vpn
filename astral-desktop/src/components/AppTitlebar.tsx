@@ -4,11 +4,13 @@ import VanguardLogo from './common/VanguardLogo';
 const api = (window as any).vanguard;
 
 interface Props {
-  gamingActive: boolean;
-  currentGame:  string | null;
+  gamingActive:    boolean;
+  currentGame:     string | null;
+  updaterState?:   any;
+  onRestoreUpdate?: () => void;
 }
 
-export default function AppTitlebar({ gamingActive, currentGame }: Props) {
+export default function AppTitlebar({ gamingActive, currentGame, updaterState, onRestoreUpdate }: Props) {
   const [isAdmin, setIsAdmin] = useState(true);
   const [appVersion, setAppVersion] = useState('');
 
@@ -54,7 +56,25 @@ export default function AppTitlebar({ gamingActive, currentGame }: Props) {
       <span className="tb-spacer" />
 
       {/* Status Chip */}
-      <div className="tb-status-wrap" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div className="tb-status-wrap" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        {updaterState && ['available', 'downloading', 'downloaded', 'installing'].includes(updaterState.status) && updaterState.updateInfo && (
+          <button
+            type="button"
+            className={`chip ${updaterState.pausedForGame ? 'warn' : 'acc'}`}
+            onClick={() => onRestoreUpdate?.()}
+            title="Afficher la fenêtre de mise à jour"
+            style={{ WebkitAppRegion: 'no-drag', cursor: 'pointer', border: '1px solid rgba(var(--a1r), 0.35)' } as any}
+          >
+            <span className="dot" />
+            {updaterState.pausedForGame
+              ? `MAJ v${updaterState.updateInfo.version} en pause (jeu)`
+              : updaterState.status === 'downloading'
+              ? `MAJ ${Math.round(updaterState.progressPercent || 0)}%`
+              : updaterState.status === 'downloaded'
+              ? `MAJ v${updaterState.updateInfo.version} prête`
+              : 'Installation…'}
+          </button>
+        )}
         {gamingActive ? (
           <span className="chip warn" style={{ WebkitAppRegion: 'no-drag' } as any}>
             <span className="dot" />

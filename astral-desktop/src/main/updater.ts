@@ -48,6 +48,7 @@ export interface UpdaterState {
   installError?: string | null;
   downloadedInstallerPath?: string | null;
   fallbackUrl?: string | null;
+  pausedForGame?: boolean;
 }
 
 let updaterState: UpdaterState = {
@@ -64,11 +65,29 @@ let updaterState: UpdaterState = {
   installStage: 'idle',
   installError: null,
   downloadedInstallerPath: null,
+  pausedForGame: false,
 };
 
 let mainWindow: BrowserWindow | null = null;
 
+function syncTaskbarProgressBar() {
+  if (!mainWindow || mainWindow.isDestroyed() || typeof mainWindow.setProgressBar !== 'function') return;
+  try {
+    if (updaterState.pausedForGame) {
+      mainWindow.setProgressBar(-1);
+    } else if (updaterState.status === 'downloading') {
+      const pct = Math.max(2, Math.min(100, Number(updaterState.progressPercent) || 0));
+      mainWindow.setProgressBar(pct / 100);
+    } else if (updaterState.status === 'installing') {
+      mainWindow.setProgressBar(2);
+    } else {
+      mainWindow.setProgressBar(-1);
+    }
+  } catch {}
+}
+
 function broadcastState() {
+  syncTaskbarProgressBar();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('updater:state-changed', updaterState);
   }
@@ -88,8 +107,13 @@ export function registerQuitPreparer(cb: () => Promise<QuitPreparerResult> | Qui
 
 let autoInstallTimer: NodeJS.Timeout | null = null;
 let autoInstallTicker: NodeJS.Timeout | null = null;
+let postGameSettleTimer: NodeJS.Timeout | null = null;
 let autoInstallDelayMs = 30000; // 30 secondes d'avertissement avec possibilité de report
+let postGameSettleDelayMs = 45000; // Attendre 45s après fermeture du jeu avant reprise auto
 let isAutoInstallPending = false;
+let isGameSessionActive = false;
+let pendingDownloadAfterGame = false;
+let pendingInstallAfterGame = false;
 
 function clearAutoInstallTimers() {
   if (autoInstallTimer) {
@@ -99,6 +123,66 @@ function clearAutoInstallTimers() {
   if (autoInstallTicker) {
     clearInterval(autoInstallTicker);
     autoInstallTicker = null;
+  }
+}
+
+export function setPostGameSettleDelayMsForTesting(delayMs: number) {
+  postGameSettleDelayMs = Math.max(0, delayMs);
+}
+
+export function setUpdaterGameActive(active: boolean) {
+  const next = Boolean(active);
+  if (next === isGameSessionActive) return;
+  isGameSessionActive = next;
+
+  if (next) {
+    if (postGameSettleTimer) {
+      clearTimeout(postGameSettleTimer);
+      postGameSettleTimer = null;
+    }
+    if (isAutoInstallPending) {
+      clearAutoInstallTimers();
+      isAutoInstallPending = false;
+      pendingInstallAfterGame = true;
+      updaterState.autoInstallCountdown = null;
+      updaterState.pausedForGame = true;
+      broadcastState();
+      logger.info('[AutoUpdater] Compte à rebours de mise à jour mis en pause (session de jeu en cours).');
+    } else if (updaterState.status === 'available' || updaterState.status === 'downloading') {
+      const prefs = loadPreferences();
+      if (prefs.autoUpdateEnabled ?? true) pendingDownloadAfterGame = true;
+      updaterState.pausedForGame = true;
+      broadcastState();
+    }
+    return;
+  }
+
+  // Jeu fermé : attendre un délai de stabilisation (45s) avant de reprendre une mise à jour en attente
+  if (postGameSettleTimer) clearTimeout(postGameSettleTimer);
+  if (!pendingDownloadAfterGame && !pendingInstallAfterGame && !updaterState.pausedForGame) return;
+
+  logger.info(`[AutoUpdater] Jeu fermé : reprise des mises à jour automatiques prévue dans ${Math.round(postGameSettleDelayMs / 1000)}s si aucun jeu ne redémarre.`);
+  postGameSettleTimer = setTimeout(() => {
+    postGameSettleTimer = null;
+    if (isGameSessionActive) return;
+    updaterState.pausedForGame = false;
+    broadcastState();
+
+    const prefs = loadPreferences();
+    if (pendingDownloadAfterGame && updaterState.status === 'available' && (prefs.autoUpdateEnabled ?? true)) {
+      pendingDownloadAfterGame = false;
+      logger.info('[AutoUpdater] Jeu fermé et délai écoulé : reprise du téléchargement en attente.');
+      autoUpdater.downloadUpdate().catch((err: any) => logger.warn('[AutoUpdater] Post-game download note:', err?.message));
+      return;
+    }
+    if (pendingInstallAfterGame && updaterState.status === 'downloaded' && !updaterState.isDeferred && updaterState.updateInfo) {
+      pendingInstallAfterGame = false;
+      logger.info('[AutoUpdater] Jeu fermé et délai écoulé : reprise du compte à rebours de mise à jour.');
+      handleUpdateDownloaded(updaterState.updateInfo);
+    }
+  }, postGameSettleDelayMs);
+  if (postGameSettleTimer && typeof (postGameSettleTimer as any).unref === 'function') {
+    (postGameSettleTimer as any).unref();
   }
 }
 
@@ -291,8 +375,22 @@ $titleLbl.Text = if ($version) { "Vanguard Core · Mise à jour v$version" } els
 $titleLbl.ForeColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 $titleLbl.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
 $titleLbl.Location = New-Object System.Drawing.Point(82, 22)
-$titleLbl.Size = New-Object System.Drawing.Size(344, 24)
+$titleLbl.Size = New-Object System.Drawing.Size(306, 24)
 $panel.Controls.Add($titleLbl)
+
+$minBtn = New-Object System.Windows.Forms.Button
+$minBtn.Text = '_'
+$minBtn.FlatStyle = 'Flat'
+$minBtn.FlatAppearance.BorderSize = 1
+$minBtn.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
+$minBtn.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+$minBtn.ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
+$minBtn.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$minBtn.Location = New-Object System.Drawing.Point(398, 16)
+$minBtn.Size = New-Object System.Drawing.Size(28, 26)
+$minBtn.Cursor = [System.Windows.Forms.Cursors]::Hand
+$minBtn.Add_Click({ $form.WindowState = 'Minimized' })
+$panel.Controls.Add($minBtn)
 
 $statusLbl = New-Object System.Windows.Forms.Label
 $statusLbl.Text = 'Étape 1/3 · Fermeture propre de l''application…'
@@ -331,6 +429,7 @@ $sw = [System.Diagnostics.Stopwatch]::StartNew()
 function Update-Stats([int]$pct) {
   $sec = [int]$sw.Elapsed.TotalSeconds
   if ($pct -ge 0 -and $pct -le 100) { $bar.Value = $pct }
+  $form.Text = "Mise à jour Vanguard Core — $pct %"
   $statsLbl.Text = if ($pkgSize) { "Progression : $pct %   •   Paquet ($pkgSize)   •   $($sec)s écoulées" } else { "Progression : $pct %   •   $($sec)s écoulées" }
   [System.Windows.Forms.Application]::DoEvents()
 }
@@ -482,10 +581,15 @@ export async function quitAndInstallUpdate(isSilent = false, isForceRunAfter = t
     logger.info(`[AutoUpdater] Streamlabs-style silent update splash spawned for v${targetVersion || 'latest'}`);
     const exitTimer = setTimeout(() => {
       logger.info('[AutoUpdater] Exiting main process cleanly for silent Streamlabs updater handoff');
+      try {
+        BrowserWindow.getAllWindows().forEach((w) => {
+          if (!w.isDestroyed()) w.destroy();
+        });
+      } catch {}
       if (app && typeof app.exit === 'function') {
         app.exit(0);
       }
-    }, 450);
+    }, 350);
     if (exitTimer && typeof exitTimer.unref === 'function') {
       exitTimer.unref();
     }
@@ -559,6 +663,17 @@ export function handleUpdateDownloaded(info: UpdateInfo) {
   const autoUpdateActive = prefs.autoUpdateEnabled ?? true;
 
   if (autoUpdateActive) {
+    if (isGameSessionActive) {
+      pendingInstallAfterGame = true;
+      updaterState.pausedForGame = true;
+      updaterState.autoInstallCountdown = null;
+      broadcastState();
+      logger.info(`[AutoUpdater] Jeu en cours : installation automatique de v${info.version} mise en pause jusqu'à 45s après fermeture du jeu.`);
+      return;
+    }
+
+    pendingInstallAfterGame = false;
+    updaterState.pausedForGame = false;
     isAutoInstallPending = true;
     updaterState.autoInstallCountdown = Math.round(autoInstallDelayMs / 1000);
     broadcastState();
@@ -682,6 +797,15 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
 
     const currentPrefs = loadPreferences();
     if (currentPrefs.autoUpdateEnabled ?? true) {
+      if (isGameSessionActive) {
+        pendingDownloadAfterGame = true;
+        updaterState.pausedForGame = true;
+        broadcastState();
+        logger.info(`[AutoUpdater] Jeu en cours : téléchargement de v${info.version} mis en pause jusqu'à la fin de la session.`);
+        return;
+      }
+      pendingDownloadAfterGame = false;
+      updaterState.pausedForGame = false;
       logger.info('[AutoUpdater] Mises à jour automatiques actives : déclenchement du téléchargement en arrière-plan...');
       autoUpdater.downloadUpdate().catch((err: any) => {
         logger.warn('[AutoUpdater] Auto-download note:', err?.message);
@@ -783,10 +907,27 @@ export function setupAutoUpdater(win: BrowserWindow, onPrepareForQuit?: () => Pr
     }
   });
 
-  ipcMain.handle('updater:install', async () => {
-    logger.info('[AutoUpdater] User confirmed installation manually, checking sensitive operations');
+  ipcMain.handle('updater:minimize-window', () => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.minimize();
+      }
+      return { success: true };
+    } catch {
+      return { success: false };
+    }
+  });
+
+  ipcMain.handle('updater:install', async (_evt, opts?: { forceDuringGame?: boolean }) => {
+    logger.info(`[AutoUpdater] User confirmed installation manually (forceDuringGame=${Boolean(opts?.forceDuringGame)}), checking sensitive operations`);
     clearAutoInstallTimers();
+    if (postGameSettleTimer) {
+      clearTimeout(postGameSettleTimer);
+      postGameSettleTimer = null;
+    }
     isAutoInstallPending = false;
+    pendingInstallAfterGame = false;
+    updaterState.pausedForGame = false;
     updaterState.autoInstallCountdown = null;
 
     updaterState.installStage = 'preparing';

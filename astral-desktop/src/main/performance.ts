@@ -67,7 +67,10 @@ export interface TrimMemoryResult {
   error?: string;
 }
 
-export async function trimSystemMemoryWorkingSets(): Promise<TrimMemoryResult> {
+export async function trimSystemMemoryWorkingSets(opts?: {
+  excludeNames?: string[];
+  excludePids?: number[];
+}): Promise<TrimMemoryResult> {
   const beforeFree = os.freemem();
   const totalMem = os.totalmem();
   const beforeUsedMB = Math.round((totalMem - beforeFree) / (1024 * 1024));
@@ -86,6 +89,22 @@ export async function trimSystemMemoryWorkingSets(): Promise<TrimMemoryResult> {
     };
   }
 
+  const protectedBase = [
+    'csrss', 'dwm', 'lsass', 'smss', 'services', 'svchost', 'system',
+    'wininit', 'winlogon', 'explorer', 'searchhost', 'audiodg',
+    'nvcontainer', 'nvdisplay\\.container', 'amdrsserv', 'radeonsoftware',
+    'easyanticheat.*', 'beservice', 'battleye.*', 'vgc', 'vgk',
+    'discord', 'steam', 'steamwebhelper', 'epicgameslauncher', 'epicwebhelper',
+    'Vanguard Core',
+  ];
+  const extraNames = (opts?.excludeNames || [])
+    .map((n) => String(n || '').toLowerCase().replace(/\.exe$/i, '').trim())
+    .filter((n) => n.length >= 2)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const excludeRegex = `^(${Array.from(new Set([...protectedBase, ...extraNames])).join('|')})$`;
+  const excludePidList = (opts?.excludePids || []).filter((p) => Number.isInteger(p) && p > 4);
+  const excludePidCheck = excludePidList.length > 0 ? ` -and ($_.Id -notin @(${excludePidList.join(',')}))` : '';
+
   const script = `
     Add-Type @"
       using System;
@@ -97,8 +116,8 @@ export async function trimSystemMemoryWorkingSets(): Promise<TrimMemoryResult> {
 "@ -ErrorAction SilentlyContinue
 
     $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-      $_.Id -gt 4 -and
-      $_.ProcessName -notmatch '^(csrss|dwm|lsass|smss|services|svchost|system|wininit|winlogon|Vanguard Core)$'
+      $_.Id -gt 4${excludePidCheck} -and
+      $_.ProcessName -notmatch '${excludeRegex}'
     }
 
     $count = 0

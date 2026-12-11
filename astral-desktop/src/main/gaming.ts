@@ -11,6 +11,7 @@ import { trimSystemMemoryWorkingSets } from './performance';
 import { notificationManager } from './notificationManager';
 import { loadPreferences, savePreferences } from './profile';
 import { presentMonEngine, PresentMonMetrics } from './presentmonEngine';
+import { setUpdaterGameActive } from './updater';
 import { resolveNvidiaFamily, normaliseNvidiaDriverVersion, type NvidiaFamily } from './nvidiaResolver';
 import { CRITICAL_SYSTEM_PROCESSES } from './telemetry';
 
@@ -591,7 +592,33 @@ function isPidAliveFast(pid: number): boolean {
   }
 }
 
-async function queryRunningProcessesForGames(): Promise<RunningProcessCandidate[]> {
+function queryProcessesNativeFast(): RunningProcessCandidate[] {
+  try {
+    const csvOut = child_process.execFileSync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+    });
+    const list: RunningProcessCandidate[] = [];
+    for (const line of csvOut.split(/\r?\n/)) {
+      const m = line.match(/^"([^"]+)","(\d+)"/);
+      if (m) {
+        const pid = parseInt(m[2], 10);
+        const name = m[1].replace(/\.exe$/i, '').trim();
+        if (pid > 4 && name) list.push({ pid, name, path: '', startTime: '' });
+      }
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function queryRunningProcessesForGames(fastOnly = false): Promise<RunningProcessCandidate[]> {
+  if (fastOnly) {
+    const fastList = queryProcessesNativeFast();
+    if (fastList.length > 0) return fastList;
+  }
   try {
     const script = `
       $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -gt 4 } | Select-Object Id, ProcessName, Path, StartTime
@@ -613,25 +640,7 @@ async function queryRunningProcessesForGames(): Promise<RunningProcessCandidate[
   } catch {}
 
   // Secours natif ultra-rapide si PowerShell expire sous forte charge CPU en jeu
-  try {
-    const csvOut = child_process.execFileSync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 3000,
-    });
-    const list: RunningProcessCandidate[] = [];
-    for (const line of csvOut.split(/\r?\n/)) {
-      const m = line.match(/^"([^"]+)","(\d+)"/);
-      if (m) {
-        const pid = parseInt(m[2], 10);
-        const name = m[1].replace(/\.exe$/i, '').trim();
-        if (pid > 4 && name) list.push({ pid, name, path: '', startTime: '' });
-      }
-    }
-    return list;
-  } catch {
-    return [];
-  }
+  return queryProcessesNativeFast();
 }
 
 const sharedSessionControllers: {
@@ -805,7 +814,14 @@ export function setupGamingIPC(
 
   const runSessionRamTrim = async (reason: string) => {
     try {
-      const res = await trimSystemMemoryWorkingSets();
+      // Protéger strictement le jeu en cours et les jeux actifs pour éviter tout page-fault/freeze (ex: Fortnite/UE5)
+      const excludeNames = [
+        ...lastRunningGameNames,
+        currentGameName || '',
+        currentGameIdentity?.name || '',
+      ].filter(Boolean);
+      const excludePids = currentGamePID && currentGamePID > 4 ? [currentGamePID] : [];
+      const res = await trimSystemMemoryWorkingSets({ excludeNames, excludePids });
       if (res.success) {
         ramTrimCount += 1;
         lastRamTrimStats = {
@@ -853,13 +869,18 @@ export function setupGamingIPC(
       ramTrimInterval = null;
     }
     if (gamingSettings.autoFreeRam) {
-      await runSessionRamTrim('session-start');
-      appliedActions.push('RAM optimisée');
+      const startUsedPct = os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100) : 0;
+      if (startUsedPct >= 75) {
+        await runSessionRamTrim('session-start');
+        appliedActions.push('RAM optimisée');
+      } else {
+        appliedActions.push('Surveillance RAM');
+      }
       const intervalMs = Math.max(30, gamingSettings.ramIntervalSec || 120) * 1000;
       ramTrimInterval = setInterval(() => {
         if (!gamingModeActive) return;
         const usedPct = os.totalmem() > 0 ? Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100) : 0;
-        if (usedPct >= 65) {
+        if (usedPct >= 75) {
           runSessionRamTrim('periodic');
         }
       }, intervalMs);
@@ -969,6 +990,7 @@ export function setupGamingIPC(
           await gamingManager.enableGamingOptimizations(targetPid, targetName, {
             priority: prof?.priority,
             applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
+            startPresentMon: Boolean(gamingSettings.hudEnabled || gamingSettings.autoHudOnGame || sharedOverlayControls?.isOpen()),
           });
           const extras = (await sharedSessionControllers.applyExtras?.(targetName)) || [];
           notificationManager.emit({
@@ -2168,6 +2190,7 @@ export function setupGamingIPC(
           await gamingManager.enableGamingOptimizations(targetPid, targetName, {
             priority: prof?.priority,
             applyPowerPlan: prof ? prof.powerPlan === 'performance' : true,
+            startPresentMon: Boolean(gamingSettings.hudEnabled || gamingSettings.autoHudOnGame || sharedOverlayControls?.isOpen()),
           });
           const extras = await applySessionBoostExtras(targetName);
           notificationManager.emit({
@@ -2547,9 +2570,11 @@ export function startGameDetection(
   if (overlayControls) sharedOverlayControls = overlayControls;
   if (gameDetectionInterval) clearInterval(gameDetectionInterval);
   let lazyLibraryWarmed = false;
+  let pollCounter = 0;
 
   gameDetectionInterval = setInterval(async () => {
     try {
+      pollCounter += 1;
       // Pré-chauffe complète multi-lanceurs dès le démarrage (EGLv2/Xbox/Steam/Ubisoft/EA...)
       if (!lazyLibraryWarmed && cachedLibraryGames.length === 0 && sharedScanLibrariesFn) {
         lazyLibraryWarmed = true;
@@ -2558,9 +2583,14 @@ export function startGameDetection(
         } catch {}
       }
 
-      if (!autoDetectEnabled && currentGameIdentity === null && cachedLibraryGames.length === 0) return;
+      if (!autoDetectEnabled && currentGameIdentity === null && cachedLibraryGames.length === 0) {
+        setUpdaterGameActive(false);
+        return;
+      }
 
-      const procs = await queryRunningProcessesForGames();
+      // En jeu actif (ex: Fortnite), utiliser d'abord tasklist.exe natif (~15ms, 0 .NET/PowerShell) pour éviter tout micro-stutter CPU
+      const useFastNative = Boolean((currentGameIdentity !== null || gamingModeActive) && (pollCounter % 5 !== 0));
+      const procs = await queryRunningProcessesForGames(useFastNative);
       // Ne jamais conclure qu'un jeu est fermé si l'interrogation processus a échoué/expiré
       if (!procs || procs.length === 0) return;
 
@@ -2583,6 +2613,10 @@ export function startGameDetection(
           win.webContents.send('gaming:running-games-changed', runningMatches);
         }
       }
+
+      // Informer l'updater si un jeu est actuellement actif (met les mises à jour automatiques en pause)
+      const isAnyGameLive = runningMatches.length > 0 || currentGameIdentity !== null || gamingModeActive;
+      setUpdaterGameActive(isAnyGameLive);
 
       // Libérer les jeux marqués "arrêtés manuellement" uniquement lorsqu'ils ne tournent plus du tout
       const activeLowerSet = new Set(nextNames.map((n) => n.toLowerCase()));
@@ -2674,6 +2708,7 @@ export function startGameDetection(
           await gamingManager.enableGamingOptimizations(launched.pid, launched.gameName, {
             priority: savedProfile?.priority,
             applyPowerPlan: savedProfile ? savedProfile.powerPlan === 'performance' : true,
+            startPresentMon: Boolean(gamingSettings.hudEnabled || gamingSettings.autoHudOnGame || sharedOverlayControls?.isOpen()),
           });
         } catch (e: any) {
           logger.warn('[Gaming] Auto-boost optimization error:', e?.message);

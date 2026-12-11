@@ -972,6 +972,32 @@ await runTest('35. v1.0.10 fixes: UpdateModal countdown, logo splash stats, mode
   assert.ok(obsRes.observations.network.detail.includes('Japan'), 'Network observation must reflect active VPN');
 });
 
+await runTest('36. v1.0.11 fixes: Fortnite boost protection (RAM exclusions/no-PS/no-ETW), taskbar progress, background reduce & in-game update pause', () => {
+  const perfSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/performance.ts'), 'utf8');
+  for (const marker of ['excludeNames?:', 'excludePids?:', 'easyanticheat.*', 'nvcontainer', 'audiodg']) {
+    assert.ok(perfSrc.includes(marker), `performance.ts missing game RAM exclusion marker: ${marker}`);
+  }
+
+  const gmSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gamingManager.ts'), 'utf8');
+  assert.ok(gmSrc.includes('startPresentMon?: boolean') && gmSrc.includes('if (opts?.startPresentMon)'), 'GamingManager must only launch PresentMon when HUD is enabled');
+
+  const gamingSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/gaming.ts'), 'utf8');
+  for (const marker of ['queryProcessesNativeFast', 'setUpdaterGameActive', 'usedPct >= 75']) {
+    assert.ok(gamingSrc.includes(marker), `gaming.ts missing v1.0.11 low-overhead/update-pause marker: ${marker}`);
+  }
+
+  const updSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/main/updater.ts'), 'utf8');
+  for (const marker of ['setUpdaterGameActive', 'postGameSettleDelayMs', 'syncTaskbarProgressBar', 'setProgressBar', '$minBtn']) {
+    assert.ok(updSrc.includes(marker), `updater.ts missing v1.0.11 pause/taskbar/minimize marker: ${marker}`);
+  }
+
+  const modalSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/UpdateModal.tsx'), 'utf8');
+  assert.ok(modalSrc.includes('onMinimizeToBackground') && modalSrc.includes('Réduire (arrière-plan)') && modalSrc.includes('Installer maintenant quand même'), 'UpdateModal must expose minimize and forceDuringGame override');
+
+  const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('gamingActive={gamingModeActive}') && appSrc.includes('updateModalMinimized'), 'App.tsx must pass gamingActive and support minimized background updates');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
 

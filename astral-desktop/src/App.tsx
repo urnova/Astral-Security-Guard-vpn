@@ -24,6 +24,8 @@ export default function App() {
   const [gamingModeActive, setGaming]     = useState(false);
   const [currentGame, setCurrentGame]     = useState<string | null>(null);
   const [updateInfo, setUpdateInfo]       = useState<any>(null);
+  const [updaterState, setUpdaterState]   = useState<any>(null);
+  const [updateModalMinimized, setUpdateModalMinimized] = useState(false);
   const [isAdmin, setIsAdmin]             = useState(true);
   const [dndEnabled, setDndEnabled]       = useState(false);
   const [firstName, setFirstName]         = useState('');
@@ -75,8 +77,17 @@ export default function App() {
       setGaming(false); setCurrentGame(null);
     });
     const cleanupUpdate = api.on('updater:state-changed', (s: any) => {
-      if ((s?.status === 'available' || (s?.status === 'downloaded' && !s?.isDeferred)) && s.updateInfo) {
-        setUpdateInfo(s.updateInfo);
+      if (s) setUpdaterState(s);
+      if (
+        (s?.status === 'available' || s?.status === 'downloading' || (s?.status === 'downloaded' && !s?.isDeferred)) &&
+        s.updateInfo &&
+        !s?.pausedForGame
+      ) {
+        setUpdateInfo((prev: any) => prev || s.updateInfo);
+      }
+      if (s?.status === 'downloaded' && !s?.isDeferred && !s?.pausedForGame) {
+        setUpdateModalMinimized(false);
+        if (s.updateInfo) setUpdateInfo(s.updateInfo);
       }
     });
     const cleanupProfile = api.on('profile:updated', () => refreshProfile());
@@ -159,7 +170,15 @@ export default function App() {
 
 
         {/* Dedicated Window Drag & Full-Width Titlebar Strip (with reserved window controls area) */}
-        <AppTitlebar gamingActive={gamingModeActive} currentGame={currentGame} />
+        <AppTitlebar
+          gamingActive={gamingModeActive}
+          currentGame={currentGame}
+          updaterState={updaterState}
+          onRestoreUpdate={() => {
+            setUpdateModalMinimized(false);
+            if (updaterState?.updateInfo) setUpdateInfo(updaterState.updateInfo);
+          }}
+        />
 
         <div className="app-body">
           <Sidebar
@@ -237,7 +256,17 @@ export default function App() {
         </div>
 
         <DownloadScanModal />
-        {updateInfo && <UpdateModal info={updateInfo} onClose={() => setUpdateInfo(null)} />}
+        {updateInfo && !updateModalMinimized && (
+          <UpdateModal
+            info={updateInfo}
+            gamingActive={gamingModeActive}
+            onMinimizeToBackground={() => setUpdateModalMinimized(true)}
+            onClose={() => {
+              setUpdateModalMinimized(false);
+              setUpdateInfo(null);
+            }}
+          />
+        )}
       </div>
     </SystemProvider>
   );

@@ -135,7 +135,7 @@ class GamingManager {
   public async enableGamingOptimizations(
     pid: number,
     gameName: string,
-    opts?: { priority?: 'Normal' | 'AboveNormal' | 'High'; applyPowerPlan?: boolean }
+    opts?: { priority?: 'Normal' | 'AboveNormal' | 'High'; applyPowerPlan?: boolean; startPresentMon?: boolean }
   ): Promise<GamingOptimizationResult> {
     // 1. Validation de sécurité : exclusion stricte des processus système
     const cleanName = gameName.toLowerCase().trim();
@@ -203,8 +203,10 @@ class GamingManager {
       }
     }
 
-    // 7. Lancement de la capture PresentMon si disponible
-    presentMonEngine.startCapture(pid, gameName);
+    // 7. Lancement de la capture PresentMon uniquement si le HUD FPS est réellement demandé (zéro overhead ETW sinon)
+    if (opts?.startPresentMon) {
+      presentMonEngine.startCapture(pid, gameName);
+    }
 
     return {
       success: true,

@@ -70,8 +70,9 @@ const api = {
   // Auto-Updater
   checkUpdate: () => ipcRenderer.invoke('updater:check'),
   downloadUpdate: () => ipcRenderer.invoke('updater:download'),
-  installUpdate: () => ipcRenderer.invoke('updater:install'),
+  installUpdate: (opts?: { forceDuringGame?: boolean }) => ipcRenderer.invoke('updater:install', opts),
   deferUpdate: () => ipcRenderer.invoke('updater:defer'),
+  minimizeForUpdate: () => ipcRenderer.invoke('updater:minimize-window'),
   getUpdaterState: () => ipcRenderer.invoke('updater:get-state'),
   setPreviewChannel: (enabled: boolean) => ipcRenderer.invoke('updater:set-preview-channel', enabled),
   getPreviewChannel: () => ipcRenderer.invoke('updater:get-preview-channel'),

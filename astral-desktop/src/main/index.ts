@@ -419,9 +419,7 @@ export function createOverlay() {
   overlayWin.on('closed', () => {
     overlayPmUnsubscribe?.();
     overlayPmUnsubscribe = null;
-    if (presentMonEngine.getCurrentMetrics().gamePid === 0) {
-      presentMonEngine.stopCapture();
-    }
+    presentMonEngine.stopCapture();
     overlayWin = null;
     hudEnabled = false;
     broadcastHudState();
@@ -431,9 +429,7 @@ export function createOverlay() {
 export function destroyOverlay() {
   overlayPmUnsubscribe?.();
   overlayPmUnsubscribe = null;
-  if (presentMonEngine.getCurrentMetrics().gamePid === 0) {
-    presentMonEngine.stopCapture();
-  }
+  presentMonEngine.stopCapture();
   if (overlayWin && !overlayWin.isDestroyed()) {
     overlayWin.close();
     overlayWin = null;
