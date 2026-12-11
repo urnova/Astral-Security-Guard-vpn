@@ -33,7 +33,7 @@ export type NotificationCategory =
 export type NotificationSeverity = 'info' | 'warning' | 'alert' | 'critical';
 
 export interface NotificationActionTarget {
-  tab: 'dashboard' | 'security' | 'performance' | 'gaming' | 'games' | 'network' | 'vpn' | 'vault' | 'beta' | 'settings';
+  tab: 'dashboard' | 'security' | 'performance' | 'gaming' | 'games' | 'network' | 'vpn' | 'vault' | 'settings';
   action?: string;
   params?: Record<string, any>;
 }

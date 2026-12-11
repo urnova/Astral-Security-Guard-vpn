@@ -1,9 +1,15 @@
 import { useState, useEffect } from 'react';
 import { playNotificationTone } from '../../shared/notificationSound';
 import {
+  formatEmployeeIdInput,
+  formatTotpCodeInput,
+  isValidEmployeeIdFormat,
+} from '../../shared/astralEmployeeFormat';
+import {
   User, Palette, Sliders, Shield,
   Bell, RefreshCw, Info, Check, CheckCircle2,
-  AlertTriangle, X, Save, Activity, Volume2, Zap, FlaskConical, Sparkles
+  AlertTriangle, X, Save, Activity, Volume2, Zap, FlaskConical, Sparkles,
+  Lock, KeyRound, LogOut, ShieldCheck, ExternalLink
 } from 'lucide-react';
 
 const api = (window as any).vanguard;
@@ -15,7 +21,6 @@ export interface SettingsTabProps {
   onRelaunchOnboarding?: () => void;
   currentTheme?:         string;
   onThemeChange?:        (theme: string) => void;
-  onOpenBetaAuth?:       () => void;
 }
 
 type Section =
@@ -81,7 +86,6 @@ export default function SettingsTab({
   onRelaunchOnboarding,
   currentTheme = 'vanguard-dark',
   onThemeChange,
-  onOpenBetaAuth,
 }: SettingsTabProps) {
   const [activeSection, setActiveSection] = useState<Section>('appearance');
   const [aiConsent, setAiConsent] = useState<'granted' | 'declined' | 'unprompted'>('unprompted');
@@ -113,10 +117,16 @@ export default function SettingsTab({
     system: true,
   });
 
-  // Updates
+  // Updates & Astral Employee Beta access
   const [autoUpdate, setAutoUpdate]         = useState(true);
   const [betaChannel, setBetaChannel]       = useState(false);
-  const [betaEmployeeAuthorized, setBetaEmployeeAuthorized] = useState(false);
+  const [employeeSession, setEmployeeSession] = useState<any>(null);
+  const [betaAuthOpen, setBetaAuthOpen]     = useState(false);
+  const [empIdInput, setEmpIdInput]         = useState('');
+  const [empCodeInput, setEmpCodeInput]     = useState('');
+  const [empVerifying, setEmpVerifying]     = useState(false);
+  const [empError, setEmpError]             = useState('');
+  const [checkingToken, setCheckingToken]   = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus]     = useState('');
   const [currentVersion, setCurrentVersion] = useState('');
@@ -213,20 +223,27 @@ export default function SettingsTab({
       if (res) setAiConsentInfo(res);
     }).catch(() => {});
 
-    // Load preview channel state & Astral employee authorization
+    // Load preview channel state & Astral employee session
     api.getPreviewChannel?.().then((res: any) => {
       if (typeof res?.previewChannel === 'boolean') setBetaChannel(res.previewChannel);
-      if (typeof res?.employeeAuthorized === 'boolean') setBetaEmployeeAuthorized(res.employeeAuthorized);
     }).catch(() => {});
 
     api.astralEmployee?.getStatus?.().then((st: any) => {
-      if (st) setBetaEmployeeAuthorized(Boolean(st.verified));
+      if (st?.verified && st?.session) {
+        setEmployeeSession(st.session);
+      } else {
+        setEmployeeSession(null);
+      }
     }).catch(() => {});
 
     const unEmployee = api.on?.('astral:employee-session-changed', (payload: any) => {
-      const ok = Boolean(payload?.verified);
-      setBetaEmployeeAuthorized(ok);
-      if (!ok) setBetaChannel(false);
+      if (payload?.verified && payload?.session) {
+        setEmployeeSession(payload.session);
+        setBetaAuthOpen(false);
+      } else {
+        setEmployeeSession(null);
+        setBetaChannel(false);
+      }
     });
 
     // Load auto-update setting
@@ -392,27 +409,86 @@ export default function SettingsTab({
   };
 
   const handleToggleBetaChannel = async (val: boolean) => {
-    if (val && !betaEmployeeAuthorized) {
-      showToast('Section Bêta réservée aux employés Astral — authentification requise');
-      onOpenBetaAuth?.();
+    if (val && !employeeSession) {
+      setBetaAuthOpen(true);
+      showToast('Authentification employé Astral requise pour le canal Bêta');
       return;
     }
     try {
       const res = await api?.setPreviewChannel?.(val);
       if (res?.success === false) {
         setBetaChannel(false);
-        showToast(res?.error || 'Accès Bêta réservé aux employés Astral');
-        if (res?.blocked) onOpenBetaAuth?.();
+        showToast(res?.error || 'Accès réservé aux employés certifiés Astral');
+        if (res?.blocked) setBetaAuthOpen(true);
         return;
       }
       setBetaChannel(Boolean(res?.previewChannel ?? val));
       showToast(val
-        ? 'Canal Préversion activé — mises à jour bêta autorisées'
-        : 'Canal stable rétabli — mises à jour officielles uniquement'
+        ? 'Canal Préversion (Bêta) activé'
+        : 'Canal stable rétabli — versions officielles uniquement'
       );
     } catch {
       showToast('Erreur lors du changement de canal');
     }
+  };
+
+  const handleAstralEmployeeVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!api?.astralEmployee?.verify) return;
+    setEmpError('');
+    setEmpVerifying(true);
+    try {
+      const res = await api.astralEmployee.verify({
+        employeeId: empIdInput,
+        code: empCodeInput,
+      });
+      if (res?.success && res?.session) {
+        setEmployeeSession(res.session);
+        setBetaChannel(true);
+        setBetaAuthOpen(false);
+        setEmpCodeInput('');
+        showToast(`Canal Bêta débloqué (${res.session.displayName} · ${res.session.grade})`);
+        handleCheckUpdate();
+      } else {
+        setEmpError(res?.error || 'Vérification employé refusée.');
+      }
+    } catch (err: any) {
+      setEmpError(err?.message || 'Erreur lors de la vérification.');
+    } finally {
+      setEmpVerifying(false);
+    }
+  };
+
+  const handleVerifyEmployeeToken = async () => {
+    if (!api?.astralEmployee?.verifyToken) return;
+    setCheckingToken(true);
+    try {
+      const res = await api.astralEmployee.verifyToken();
+      if (res?.tokenValid && res?.session) {
+        setEmployeeSession(res.session);
+        showToast(`Identité certifiée confirmée (${res.session.displayName} · ${res.session.grade})`);
+      } else if (res?.expired) {
+        showToast('Jeton de session (1h) expiré — revalidez avec un code 60s si besoin');
+      } else {
+        showToast('Impossible de vérifier le jeton auprès d’Astral Hub');
+      }
+    } catch {
+      showToast('Erreur de vérification du jeton');
+    } finally {
+      setCheckingToken(false);
+    }
+  };
+
+  const handleAstralEmployeeLogout = async () => {
+    try {
+      await api?.astralEmployee?.logout?.();
+      setEmployeeSession(null);
+      setBetaChannel(false);
+      setBetaAuthOpen(false);
+      setEmpCodeInput('');
+      setEmpError('');
+      showToast('Session employé fermée — canal Bêta reverrouillé');
+    } catch {}
   };
 
   const handleToggleAutoUpdate = async (val: boolean) => {
@@ -1210,47 +1286,243 @@ export default function SettingsTab({
                   />
                 </div>
 
-                <div className="setting-row" style={{ borderTop: '1px solid var(--line)', paddingTop: 14 }}>
-                  <div className="setting-info">
-                    <div className="setting-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <FlaskConical size={13} style={{ color: betaChannel ? 'var(--a1)' : 'var(--dim)' }} />
-                      Canal Préversion (Bêta · Employés Astral)
-                    </div>
-                    <div className="setting-desc">
-                      {betaEmployeeAuthorized
-                        ? 'Accès employé Astral vérifié — recevez les versions bêta et préreleases avant leur publication publique.'
-                        : 'Accès strictement réservé aux employés Astral authentifiés via Identifiant + Code rotatif 30s (Astral Hub).'}
-                    </div>
-                    {betaEmployeeAuthorized && betaChannel && (
-                      <div style={{
-                        marginTop: 8,
-                        padding: '6px 10px',
-                        background: 'rgba(var(--a1r),.06)',
-                        border: '1px solid rgba(var(--a1r),.18)',
-                        borderRadius: 'var(--r-sm)',
-                        fontSize: 11,
-                        color: 'var(--a1)',
-                      }}>
-                        Les versions marquées <strong>prerelease</strong> sur GitHub seront proposées au téléchargement.
+                <div className="setting-row" style={{ borderTop: '1px solid var(--line)', paddingTop: 14, flexDirection: 'column', alignItems: 'stretch', gap: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+                    <div className="setting-info">
+                      <div className="setting-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <FlaskConical size={13} style={{ color: betaChannel && employeeSession ? 'var(--a1)' : 'var(--dim)' }} />
+                        <span>Canal Préversion (Bêta)</span>
+                        {!employeeSession && (
+                          <span
+                            style={{
+                              fontSize: 9.5,
+                              fontWeight: 600,
+                              color: 'var(--dim)',
+                              background: 'var(--bg)',
+                              border: '1px solid var(--line)',
+                              padding: '1px 6px',
+                              borderRadius: 4,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                            }}
+                          >
+                            <Lock size={9} /> Privé · Astral
+                          </span>
+                        )}
                       </div>
+                      <div className="setting-desc">
+                        {employeeSession
+                          ? 'Accès employé Astral certifié — recevez les préversions de test avant la sortie stable.'
+                          : 'Canal interne réservé aux employés et administrateurs certifiés Astral Technologie.'}
+                      </div>
+                    </div>
+
+                    {employeeSession ? (
+                      <div
+                        className={`sw ${betaChannel ? 'on' : ''}`}
+                        onClick={() => handleToggleBetaChannel(!betaChannel)}
+                        role="switch"
+                        aria-checked={betaChannel}
+                        tabIndex={0}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setBetaAuthOpen(prev => !prev);
+                          setEmpError('');
+                        }}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
+                      >
+                        <KeyRound size={12} />
+                        {betaAuthOpen ? 'Fermer' : 'Accès employé'}
+                      </button>
                     )}
                   </div>
-                  {betaEmployeeAuthorized ? (
-                    <div
-                      className={`sw ${betaChannel ? 'on' : ''}`}
-                      onClick={() => handleToggleBetaChannel(!betaChannel)}
-                      role="switch"
-                      aria-checked={betaChannel}
-                      tabIndex={0}
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => onOpenBetaAuth?.()}
+
+                  {/* Formulaire discret d'authentification Employé Astral (AAAA-0000 + Code 60s usage unique) */}
+                  {!employeeSession && betaAuthOpen && (
+                    <form
+                      onSubmit={handleAstralEmployeeVerify}
+                      style={{
+                        background: 'var(--bg)',
+                        border: '1px solid var(--line)',
+                        borderRadius: 'var(--r-sm)',
+                        padding: 14,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 12,
+                      }}
                     >
-                      Déverrouiller (Bêta)
-                    </button>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text)' }}>
+                          Vérification Astral Hub (code rotatif 60 s · usage unique)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => api?.openExternal?.('https://www.astraltechnologie.fr')}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            padding: 0,
+                            fontSize: 11,
+                            color: 'var(--a1)',
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                          }}
+                        >
+                          <span>Mon Espace → Profil</span>
+                          <ExternalLink size={10} />
+                        </button>
+                      </div>
+
+                      {empError && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '8px 10px',
+                            borderRadius: 'var(--r-sm)',
+                            background: 'rgba(239, 68, 68, 0.1)',
+                            border: '1px solid rgba(239, 68, 68, 0.3)',
+                            color: '#fca5a5',
+                            fontSize: 11,
+                          }}
+                        >
+                          <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                          <span>{empError}</span>
+                        </div>
+                      )}
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 10, alignItems: 'end' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: 10.5, color: 'var(--muted)', marginBottom: 4 }}>
+                            Identifiant (AAAA-0000)
+                          </label>
+                          <input
+                            type="text"
+                            value={empIdInput}
+                            onChange={(e) => setEmpIdInput((prev) => formatEmployeeIdInput(e.target.value, prev))}
+                            placeholder="AAAA-0000"
+                            maxLength={9}
+                            autoComplete="off"
+                            disabled={empVerifying}
+                            style={{
+                              width: '100%',
+                              padding: '7px 10px',
+                              borderRadius: 'var(--r-sm)',
+                              background: 'var(--surface)',
+                              border: '1px solid var(--line)',
+                              color: 'var(--text)',
+                              fontFamily: 'var(--mono)',
+                              fontSize: 12,
+                              letterSpacing: '0.06em',
+                            }}
+                          />
+                        </div>
+
+                        <div>
+                          <label style={{ display: 'block', fontSize: 10.5, color: 'var(--muted)', marginBottom: 4 }}>
+                            Code rotatif (6 chiffres)
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={empCodeInput}
+                            onChange={(e) => setEmpCodeInput(formatTotpCodeInput(e.target.value))}
+                            placeholder="000000"
+                            maxLength={6}
+                            autoComplete="one-time-code"
+                            disabled={empVerifying}
+                            style={{
+                              width: '100%',
+                              padding: '7px 10px',
+                              borderRadius: 'var(--r-sm)',
+                              background: 'var(--surface)',
+                              border: '1px solid var(--line)',
+                              color: 'var(--text)',
+                              fontFamily: 'var(--mono)',
+                              fontSize: 12,
+                              letterSpacing: '0.18em',
+                            }}
+                          />
+                        </div>
+
+                        <button
+                          type="submit"
+                          className="btn btn-primary btn-sm"
+                          disabled={empVerifying || !isValidEmployeeIdFormat(empIdInput) || empCodeInput.length !== 6}
+                          style={{ height: 32 }}
+                        >
+                          {empVerifying ? 'Vérification…' : 'Débloquer'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {/* Badge discret de session employé certifiée */}
+                  {employeeSession && (
+                    <div
+                      style={{
+                        background: 'var(--bg)',
+                        border: '1px solid rgba(var(--a1r), 0.22)',
+                        borderRadius: 'var(--r-sm)',
+                        padding: '10px 12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                        {employeeSession.photoURL ? (
+                          <img
+                            src={employeeSession.photoURL}
+                            alt=""
+                            style={{ width: 26, height: 26, borderRadius: '50%', objectFit: 'cover', border: '1px solid var(--line)' }}
+                          />
+                        ) : (
+                          <ShieldCheck size={16} style={{ color: 'var(--ok)', flexShrink: 0 }} />
+                        )}
+                        <div style={{ fontSize: 11.5, color: 'var(--text)', minWidth: 0 }}>
+                          <span style={{ fontWeight: 600 }}>{employeeSession.displayName}</span>
+                          <span style={{ color: 'var(--muted)' }}>
+                            {' · '}{employeeSession.roleTitle || `Grade ${employeeSession.grade}`}
+                            {' · '}
+                          </span>
+                          <span style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--a1)' }}>
+                            {employeeSession.employeeId}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleVerifyEmployeeToken}
+                          disabled={checkingToken}
+                          title="Vérifier le jeton de session sur Astral Hub"
+                        >
+                          {checkingToken ? 'Vérif…' : 'Vérifier jeton'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleAstralEmployeeLogout}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        >
+                          <LogOut size={11} />
+                          Déconnecter
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
               </div>

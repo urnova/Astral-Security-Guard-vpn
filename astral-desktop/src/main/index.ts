@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { logger } from './logger';
 import { isAdmin, getWindowsBuildInfo, relaunchElevated, ensurePersistentAdminTask, getAdminPrivilegeRecord } from './adminHelper';
-import { setupAutoUpdater, triggerManualUpdateCheck, syncUpdaterEmployeeGate, getUpdaterDiagnostics } from './updater';
+import { setupAutoUpdater, triggerManualUpdateCheck, syncUpdaterEmployeeGate } from './updater';
 import { setupAstralEmployeeAuthIPC } from './astralEmployeeAuth';
 import { setupSecurityIPC } from './security';
 import { dailyBriefEngine } from './dailyBriefEngine';
@@ -226,13 +226,20 @@ function createMainWindow() {
   setupDownloadScannerIPC(mainWin);
   setupProfileIPC();
   setupAstralEmployeeAuthIPC({
-    onSessionChanged: () => {
+    onVerified: () => {
+      savePreferences({ previewChannel: true });
       syncUpdaterEmployeeGate();
       try {
         mainWin?.webContents.send('profile:updated', loadPreferences());
       } catch {}
     },
-    getBetaDiagnostics: async () => getUpdaterDiagnostics(),
+    onLoggedOut: () => {
+      savePreferences({ previewChannel: false });
+      syncUpdaterEmployeeGate();
+      try {
+        mainWin?.webContents.send('profile:updated', loadPreferences());
+      } catch {}
+    },
   });
   registerVaultIpc(vaultManager);
 

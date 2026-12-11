@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import {
-  Home, Shield, Wrench, Gauge, Wifi, Lock, Settings, ChevronRight, FolderLock, Gamepad2, FlaskConical
+  Home, Shield, Wrench, Gauge, Wifi, Lock, Settings, ChevronRight, FolderLock, Gamepad2
 } from 'lucide-react';
 
 const NAV = [
@@ -12,7 +12,6 @@ const NAV = [
   { id: 'network',     label: 'Réseau',            Icon: Wifi },
   { id: 'vpn',         label: 'VPN',               Icon: Lock },
   { id: 'vault',       label: 'Vault',             Icon: FolderLock },
-  { id: 'beta',        label: 'Bêta',              Icon: FlaskConical },
 ];
 
 interface Props {
@@ -22,13 +21,12 @@ interface Props {
   currentGame:  string | null;
   firstName:    string;
   lastName:     string;
-  betaUnlocked?: boolean;
   onSettings?:  () => void;
 }
 
 export default function Sidebar({
   activeTab, onTabChange, gamingActive, currentGame,
-  firstName, lastName, betaUnlocked = false, onSettings,
+  firstName, lastName, onSettings,
 }: Props) {
   const pillRef = useRef<HTMLDivElement>(null);
   const navRef  = useRef<HTMLDivElement>(null);
@@ -74,13 +72,6 @@ export default function Sidebar({
                 className="dot"
                 style={{ marginLeft: 'auto', color: 'var(--ok)' }}
               />
-            )}
-            {id === 'beta' && (
-              betaUnlocked ? (
-                <span className="dot" style={{ marginLeft: 'auto', color: 'var(--ok)' }} title="Employé Astral vérifié" />
-              ) : (
-                <Lock size={11} style={{ marginLeft: 'auto', color: 'var(--dim)', opacity: 0.75 }} />
-              )
             )}
           </button>
         ))}

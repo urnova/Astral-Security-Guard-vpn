@@ -7,7 +7,6 @@ import GamingTab from './components/tabs/GamingTab';
 import GameLibraryTab from './components/tabs/GameLibraryTab';
 import VpnTab from './components/tabs/VpnTab';
 import VaultTab from './components/tabs/VaultTab';
-import BetaTab, { AstralEmployeeSessionUI } from './components/tabs/BetaTab';
 import SettingsTab from './components/tabs/SettingsTab';
 import Sidebar from './components/Sidebar';
 import SplashScreen from './components/SplashScreen';
@@ -35,7 +34,6 @@ export default function App() {
   const [splashDone, setSplashDone]       = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [profileData, setProfileData]       = useState<any>(null);
-  const [employeeSession, setEmployeeSession] = useState<AstralEmployeeSessionUI | null>(null);
 
   // Refresh profile & preferences from main
   const refreshProfile = useCallback(() => {
@@ -61,14 +59,8 @@ export default function App() {
   useEffect(() => {
     if (!api) return;
 
-    // Initial profile & Astral employee status
+    // Initial profile load
     refreshProfile();
-    api.astralEmployee?.getStatus?.().then((st: any) => {
-      setEmployeeSession(st?.verified ? st.session : null);
-    }).catch(() => {});
-    const cleanupEmployee = api.on?.('astral:employee-session-changed', (payload: any) => {
-      setEmployeeSession(payload?.verified ? payload.session : null);
-    });
 
     // Admin status
     api.getAdminStatus?.().then((res: any) => {
@@ -124,7 +116,6 @@ export default function App() {
       cleanupNav?.();
       cleanupScanTrigger?.();
       cleanupGamingToggle?.();
-      cleanupEmployee?.();
     };
   }, [refreshProfile]);
 
@@ -197,7 +188,6 @@ export default function App() {
             currentGame={currentGame}
             firstName={firstName}
             lastName={lastName}
-            betaUnlocked={Boolean(employeeSession)}
           />
 
           <div className="app-main">
@@ -249,15 +239,6 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="tab-pane" style={{ height: '100%', display: activeTab === 'beta' ? 'block' : 'none' }}>
-                <div className="pane-scroll">
-                  <BetaTab
-                    session={employeeSession}
-                    onSessionChange={setEmployeeSession}
-                  />
-                </div>
-              </div>
-
               <div className="tab-pane" style={{ height: '100%', display: activeTab === 'settings' ? 'block' : 'none' }}>
                 <div className="pane-scroll">
                 <SettingsTab
@@ -267,7 +248,6 @@ export default function App() {
                   onRelaunchOnboarding={() => setShowOnboarding(true)}
                   currentTheme={theme}
                   onThemeChange={handleThemeChange}
-                  onOpenBetaAuth={() => setActiveTab('beta')}
                 />
                 </div>
               </div>

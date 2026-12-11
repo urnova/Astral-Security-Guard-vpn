@@ -3,17 +3,22 @@ const electronObj: any = electronModule;
 const app = electronObj?.app || electronObj?.default?.app;
 const ipcMain = electronObj?.ipcMain || electronObj?.default?.ipcMain;
 const BrowserWindow = electronObj?.BrowserWindow || electronObj?.default?.BrowserWindow;
-const shell = electronObj?.shell || electronObj?.default?.shell;
 
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { logger } from './logger.ts';
 import { notificationManager } from './notificationManager.ts';
+import {
+  formatTotpCodeInput,
+  isValidEmployeeIdFormat,
+  normalizeEmployeeId,
+} from '../shared/astralEmployeeFormat.ts';
 
 export const ASTRAL_HUB_VERIFY_URL = 'https://www.astraltechnologie.fr/api/connect/employee/verify';
+export const ASTRAL_HUB_TOKEN_VERIFY_URL = 'https://www.astraltechnologie.fr/api/connect/verify';
 export const ASTRAL_HUB_PORTAL_URL = 'https://www.astraltechnologie.fr';
-export const ASTRAL_BETA_PLATFORM = 'Vanguard Core — Section Bêta';
+export const ASTRAL_BETA_PLATFORM = 'Vanguard Core — Canal Préversion (Bêta)';
 export const ASTRAL_BETA_MIN_LEVEL = 2;
 
 export interface AstralEmployeeSession {
@@ -21,17 +26,23 @@ export interface AstralEmployeeSession {
   uid: string;
   displayName: string;
   email: string;
+  photoURL?: string;
   grade: string;
   gradeLevel: number;
+  roleTitle: string;
+  isEmployee: boolean;
   experimentalEnabled: boolean;
   codeMode: string;
+  singleUseRotated: boolean;
+  expiresInSeconds: number;
   platform: string;
   verifiedAt: string;
-  lastCheckedAt: string;
+  sessionToken?: string;
 }
 
 export type AstralVerifyErrorCode =
   | 'invalid_input'
+  | 'bad_request'
   | 'unauthorized'
   | 'forbidden'
   | 'not_found'
@@ -50,7 +61,7 @@ export interface AstralVerifyResult {
 
 export type VerifyFetcher = (
   url: string,
-  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }
+  init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }
 ) => Promise<{ ok: boolean; status: number; json: () => Promise<any>; text?: () => Promise<string> }>;
 
 function getDefaultSessionFilePath(): string {
@@ -76,7 +87,7 @@ function broadcastEmployeeSession(session: AstralEmployeeSession | null) {
 }
 
 /**
- * Lit la session employé Astral vérifiée localement (aucun code TOTP n'est jamais stocké).
+ * Lit la session employé Astral certifiée localement (aucun code rotatif n'est jamais stocké).
  */
 export function getAstralEmployeeSession(customSessionPath?: string): AstralEmployeeSession | null {
   const sessionPath = customSessionPath || getDefaultSessionFilePath();
@@ -88,9 +99,10 @@ export function getAstralEmployeeSession(customSessionPath?: string): AstralEmpl
       parsed &&
       typeof parsed === 'object' &&
       typeof parsed.employeeId === 'string' &&
-      parsed.employeeId.trim().length > 0 &&
+      isValidEmployeeIdFormat(parsed.employeeId) &&
       typeof parsed.gradeLevel === 'number' &&
       parsed.gradeLevel >= ASTRAL_BETA_MIN_LEVEL &&
+      parsed.isEmployee !== false &&
       parsed.experimentalEnabled !== false
     ) {
       return parsed as AstralEmployeeSession;
@@ -124,8 +136,8 @@ export function clearAstralEmployeeSession(customSessionPath?: string): boolean 
 }
 
 /**
- * Vérifie l'identité et le grade d'un employé Astral via son identifiant + code rotatif TOTP (30s)
- * auprès d'Astral Hub (`POST /api/connect/employee/verify`).
+ * Authentifie un employé Astral certifié auprès d'Astral Hub :
+ * Identifiant AAAA-0000 + Code rotatif 60s à usage unique strict.
  * Le code à 6 chiffres n'est jamais journalisé ni conservé localement.
  */
 export async function verifyAstralEmployeeAccess(params: {
@@ -136,16 +148,16 @@ export async function verifyAstralEmployeeAccess(params: {
   customFetcher?: VerifyFetcher;
   customSessionPath?: string;
 }): Promise<AstralVerifyResult> {
-  const normalizedId = String(params?.employeeId || '').trim().toUpperCase();
-  const cleanCode = String(params?.code || '').replace(/[\s-]+/g, '').trim();
+  const normalizedId = normalizeEmployeeId(params?.employeeId || '');
+  const cleanCode = formatTotpCodeInput(params?.code || '');
   const platform = String(params?.platform || ASTRAL_BETA_PLATFORM).trim() || ASTRAL_BETA_PLATFORM;
   const minLevel = typeof params?.minLevel === 'number' && params.minLevel > 0 ? params.minLevel : ASTRAL_BETA_MIN_LEVEL;
 
-  if (!normalizedId || normalizedId.length < 4) {
+  if (!isValidEmployeeIdFormat(normalizedId)) {
     return {
       success: false,
       errorCode: 'invalid_input',
-      error: 'Saisissez votre identifiant employé Astral (ex. ASTRAL-OMEGA-0001).',
+      error: 'Format d’identifiant attendu : AAAA-0000 (4 lettres majuscules suivies de 4 chiffres).',
     };
   }
 
@@ -153,7 +165,7 @@ export async function verifyAstralEmployeeAccess(params: {
     return {
       success: false,
       errorCode: 'invalid_input',
-      error: 'Le code rotatif doit contenir exactement 6 chiffres (renouvelé toutes les 30 secondes).',
+      error: 'Saisissez le code rotatif à 6 chiffres (renouvelé toutes les 60 s, usage unique).',
     };
   }
 
@@ -170,14 +182,14 @@ export async function verifyAstralEmployeeAccess(params: {
   const timeout = setTimeout(() => controller.abort(), 12000);
 
   try {
-    logger.info(`[AstralAuth] Vérification employé Astral demandée (${normalizedId}, platform="${platform}", minLevel=${minLevel})`);
+    logger.info(`[AstralAuth] Vérification employé Astral (${normalizedId}, platform="${platform}", minLevel=${minLevel})`);
 
     const res = await fetcher(ASTRAL_HUB_VERIFY_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'User-Agent': `VanguardCore/${app?.getVersion?.() || '1.0.12'}`,
+        'User-Agent': `VanguardCore/${app?.getVersion?.() || '1.0.13'}`,
       },
       body: JSON.stringify({
         employeeId: normalizedId,
@@ -195,28 +207,38 @@ export async function verifyAstralEmployeeAccess(params: {
       payload = null;
     }
 
+    if (res.status === 400) {
+      logger.warn(`[AstralAuth] Refus 400 pour ${normalizedId} (format ou champ manquant)`);
+      return {
+        success: false,
+        statusCode: 400,
+        errorCode: 'bad_request',
+        error: payload?.error || 'Identifiant (AAAA-0000) ou code rotatif invalide.',
+      };
+    }
+
     if (res.status === 401) {
-      logger.warn(`[AstralAuth] Refus 401 pour ${normalizedId} (code TOTP invalide ou expiré)`);
+      logger.warn(`[AstralAuth] Refus 401 pour ${normalizedId} (code invalide, expiré >60s ou déjà utilisé)`);
       return {
         success: false,
         statusCode: 401,
         errorCode: 'unauthorized',
-        error: 'Code rotatif invalide ou expiré (fenêtre de 30 s). Vérifiez le code affiché sur votre profil Astral Hub.',
+        error: 'Code invalide, expiré (> 60 s) ou déjà utilisé. Saisissez le nouveau code affiché sur Astral Hub.',
       };
     }
 
     if (res.status === 403) {
-      logger.warn(`[AstralAuth] Refus 403 pour ${normalizedId} (grade insuffisant ou non employé)`);
+      logger.warn(`[AstralAuth] Refus 403 pour ${normalizedId} (niveau < ${minLevel} ou non employé)`);
       return {
         success: false,
         statusCode: 403,
         errorCode: 'forbidden',
-        error: payload?.error || `Accès refusé : grade insuffisant (niveau ${minLevel} requis) ou compte non employé Astral.`,
+        error: payload?.error || `Accès refusé : accréditation insuffisante (niveau ${minLevel} requis) ou compte non employé.`,
       };
     }
 
     if (res.status === 404) {
-      logger.warn(`[AstralAuth] Refus 404 pour ${normalizedId} (identifiant introuvable)`);
+      logger.warn(`[AstralAuth] Refus 404 pour ${normalizedId} (introuvable)`);
       return {
         success: false,
         statusCode: 404,
@@ -226,51 +248,68 @@ export async function verifyAstralEmployeeAccess(params: {
     }
 
     if (res.status === 429) {
-      logger.warn(`[AstralAuth] Blocage 429 pour ${normalizedId} (trop de tentatives)`);
+      logger.warn(`[AstralAuth] Blocage 429 pour ${normalizedId} (verrouillage 5 minutes)`);
       return {
         success: false,
         statusCode: 429,
         errorCode: 'rate_limited',
-        error: 'Trop de tentatives erronées (5 essais). Compte temporairement verrouillé 5 minutes sur Astral Hub.',
+        error: payload?.error || 'Verrouillage de sécurité 5 minutes après 5 codes erronés consécutifs sur Astral Hub.',
       };
     }
 
-    if (!res.ok || !payload || payload.valid !== true) {
-      logger.warn(`[AstralAuth] Réponse inattendue HTTP ${res.status} pour ${normalizedId}`);
+    if (!res.ok || !payload || payload.valid !== true || payload.certified !== true) {
+      logger.warn(`[AstralAuth] Réponse non certifiée HTTP ${res.status} pour ${normalizedId}`);
       return {
         success: false,
         statusCode: res.status,
         errorCode: 'invalid_response',
-        error: payload?.error || `La vérification Astral Hub a retourné le statut HTTP ${res.status}.`,
+        error: payload?.error || `Vérification refusée ou non certifiée par Astral Hub (HTTP ${res.status}).`,
+      };
+    }
+
+    if (payload.isEmployee === false || (typeof payload.gradeLevel === 'number' && payload.gradeLevel < minLevel)) {
+      logger.warn(`[AstralAuth] Statut employé/grade insuffisant pour ${normalizedId}`);
+      return {
+        success: false,
+        statusCode: 403,
+        errorCode: 'forbidden',
+        error: 'Compte non employé ou niveau d’accréditation insuffisant pour le canal Préversion.',
       };
     }
 
     if (payload.experimentalEnabled === false) {
-      logger.warn(`[AstralAuth] Accès expérimental désactivé sur le profil de ${normalizedId}`);
+      logger.warn(`[AstralAuth] Accès expérimental désactivé sur Astral Hub pour ${normalizedId}`);
       return {
         success: false,
         statusCode: 200,
         errorCode: 'experimental_disabled',
-        error: 'Votre profil employé n’a pas l’accès expérimental (Bêta) activé sur Astral Hub.',
+        error: 'L’accès expérimental (Bêta) est désactivé sur votre fiche employé Astral Hub.',
       };
     }
 
     const session: AstralEmployeeSession = {
-      employeeId: String(payload.employeeId || normalizedId),
+      employeeId: normalizeEmployeeId(payload.employeeId || normalizedId),
       uid: String(payload.uid || ''),
       displayName: String(payload.displayName || normalizedId),
       email: String(payload.email || ''),
-      grade: String(payload.grade || 'STAFF'),
+      photoURL: typeof payload.photoURL === 'string' && payload.photoURL ? payload.photoURL : undefined,
+      grade: String(payload.grade || '2'),
       gradeLevel: typeof payload.gradeLevel === 'number' ? payload.gradeLevel : minLevel,
+      roleTitle: String(payload.roleTitle || 'Employé Astral'),
+      isEmployee: true,
       experimentalEnabled: payload.experimentalEnabled !== false,
       codeMode: String(payload.codeMode || 'totp'),
+      singleUseRotated: payload.singleUseRotated !== false,
+      expiresInSeconds: typeof payload.expiresInSeconds === 'number' ? payload.expiresInSeconds : 60,
       platform: String(payload.platform || platform),
       verifiedAt: String(payload.verifiedAt || new Date().toISOString()),
-      lastCheckedAt: new Date().toISOString(),
+      sessionToken: typeof payload.sessionToken === 'string' && payload.sessionToken ? payload.sessionToken : undefined,
     };
 
     saveAstralEmployeeSession(session, params.customSessionPath);
-    logger.info(`[AstralAuth] Employé Astral vérifié : ${session.displayName} (${session.employeeId}, grade=${session.grade} nv.${session.gradeLevel})`);
+    logger.info(
+      `[AstralAuth] Employé certifié : ${session.displayName} (${session.employeeId}, ${session.roleTitle}, grade=${session.grade})`
+    );
 
     return {
       success: true,
@@ -279,7 +318,7 @@ export async function verifyAstralEmployeeAccess(params: {
     };
   } catch (err: any) {
     const isTimeout = err?.name === 'AbortError';
-    logger.warn(`[AstralAuth] Échec réseau lors de la vérification ${normalizedId} :`, err?.message);
+    logger.warn(`[AstralAuth] Échec réseau vérification ${normalizedId} :`, err?.message);
     return {
       success: false,
       errorCode: 'network_error',
@@ -292,9 +331,41 @@ export async function verifyAstralEmployeeAccess(params: {
   }
 }
 
+/**
+ * Vérifie la validité du `sessionToken` JWT (1h) auprès de `GET /api/connect/verify?token=...`.
+ */
+export async function verifyAstralSessionToken(
+  sessionToken: string,
+  customFetcher?: VerifyFetcher
+): Promise<{ valid: boolean; certified?: boolean; expired?: boolean; data?: any }> {
+  if (!sessionToken) return { valid: false };
+  const fetcher: VerifyFetcher = customFetcher || (globalThis.fetch as any);
+  if (typeof fetcher !== 'function') return { valid: false };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = `${ASTRAL_HUB_TOKEN_VERIFY_URL}?token=${encodeURIComponent(sessionToken)}`;
+    const res = await fetcher(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.valid || !data?.certified) {
+      return { valid: false, certified: false, expired: res.status === 401, data };
+    }
+    return { valid: true, certified: true, data };
+  } catch {
+    return { valid: false };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export function setupAstralEmployeeAuthIPC(opts?: {
-  onSessionChanged?: (session: AstralEmployeeSession | null) => void;
-  getBetaDiagnostics?: () => Promise<any>;
+  onVerified?: (session: AstralEmployeeSession) => void;
+  onLoggedOut?: () => void;
 }) {
   if (!ipcMain) return;
 
@@ -312,69 +383,47 @@ export function setupAstralEmployeeAuthIPC(opts?: {
     });
 
     if (result.success && result.session) {
-      opts?.onSessionChanged?.(result.session);
+      opts?.onVerified?.(result.session);
       broadcastEmployeeSession(result.session);
       notificationManager.emit({
         category: 'system',
         severity: 'info',
-        title: 'Accès Employé Astral validé',
-        message: `${result.session.displayName} (${result.session.grade}) — Section Bêta déverrouillée et journalisée sur Astral Hub.`,
+        title: 'Canal Bêta déverrouillé (Employé Astral)',
+        message: `${result.session.displayName} (${result.session.roleTitle}) — Préversions Bêta autorisées.`,
         dedupKey: `astral-emp-${result.session.employeeId}`,
-        actionTarget: { tab: 'beta' },
+        actionTarget: { tab: 'settings' },
       });
     }
     return result;
   });
 
+  ipcMain.handle('astral:employee-verify-token', async () => {
+    const session = getAstralEmployeeSession();
+    if (!session?.sessionToken) {
+      return { verified: Boolean(session), tokenValid: false, reason: 'no_token' };
+    }
+    const res = await verifyAstralSessionToken(session.sessionToken);
+    if (res.valid && res.data) {
+      const refreshed: AstralEmployeeSession = {
+        ...session,
+        displayName: String(res.data.displayName || session.displayName),
+        grade: String(res.data.grade || session.grade),
+        gradeLevel: typeof res.data.gradeLevel === 'number' ? res.data.gradeLevel : session.gradeLevel,
+        roleTitle: String(res.data.roleTitle || session.roleTitle),
+        photoURL: typeof res.data.photoURL === 'string' ? res.data.photoURL : session.photoURL,
+      };
+      saveAstralEmployeeSession(refreshed);
+      broadcastEmployeeSession(refreshed);
+      return { verified: true, tokenValid: true, session: refreshed };
+    }
+    return { verified: Boolean(session), tokenValid: false, expired: Boolean(res.expired) };
+  });
+
   ipcMain.handle('astral:employee-logout', () => {
     clearAstralEmployeeSession();
-    opts?.onSessionChanged?.(null);
+    opts?.onLoggedOut?.();
     broadcastEmployeeSession(null);
-    logger.info('[AstralAuth] Session employé Astral verrouillée / déconnectée.');
+    logger.info('[AstralAuth] Session employé déconnectée — canal Bêta verrouillé.');
     return { success: true };
   });
-
-  ipcMain.handle('astral:beta-diagnostics', async () => {
-    const session = getAstralEmployeeSession();
-    if (!session) {
-      return { success: false, authorized: false, error: 'Authentification employé Astral requise.' };
-    }
-    const extra = opts?.getBetaDiagnostics ? await opts.getBetaDiagnostics().catch(() => ({})) : {};
-    const userData = app?.getPath?.('userData') || path.join(process.env.APPDATA || os.homedir(), 'AstralVanguard');
-    const pendingDir = path.join(process.env.LOCALAPPDATA || '', 'vanguard-core-updater', 'pending');
-    let pendingFiles: string[] = [];
-    try {
-      if (fs.existsSync(pendingDir)) {
-        pendingFiles = fs.readdirSync(pendingDir);
-      }
-    } catch {}
-    return {
-      success: true,
-      authorized: true,
-      appVersion: app?.getVersion?.() || '—',
-      platform: process.platform,
-      arch: process.arch,
-      electronVersion: process.versions?.electron || '—',
-      nodeVersion: process.versions?.node || '—',
-      logsDir: path.join(userData, 'logs'),
-      pendingDir,
-      pendingFiles,
-      ...extra,
-    };
-  });
-
-  ipcMain.handle('astral:open-logs-folder', () => {
-    const session = getAstralEmployeeSession();
-    if (!session) {
-      return { success: false, error: 'Accès réservé aux employés Astral.' };
-    }
-    const userData = app?.getPath?.('userData') || path.join(process.env.APPDATA || os.homedir(), 'AstralVanguard');
-    const logsDir = path.join(userData, 'logs');
-    if (fs.existsSync(logsDir)) {
-      shell?.openPath?.(logsDir);
-      return { success: true, logsDir };
-    }
-    return { success: false, error: 'Dossier de logs introuvable.' };
-  });
 }
-

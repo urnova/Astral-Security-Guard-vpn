@@ -357,13 +357,12 @@ const api = {
     exportVault: (params: { destPath: string; mode: 'backup_encrypted' | 'extract_all_plaintext' | 'archive_portable_vgv'; overwrite?: boolean }) => ipcRenderer.invoke('vault:export', params),
   },
 
-  // Accès Employé Astral & Section Bêta (TOTP 30s)
+  // Accès Employé Astral certifié (AAAA-0000 + Code rotatif 60s — débloque le canal Bêta)
   astralEmployee: {
     getStatus: () => ipcRenderer.invoke('astral:employee-status'),
     verify: (payload: { employeeId: string; code: string }) => ipcRenderer.invoke('astral:employee-verify', payload),
+    verifyToken: () => ipcRenderer.invoke('astral:employee-verify-token'),
     logout: () => ipcRenderer.invoke('astral:employee-logout'),
-    getBetaDiagnostics: () => ipcRenderer.invoke('astral:beta-diagnostics'),
-    openLogsFolder: () => ipcRenderer.invoke('astral:open-logs-folder'),
   },
 
   // Hardened Event Listeners with Strict Whitelist
