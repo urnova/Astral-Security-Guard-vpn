@@ -2,6 +2,7 @@
 
 mod astral_auth;
 mod daily_brief;
+mod desktop_notifier;
 mod download_scanner;
 mod gaming;
 mod ipc;
@@ -22,7 +23,7 @@ mod yara;
 use include_dir::{Dir, include_dir};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Window, WindowBuilder};
@@ -40,6 +41,12 @@ enum AppEvent {
     EvalOverlay(String),
     OverlaySetVisible(bool),
     OverlaySetClickThrough(bool),
+    DesktopNotifPump,
+    DesktopNotifClose {
+        opened: bool,
+        tab: Option<String>,
+        seq: u64,
+    },
     ShowMain,
     Quit,
 }
@@ -140,14 +147,17 @@ fn main() {
         use tao::platform::windows::WindowExtWindows;
         let hwnd_raw = window.hwnd() as *mut std::ffi::c_void;
         win_util::apply_dwm_style(hwnd_raw);
-        let hicon = tray::load_app_icon();
-        if !hicon.is_invalid() {
-            unsafe {
-                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
-                let hwnd = HWND(hwnd_raw);
-                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(hicon.0 as isize)));
-                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(hicon.0 as isize)));
+        let hicon_sm = tray::load_app_icon_small();
+        let hicon_lg = tray::load_app_icon_large();
+        unsafe {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
+            let hwnd = HWND(hwnd_raw);
+            if !hicon_sm.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(hicon_sm.0 as isize)));
+            }
+            if !hicon_lg.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(hicon_lg.0 as isize)));
             }
         }
     }
@@ -179,6 +189,21 @@ fn main() {
             "window.__vgEmit && window.__vgEmit({ch_js}, {data_js});"
         )));
     });
+
+    // Brancher les notifications de bureau flottantes Vanguard (bas-droite, thème actif, zéro vol de focus)
+    {
+        let p_notif = proxy.clone();
+        desktop_notifier::init_trigger(move || {
+            let _ = p_notif.send_event(AppEvent::DesktopNotifPump);
+        });
+        let em_hist = emitter.clone();
+        desktop_notifier::init_history_emitter(move |arr| {
+            em_hist("notifications:updated", arr);
+        });
+    }
+
+    // Préchauffe matériel & surveillance GPU temps réel
+    telemetry::start_gpu_monitor();
 
     // Sentinelle téléchargements temps réel reliée directement au WebView
     let _ = download_scanner::start_watcher_with_emit(emitter.clone());
@@ -213,42 +238,73 @@ fn main() {
         });
     }
 
-    // Thread de télémétrie périodique (2s) + métriques Overlay HUD si visible
+    // Thread de télémétrie périodique (1s si Overlay visible, 2s sinon) + FPS PresentMon temps réel
     {
         let em = emitter.clone();
         let p_ov = proxy.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let m = telemetry::get_metrics();
-            em("perf:metrics-update", m["data"].clone());
-            if overlay::is_visible() {
-                let mut hud = gaming::get_hud_metrics();
-                if let Some(o) = hud.as_object_mut() {
-                    let ram = o.get("ram").cloned().unwrap_or(json!(0));
-                    o.entry("ramPercent").or_insert(ram);
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                tick = tick.wrapping_add(1);
+                let ov_vis = overlay::is_visible();
+                if tick % 2 == 0 || ov_vis {
+                    let m = telemetry::get_metrics();
+                    if tick % 2 == 0 {
+                        em("perf:metrics-update", m["data"].clone());
+                    }
+                    if ov_vis {
+                        let d = &m["data"];
+                        let ov_metrics = json!({
+                            "cpu": d["cpuPercent"],
+                            "gpu": d["gpuUtilization"],
+                            "ramPercent": d["ramPercent"]
+                        });
+                        let ov_js = serde_json::to_string(&ov_metrics).unwrap_or_else(|_| "null".into());
+                        let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
+                            "window.__vgEmit && window.__vgEmit('overlay:metrics', {ov_js});"
+                        )));
+                        let pm = gaming::get_presentmon_metrics_json();
+                        let pm_js = serde_json::to_string(&pm).unwrap_or_else(|_| "null".into());
+                        let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
+                            "window.__vgEmit && window.__vgEmit('overlay-presentmon', {pm_js});"
+                        )));
+                    }
                 }
-                let data_js = serde_json::to_string(&hud).unwrap_or_else(|_| "null".into());
-                let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
-                    "window.__vgEmit && window.__vgEmit('overlay:metrics', {data_js});"
-                )));
-            }
-            // Auto-verrouillage du coffre-fort sur inactivité
-            if vault::check_autolock() {
-                em("vault:status-changed", vault::get_status());
+                // Auto-verrouillage du coffre-fort sur inactivité
+                if tick % 2 == 0 && vault::check_autolock() {
+                    em("vault:status-changed", vault::get_status());
+                    desktop_notifier::notify(
+                        "vault",
+                        "info",
+                        "Coffre Vanguard verrouillé",
+                        "Verrouillage automatique après inactivité.",
+                        Some("vault"),
+                    );
+                }
             }
         });
     }
 
-    // Thread de surveillance jeux (4s) + pause/reprise auto-updater 45s après fermeture
+    // Thread de surveillance jeux (4s) + Overlay auto + RAM auto + pause/reprise auto-updater 45s après fermeture
     {
         let em = emitter.clone();
+        let p_game = proxy.clone();
         std::thread::spawn(move || {
             let mut post_game_resume_at: Option<i64> = None;
+            let mut auto_hud_opened = false;
+            let mut last_ram_clean_at = chrono::Utc::now().timestamp();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(4));
                 if let Some(started) = gaming::poll_game_watcher(&|ch, v| em(ch, v)) {
+                    let gset = gaming::get_settings();
                     if started {
                         post_game_resume_at = None;
+                        last_ram_clean_at = chrono::Utc::now().timestamp();
+                        if gset["autoHudOnGame"].as_bool().unwrap_or(false) && !overlay::is_visible() {
+                            auto_hud_opened = true;
+                            let _ = p_game.send_event(AppEvent::OverlaySetVisible(true));
+                        }
                         let mut g = ipc::updater_store().lock().unwrap_or_else(|e| e.into_inner());
                         if g.countdown.is_some() {
                             g.countdown = None;
@@ -257,7 +313,22 @@ fn main() {
                             em("updater:state-changed", ipc::current_updater_json());
                         }
                     } else {
+                        if auto_hud_opened {
+                            auto_hud_opened = false;
+                            let _ = p_game.send_event(AppEvent::OverlaySetVisible(false));
+                        }
                         post_game_resume_at = Some(chrono::Utc::now().timestamp() + 45);
+                    }
+                }
+                if gaming::is_game_active() {
+                    let gset = gaming::get_settings();
+                    if gset["autoFreeRam"].as_bool().unwrap_or(false) {
+                        let interval = gset["autoRamIntervalSec"].as_u64().unwrap_or(300).max(30) as i64;
+                        let now_ts = chrono::Utc::now().timestamp();
+                        if now_ts - last_ram_clean_at >= interval {
+                            last_ram_clean_at = now_ts;
+                            let _ = telemetry::empty_working_sets();
+                        }
                     }
                 }
                 if let Some(at) = post_game_resume_at {
@@ -316,18 +387,29 @@ fn main() {
         });
     }
 
-    // Vérification silencieuse de mise à jour au démarrage (après 6s)
+    // Vérification silencieuse de mise à jour au démarrage (après 6s) + téléchargement auto si activé
     {
         let em = emitter.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(6));
-            let _ = ipc::dispatch("updater:check", &[], em.as_ref());
+            let res = ipc::dispatch("updater:check", &[], em.as_ref());
+            if res["status"].as_str() == Some("available") && profile::get_bool("autoUpdateEnabled", true) {
+                let _ = ipc::dispatch("updater:download", &[], em.as_ref());
+            }
         });
     }
 
     let mut overlay_win: Option<(Window, WebView)> = None;
     let overlay_dir = win_util::install_dir().join("WebView2-Overlay");
     let _ = std::fs::create_dir_all(&overlay_dir);
+
+    let mut notif_win: Option<(Window, WebView)> = None;
+    let notif_dir = win_util::install_dir().join("WebView2-Notify");
+    let _ = std::fs::create_dir_all(&notif_dir);
+    let notif_html_cell: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+    let notif_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let notif_tab: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let mut notif_active = false;
 
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -357,8 +439,125 @@ fn main() {
                         let _ = ov.evaluate_script(&js);
                     }
                 }
+                AppEvent::DesktopNotifPump => {
+                    if notif_active {
+                        return;
+                    }
+                    let Some(next) = desktop_notifier::pop_next() else {
+                        return;
+                    };
+                    let seq = notif_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let html = desktop_notifier::build_notification_html(&next);
+                    if let Ok(mut h) = notif_html_cell.lock() {
+                        *h = html;
+                    }
+                    if let Ok(mut t) = notif_tab.lock() {
+                        *t = next.action_tab.clone();
+                    }
+                    let (nw_w, nw_h) = desktop_notifier::logical_size();
+                    if notif_win.is_none() {
+                        if let Ok(win_n) = WindowBuilder::new()
+                            .with_title("Vanguard Notification")
+                            .with_decorations(false)
+                            .with_transparent(true)
+                            .with_always_on_top(true)
+                            .with_resizable(false)
+                            .with_visible(false)
+                            .with_inner_size(LogicalSize::new(nw_w as f64, nw_h as f64))
+                            .build(elwt)
+                        {
+                            let mut n_ctx = WebContext::new(Some(notif_dir.clone()));
+                            let html_ref = notif_html_cell.clone();
+                            let p_close = proxy.clone();
+                            let seq_ref = notif_seq.clone();
+                            let tab_ref = notif_tab.clone();
+                            if let Ok(wv_n) = WebViewBuilder::new_with_web_context(&mut n_ctx)
+                                .with_custom_protocol("vgnotif".into(), move |_id, _req| {
+                                    let body = html_ref
+                                        .lock()
+                                        .map(|s| s.clone())
+                                        .unwrap_or_default();
+                                    wry::http::Response::builder()
+                                        .header("Content-Type", "text/html; charset=utf-8")
+                                        .header("Cache-Control", "no-store")
+                                        .status(200)
+                                        .body(std::borrow::Cow::Owned(body.into_bytes()))
+                                        .unwrap()
+                                })
+                                .with_transparent(true)
+                                .with_url(&format!("http://vgnotif.localhost/toast?seq={seq}"))
+                                .with_ipc_handler(move |req| {
+                                    let opened = req.body() == "open";
+                                    let cur_seq = seq_ref.load(std::sync::atomic::Ordering::SeqCst);
+                                    let tab = tab_ref.lock().ok().and_then(|g| g.clone());
+                                    let _ = p_close.send_event(AppEvent::DesktopNotifClose {
+                                        opened,
+                                        tab,
+                                        seq: cur_seq,
+                                    });
+                                })
+                                .build(&win_n)
+                            {
+                                notif_win = Some((win_n, wv_n));
+                            }
+                        }
+                    } else if let Some((_, ref wv_n)) = notif_win {
+                        let _ = wv_n.load_url(&format!("http://vgnotif.localhost/toast?seq={seq}"));
+                    }
+                    if let Some((ref win_n, _)) = notif_win {
+                        #[cfg(target_os = "windows")]
+                        {
+                            use tao::platform::windows::WindowExtWindows;
+                            desktop_notifier::position_bottom_right_no_activate(
+                                win_n.hwnd() as *mut std::ffi::c_void,
+                                win_n.scale_factor(),
+                            );
+                        }
+                        notif_active = true;
+                        let p_timer = proxy.clone();
+                        let dur = next.duration_ms;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(dur));
+                            let _ = p_timer.send_event(AppEvent::DesktopNotifClose {
+                                opened: false,
+                                tab: None,
+                                seq,
+                            });
+                        });
+                    }
+                }
+                AppEvent::DesktopNotifClose { opened, tab, seq } => {
+                    let cur_seq = notif_seq.load(std::sync::atomic::Ordering::SeqCst);
+                    if seq != cur_seq || !notif_active {
+                        return;
+                    }
+                    notif_active = false;
+                    if let Some((ref win_n, ref wv_n)) = notif_win {
+                        win_n.set_visible(false);
+                        // Stopper tout audio restant en déchargeant la carte
+                        let _ = wv_n.load_html("<html><body style='background:transparent'></body></html>");
+                    }
+                    if opened {
+                        let _ = proxy.send_event(AppEvent::ShowMain);
+                        if let Some(t) = tab {
+                            emitter("navigation:go-to", json!(t));
+                        }
+                    }
+                    if desktop_notifier::has_pending() {
+                        let p_next = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            let _ = p_next.send_event(AppEvent::DesktopNotifPump);
+                        });
+                    }
+                }
                 AppEvent::OverlaySetVisible(show) => {
                     overlay::set_visible(show);
+                    if show {
+                        gaming::start_presentmon_global_if_idle();
+                    } else if !gaming::is_game_active() {
+                        gaming::stop_presentmon();
+                    }
                     if show && overlay_win.is_none() {
                         if let Ok(ow) = WindowBuilder::new()
                             .with_title("Vanguard Overlay")
@@ -366,7 +565,8 @@ fn main() {
                             .with_transparent(true)
                             .with_always_on_top(true)
                             .with_resizable(false)
-                            .with_inner_size(LogicalSize::new(260.0, 110.0))
+                            .with_position(LogicalPosition::new(32.0, 32.0))
+                            .with_inner_size(LogicalSize::new(410.0, 42.0))
                             .build(elwt)
                         {
                             #[cfg(target_os = "windows")]
@@ -374,7 +574,7 @@ fn main() {
                                 use tao::platform::windows::WindowExtWindows;
                                 overlay::apply_overlay_exstyle(
                                     ow.hwnd() as *mut std::ffi::c_void,
-                                    overlay::is_ignore_mouse(),
+                                    false,
                                 );
                             }
                             let mut ow_ctx = WebContext::new(Some(overlay_dir.clone()));
@@ -563,10 +763,27 @@ fn main() {
                     }
 
                     let cmd_own = cmd.to_string();
+                    let args_clone = args.clone();
                     let em = emitter.clone();
                     let p_eval = proxy.clone();
                     std::thread::spawn(move || {
-                        let res = ipc::dispatch(&cmd_own, &args, em.as_ref());
+                        let res = ipc::dispatch(&cmd_own, &args_clone, em.as_ref());
+                        if cmd_own == "profile:save" {
+                            if let Some(patch) = args_clone.first() {
+                                if let Some(t) = patch.get("theme").and_then(|v| v.as_str()) {
+                                    let t_js = serde_json::to_string(t).unwrap_or_else(|_| "\"vanguard-dark\"".into());
+                                    let _ = p_eval.send_event(AppEvent::EvalOverlay(format!(
+                                        "window.__vgEmit && window.__vgEmit('theme:changed', {t_js});"
+                                    )));
+                                }
+                                if patch.get("overlayFPS").is_some() || patch.get("overlayCPU").is_some() {
+                                    let p_js = serde_json::to_string(patch).unwrap_or_else(|_| "{}".into());
+                                    let _ = p_eval.send_event(AppEvent::EvalOverlay(format!(
+                                        "window.__vgEmit && window.__vgEmit('overlay:options-changed', {p_js});"
+                                    )));
+                                }
+                            }
+                        }
                         let should_reject = res.get("__reject").and_then(|v| v.as_bool()) == Some(true);
                         let should_quit_for_elev = cmd_own == "admin:relaunch-elevated"
                             && res.get("relaunching").and_then(|v| v.as_bool()).unwrap_or(false);

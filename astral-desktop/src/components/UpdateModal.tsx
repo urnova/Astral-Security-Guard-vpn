@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Download, AlertTriangle, CheckCircle2, X, ShieldAlert, RefreshCw, Minus } from 'lucide-react';
+import VanguardLogo from './common/VanguardLogo';
 
 const api = (window as any).vanguard;
 
@@ -109,7 +110,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
   };
 
   const progress     = updaterState?.progressPercent || 0;
-  const currentVer   = updaterState?.currentVersion || '2.0.2';
+  const currentVer   = updaterState?.currentVersion || '2.0.3';
   const targetVer    = info?.version || '';
   const isDownloaded = updaterState?.status === 'downloaded';
   const isInstalling = installing || updaterState?.status === 'installing';
@@ -136,8 +137,8 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
           width: '100%',
           maxWidth: 496,
           background:
-            'radial-gradient(420px 180px at 85% -15%, rgba(122,167,247,0.16), transparent 65%), #0e121a',
-          border: '1px solid rgba(122, 167, 247, 0.22)',
+            'radial-gradient(420px 180px at 85% -15%, rgba(var(--a1r), 0.16), transparent 65%), var(--surface)',
+          border: '1px solid rgba(var(--a1r), 0.24)',
           borderRadius: 18,
           boxShadow: '0 24px 64px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255,255,255,0.03) inset',
           overflow: 'hidden',
@@ -152,8 +153,8 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '16px 20px',
-            borderBottom: '1px solid rgba(255,255,255,0.07)',
-            background: 'rgba(8, 11, 17, 0.55)',
+            borderBottom: '1px solid var(--line)',
+            background: 'var(--sidebar)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -161,16 +162,17 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
               style={{
                 width: 38,
                 height: 38,
-                borderRadius: 12,
-                background: 'linear-gradient(145deg, rgba(122,167,247,0.18), rgba(14,18,26,0.9))',
-                border: '1px solid rgba(122, 167, 247, 0.32)',
+                borderRadius: '50%',
+                background: 'rgba(var(--a1r), 0.12)',
+                border: '1px solid rgba(var(--a1r), 0.30)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                boxShadow: '0 0 20px rgba(122,167,247,0.15)',
+                boxShadow: '0 0 20px rgba(var(--a1r), 0.18)',
+                flexShrink: 0,
               }}
             >
-              <RefreshCw size={16} style={{ color: '#8ab4ff' }} className={isInstalling ? 'animate-spin' : ''} />
+              <VanguardLogo size={24} glow={false} />
             </div>
             <div>
               <h2 style={{ fontSize: 14.5, fontWeight: 700, letterSpacing: '-0.01em' }}>
@@ -183,10 +185,10 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                   className="mono"
                   style={{
                     fontSize: 10.5,
-                    color: '#8ab4ff',
+                    color: 'var(--a1)',
                     fontWeight: 700,
-                    background: 'rgba(122,167,247,0.12)',
-                    border: '1px solid rgba(122,167,247,0.28)',
+                    background: 'rgba(var(--a1r), 0.12)',
+                    border: '1px solid rgba(var(--a1r), 0.28)',
                     padding: '1px 7px',
                     borderRadius: 999,
                   }}
@@ -242,12 +244,12 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
         {/* Content */}
         {isInstalling ? (
           <div style={{ padding: '28px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 20 }}>
-            {/* Spinning glowing badge */}
+            {/* Circular medallion with real logo & spinning ring */}
             <div
               style={{
                 position: 'relative',
-                width: 72,
-                height: 72,
+                width: 76,
+                height: 76,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -258,24 +260,25 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                   position: 'absolute',
                   inset: 0,
                   borderRadius: '50%',
-                  border: '2px solid rgba(var(--a1r), 0.2)',
+                  border: '2.5px solid rgba(var(--a1r), 0.18)',
                   borderTopColor: 'var(--a1)',
-                  animation: 'spin 1.2s linear infinite',
+                  animation: 'spin 1.1s linear infinite',
                 }}
               />
               <div
                 style={{
-                  width: 52,
-                  height: 52,
+                  width: 56,
+                  height: 56,
                   borderRadius: '50%',
-                  background: 'rgba(var(--a1r), 0.12)',
+                  background: 'var(--bg)',
+                  border: '1px solid rgba(var(--a1r), 0.24)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  boxShadow: '0 0 24px rgba(var(--a1r), 0.25)',
+                  boxShadow: '0 0 24px rgba(var(--a1r), 0.22)',
                 }}
               >
-                <RefreshCw size={24} style={{ color: 'var(--a1)', animation: 'spin 3s linear infinite reverse' }} />
+                <VanguardLogo size={32} glow={false} />
               </div>
             </div>
 
@@ -292,7 +295,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
             <div
               style={{
                 width: '100%',
-                background: '#070a10',
+                background: 'var(--bg)',
                 border: '1px solid var(--line)',
                 borderRadius: 'var(--r-sm)',
                 padding: '14px 16px',
@@ -421,8 +424,8 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                 </div>
                 <div
                   style={{
-                    background: '#070a10',
-                    border: '1px solid rgba(255,255,255,0.08)',
+                    background: 'var(--bg)',
+                    border: '1px solid var(--line)',
                     borderRadius: 'var(--r-sm)',
                     padding: 14,
                     fontSize: 12,
@@ -455,15 +458,15 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 7 }}>
                     <span style={{ color: 'var(--muted)' }}>Téléchargement du paquet signé…</span>
-                    <span className="mono" style={{ color: '#8ab4ff', fontWeight: 700 }}>{Math.round(progress)}%</span>
+                    <span className="mono" style={{ color: 'var(--a1)', fontWeight: 700 }}>{Math.round(progress)}%</span>
                   </div>
                   <div style={{ height: 6, background: 'rgba(255,255,255,0.07)', borderRadius: 999, overflow: 'hidden' }}>
                     <div
                       style={{
                         height: '100%',
                         width: `${progress}%`,
-                        background: 'linear-gradient(90deg, #5e8ff0, #7aa7f7, #5eead4)',
-                        boxShadow: '0 0 14px rgba(122,167,247,0.45)',
+                        background: 'linear-gradient(90deg, var(--a2), var(--a1), var(--ok))',
+                        boxShadow: '0 0 14px rgba(var(--a1r), 0.45)',
                         borderRadius: 999,
                         transition: 'width 0.2s cubic-bezier(0.22, 1, 0.36, 1)',
                       }}
@@ -546,7 +549,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                       <div
                         className="mono"
                         style={{
-                          background: '#070a10',
+                          background: 'var(--bg)',
                           padding: '6px 8px',
                           borderRadius: 4,
                           border: '1px solid var(--line)',
@@ -594,8 +597,8 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                 justifyContent: 'space-between',
                 gap: 10,
                 padding: '14px 20px',
-                borderTop: '1px solid rgba(255,255,255,0.07)',
-                background: 'rgba(8, 11, 17, 0.55)',
+                borderTop: '1px solid var(--line)',
+                background: 'var(--sidebar)',
                 flexWrap: 'wrap',
               }}
             >
@@ -629,10 +632,10 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                       gap: 8,
                       borderRadius: 999,
                       padding: '8px 18px',
-                      background: 'linear-gradient(135deg, #86b2ff, #5e8ff0)',
-                      color: '#070a10',
+                      background: 'linear-gradient(135deg, var(--a1), var(--a2))',
+                      color: 'var(--bg)',
                       border: 'none',
-                      boxShadow: '0 0 22px rgba(122,167,247,0.32)',
+                      boxShadow: '0 0 22px rgba(var(--a1r), 0.30)',
                       fontWeight: 700,
                     }}
                   >
@@ -650,10 +653,10 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                       gap: 8,
                       borderRadius: 999,
                       padding: '8px 18px',
-                      background: 'linear-gradient(135deg, #86b2ff, #5eead4)',
-                      color: '#070a10',
+                      background: 'linear-gradient(135deg, var(--a1), var(--ok))',
+                      color: 'var(--bg)',
                       border: 'none',
-                      boxShadow: '0 0 22px rgba(94,234,212,0.28)',
+                      boxShadow: '0 0 22px rgba(var(--a1r), 0.28)',
                       fontWeight: 700,
                     }}
                   >

@@ -333,6 +333,7 @@ function installWryBridge() {
     overlayToggle: (show?: boolean) => invoke('overlay:toggle', show),
     overlayShow: () => invoke('overlay:show'),
     overlayHide: () => invoke('overlay:hide'),
+    dragOverlay: () => send('overlay:drag'),
     getOverlayStatus: () => invoke('overlay:status'),
     hudToggle: () => invoke('hud:toggle'),
     hudGetState: () => invoke('hud:get-state'),

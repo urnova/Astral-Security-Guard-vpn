@@ -91,10 +91,46 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
         if vpn_on { "Tunnel VPN actif." } else { "Connexion directe (VPN inactif)." }
     );
 
+    let mut source = "deterministic";
+    let mut final_headline = headline;
+    let mut final_summary = summary;
+
+    if profile::get_str("aiConsent", "declined") == "granted" {
+        let prompt = format!(
+            "En français, rédige un bilan système PC très concis en JSON strict {{\"headline\":\"...\",\"summary\":\"...\"}} (max 12 mots pour headline, max 28 mots pour summary). Données numériques anonymes : CPU {cpu}%, RAM {ram}%, Disque C: {disk_free:.0}/{disk_total:.0} Go libres, Defender actif={rt}, menaces={threats}, ping={ping} ms, VPN={vpn_on}, coffre ouvert={vault_open}."
+        );
+        let agent = win_util::http_agent(8);
+        if let Ok(mut resp) = agent
+            .post("https://vanguardcore.astraltechnologie.fr/api/support?action=chat")
+            .header("Content-Type", "application/json")
+            .send_json(json!({ "message": prompt, "history": [] }))
+        {
+            if let Ok(body) = resp.body_mut().read_json::<Value>() {
+                if let Some(reply) = body.get("reply").and_then(|v| v.as_str()) {
+                    let start = reply.find('{');
+                    let end = reply.rfind('}');
+                    if let (Some(s), Some(e)) = (start, end) {
+                        if e > s {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&reply[s..=e]) {
+                                let hl = parsed.get("headline").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                let sm = parsed.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if !hl.is_empty() && !sm.is_empty() {
+                                    final_headline = hl.to_string();
+                                    final_summary = sm.to_string();
+                                    source = "ai";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let brief = json!({
-        "source": "deterministic",
-        "headline": headline,
-        "summary": summary,
+        "source": source,
+        "headline": final_headline,
+        "summary": final_summary,
         "observations": {
             "protection": { "status": prot_status, "label": "Sécurité", "detail": prot_detail },
             "storage": { "status": storage_status, "label": "Stockage C:", "detail": storage_detail },

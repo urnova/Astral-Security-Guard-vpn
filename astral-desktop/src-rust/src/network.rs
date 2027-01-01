@@ -4,13 +4,28 @@ use crate::win_util;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::TcpStream;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+static ADAPTER_CACHE: OnceLock<Mutex<Option<(i64, Value)>>> = OnceLock::new();
+
+fn invalidate_adapter_cache() {
+    if let Some(c) = ADAPTER_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            *g = None;
+        }
+    }
+}
+
 pub fn tcp_ping_ms(host: &str, port: u16) -> u64 {
+    tcp_ping_ms_timeout(host, port, 1200)
+}
+
+pub fn tcp_ping_ms_timeout(host: &str, port: u16, timeout_ms: u64) -> u64 {
     let addr = format!("{host}:{port}");
     let Ok(sock) = addr.parse() else { return 0 };
     let start = Instant::now();
-    if TcpStream::connect_timeout(&sock, Duration::from_millis(1200)).is_ok() {
+    if TcpStream::connect_timeout(&sock, Duration::from_millis(timeout_ms)).is_ok() {
         start.elapsed().as_millis() as u64
     } else {
         0
@@ -18,6 +33,15 @@ pub fn tcp_ping_ms(host: &str, port: u16) -> u64 {
 }
 
 pub fn get_adapters() -> Value {
+    let cache = ADAPTER_CACHE.get_or_init(|| Mutex::new(None));
+    let now = chrono::Utc::now().timestamp_millis();
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref v)) = *g {
+            if now - ts < 5_000 {
+                return v.clone();
+            }
+        }
+    }
     let ps = r#"
 $cfg = Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4DefaultGateway -ne $null } | Select-Object -First 1
 if (-not $cfg) { $cfg = Get-NetIPConfiguration -ErrorAction SilentlyContinue | Select-Object -First 1 }
@@ -61,7 +85,7 @@ if ($cfg) {
         "Automatique"
     };
 
-    json!({
+    let res = json!({
         "success": true,
         "activeAdapter": {
             "name": alias,
@@ -83,20 +107,36 @@ if ($cfg) {
         "dnsProvider": dns_provider,
         "gateway": gw,
         "localIp": ip
-    })
+    });
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((now, res.clone()));
+    }
+    res
 }
 
 pub fn get_diagnostics() -> Value {
     let ad = get_adapters();
-    let cf_ping = tcp_ping_ms("1.1.1.1", 443);
-    let gg_ping = tcp_ping_ms("8.8.8.8", 443);
-    let gw_ip = ad["gateway"].as_str().unwrap_or("");
-    let gw_ping = if !gw_ip.is_empty() && gw_ip != "—" {
-        let p = tcp_ping_ms(gw_ip, 80);
-        if p > 0 { Some(p) } else { None }
-    } else {
-        None
-    };
+    let gw_ip = ad["gateway"].as_str().unwrap_or("").to_string();
+    let (cf_ping, gg_ping, gw_ping) = std::thread::scope(|s| {
+        let h_cf = s.spawn(|| tcp_ping_ms("1.1.1.1", 443));
+        let h_gg = s.spawn(|| tcp_ping_ms("8.8.8.8", 443));
+        let h_gw = s.spawn(|| {
+            if !gw_ip.is_empty() && gw_ip != "—" {
+                for port in [80u16, 443, 53] {
+                    let p = tcp_ping_ms_timeout(&gw_ip, port, 300);
+                    if p > 0 {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        });
+        (
+            h_cf.join().unwrap_or(0),
+            h_gg.join().unwrap_or(0),
+            h_gw.join().unwrap_or(None),
+        )
+    });
     let iface_name = ad["activeAdapter"]["name"].as_str().unwrap_or("").to_string();
     let dns_prov = ad["dnsProvider"].as_str().unwrap_or("auto").to_lowercase();
     let dns_key = if dns_prov.contains("cloudflare") {
@@ -143,20 +183,30 @@ pub fn test_dns_latencies() -> Value {
         ("quad9", "Quad9", "9.9.9.9"),
         ("opendns", "OpenDNS", "208.67.222.222"),
     ];
-    let mut results = Vec::new();
-    for (id, name, ip) in targets {
-        let lat = tcp_ping_ms(ip, 53);
-        let lat = if lat == 0 { tcp_ping_ms(ip, 443) } else { lat };
-        let ok = lat > 0;
-        results.push(json!({
-            "id": id,
-            "name": name,
-            "ip": ip,
-            "latencyMs": if ok { json!(lat) } else { Value::Null },
-            "status": if ok { "ok" } else { "unreachable" },
-            "reachable": ok
-        }));
-    }
+    let results: Vec<Value> = std::thread::scope(|s| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|(id, name, ip)| {
+                let id = *id;
+                let name = *name;
+                let ip = *ip;
+                s.spawn(move || {
+                    let lat = tcp_ping_ms_timeout(ip, 53, 600);
+                    let lat = if lat == 0 { tcp_ping_ms_timeout(ip, 443, 600) } else { lat };
+                    let ok = lat > 0;
+                    json!({
+                        "id": id,
+                        "name": name,
+                        "ip": ip,
+                        "latencyMs": if ok { json!(lat) } else { Value::Null },
+                        "status": if ok { "ok" } else { "unreachable" },
+                        "reachable": ok
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
     json!({ "success": true, "results": results })
 }
 
@@ -177,6 +227,7 @@ pub fn set_dns(dns: &str) -> Value {
     };
     match win_util::run_ps(&script) {
         Ok(_) => {
+            invalidate_adapter_cache();
             let _ = win_util::cmd_hidden("ipconfig").arg("/flushdns").output();
             json!({ "success": true, "dns": dns })
         }
@@ -185,6 +236,7 @@ pub fn set_dns(dns: &str) -> Value {
 }
 
 pub fn flush_dns_cache() -> Value {
+    invalidate_adapter_cache();
     match win_util::cmd_hidden("ipconfig").arg("/flushdns").output() {
         Ok(o) if o.status.success() => json!({ "success": true, "message": "Cache DNS purgé." }),
         _ => json!({ "success": false, "error": "Échec de purge du cache DNS." }),
@@ -198,7 +250,7 @@ pub fn speedtest() -> Value {
     let mut down_mbps = 0.0f64;
     if let Ok(mut resp) = agent
         .get("https://speed.cloudflare.com/__down?bytes=10000000")
-        .header("User-Agent", "Vanguard-Core/2.0.1")
+        .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
         .call()
     {
         let mut buf = [0u8; 32768];
@@ -220,7 +272,7 @@ pub fn speedtest() -> Value {
     let up_start = Instant::now();
     if agent
         .post("https://speed.cloudflare.com/__up")
-        .header("User-Agent", "Vanguard-Core/2.0.1")
+        .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
         .header("Content-Type", "application/octet-stream")
         .send(&payload[..])
         .is_ok()
@@ -355,18 +407,26 @@ pub fn wifi_diag() -> Value {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let connected = out.to_lowercase().contains("state") && out.to_lowercase().contains("connected");
+    let out_lc = out.to_lowercase();
+    let connected = (out_lc.contains("état") || out_lc.contains("state"))
+        && (out_lc.contains("connecté") || out_lc.contains("connected"))
+        && !out_lc.contains("déconnecté")
+        && !out_lc.contains("disconnected");
     let mut ssid = String::new();
     let mut signal = String::new();
     let mut channel = String::new();
+    let mut radio = String::new();
     for line in out.lines() {
         let t = line.trim();
-        if t.starts_with("SSID") && !t.starts_with("BSSID") {
+        let tl = t.to_lowercase();
+        if tl.starts_with("ssid") && !tl.starts_with("bssid") {
             ssid = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
-        } else if t.starts_with("Signal") {
+        } else if tl.starts_with("signal") {
             signal = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
-        } else if t.starts_with("Canal") || t.starts_with("Channel") {
+        } else if tl.starts_with("canal") || tl.starts_with("channel") {
             channel = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
+        } else if tl.starts_with("type de radio") || tl.starts_with("radio type") || tl.starts_with("radio") {
+            radio = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
         }
     }
     json!({
@@ -375,6 +435,7 @@ pub fn wifi_diag() -> Value {
         "ssid": ssid,
         "signal": signal,
         "channel": channel,
+        "radio": radio,
         "raw": out
     })
 }

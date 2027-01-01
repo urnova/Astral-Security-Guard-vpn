@@ -1,8 +1,8 @@
 // Routeur IPC central — 100 % des commandes window.vanguard câblées (zéro stub).
 
 use crate::{
-    astral_auth, daily_brief, download_scanner, gaming, maintenance, network, overlay, profile,
-    rollback, security, telemetry, updater, vault, vpn, win_util, yara,
+    astral_auth, daily_brief, desktop_notifier, download_scanner, gaming, maintenance, network,
+    overlay, profile, rollback, security, telemetry, updater, vault, vpn, win_util, yara,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -115,6 +115,15 @@ pub fn dispatch(
             let patch = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let updated = profile::save_profile_patch(&patch);
             emit("profile:updated", updated.clone());
+            if let Some(t) = patch.get("theme").and_then(|v| v.as_str()) {
+                emit("theme:changed", json!({ "theme": t }));
+            }
+            if patch.get("overlayFPS").is_some() || patch.get("overlayCPU").is_some() {
+                emit("overlay:options-changed", json!({
+                    "overlayFPS": updated.get("overlayFPS").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "overlayCPU": updated.get("overlayCPU").and_then(|v| v.as_bool()).unwrap_or(true),
+                }));
+            }
             json!({ "success": true, "profile": updated })
         }
         "settings:set-autostart" => {
@@ -139,21 +148,43 @@ pub fn dispatch(
         // Support / Diagnostics opt-in (via proxy astral-website, zéro clé ask_* dans le binaire)
         "support:report-issue" => {
             let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let title = payload.get("title").or_else(|| payload.get("subject")).and_then(|v| v.as_str()).unwrap_or("Signalement Vanguard Core");
+            let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let email = payload.get("email").or_else(|| payload.get("userEmail")).and_then(|v| v.as_str()).unwrap_or("");
             let body = json!({
-                "title": payload["title"].as_str().unwrap_or("Signalement Vanguard Core"),
-                "message": payload["message"].as_str().unwrap_or(""),
+                "title": title,
+                "subject": title,
+                "message": msg,
+                "userEmail": if email.is_empty() { Value::Null } else { json!(email) },
+                "category": payload.get("category").and_then(|v| v.as_str()).unwrap_or("bug"),
+                "evaTranscript": payload.get("evaTranscript").cloned().unwrap_or(Value::Null),
                 "appVersion": env!("CARGO_PKG_VERSION"),
                 "platform": "windows-rust"
             });
-            let agent = win_util::http_agent(12);
-            match agent
+            let agent = win_util::http_agent(15);
+            let ticket_res = match agent
                 .post("https://vanguardcore.astraltechnologie.fr/api/support?action=ticket")
                 .header("Content-Type", "application/json")
                 .send_json(&body)
             {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true })),
-                Err(e) => json!({ "success": false, "error": format!("Service support indisponible : {e}") }),
+                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
+                Err(e) => json!({ "success": false, "ok": false, "error": format!("Service support indisponible : {e}") }),
+            };
+            if payload.get("sendAsTelemetryError").and_then(|v| v.as_bool()).unwrap_or(false) && !msg.trim().is_empty() {
+                let err_body = json!({
+                    "kind": "error",
+                    "level": "error",
+                    "errorType": "UserBugReport",
+                    "message": format!("{title}: {msg}"),
+                    "appVersion": env!("CARGO_PKG_VERSION"),
+                    "platform": "windows-rust"
+                });
+                let _ = agent
+                    .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
+                    .header("Content-Type", "application/json")
+                    .send_json(&err_body);
             }
+            ticket_res
         }
         "support:chat" => {
             let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
@@ -207,6 +238,16 @@ pub fn dispatch(
             }
             let out = current_updater_json();
             emit("updater:state-changed", out.clone());
+            if let updater::UpdaterState::Available { ref version, .. } = res {
+                desktop_notifier::notify_dedup(
+                    "updater",
+                    "info",
+                    &format!("Mise à jour v{version} disponible"),
+                    "Une nouvelle version de Vanguard Core est prête à être téléchargée.",
+                    &format!("upd-avail:{version}"),
+                    Some("settings"),
+                );
+            }
             let has_err = out.get("error").map(|v| !v.is_null()).unwrap_or(false);
             json!({
                 "success": !has_err,
@@ -220,23 +261,25 @@ pub fn dispatch(
             let target = {
                 let g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                 match &g.state {
-                    updater::UpdaterState::Available { version, download_url, asset_name, .. } => {
-                        Some((version.clone(), download_url.clone(), asset_name.clone()))
+                    updater::UpdaterState::Available { version, notes, download_url, asset_name, .. } => {
+                        Some((version.clone(), notes.clone(), download_url.clone(), asset_name.clone()))
                     }
                     _ => None,
                 }
             };
-            let Some((ver, url, asset)) = target else {
+            let Some((ver, notes, url, asset)) = target else {
                 return json!({ "success": false, "error": "Aucune mise à jour prête à télécharger." });
             };
             let udir = updater::updates_dir(&win_util::app_data_dir());
             let ver_c = ver.clone();
+            let notes_c = notes.clone();
             let res = updater::download_asset(&url, &asset, &udir, |pct| {
                 {
                     let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                     g.state = updater::UpdaterState::Downloading {
                         version: ver_c.clone(),
                         progress: pct,
+                        notes: notes_c.clone(),
                     };
                 }
                 emit("updater:state-changed", current_updater_json());
@@ -248,8 +291,21 @@ pub fn dispatch(
                         g.state = updater::UpdaterState::Ready {
                             version: ver.clone(),
                             installer_path: dest.to_string_lossy().to_string(),
+                            notes: notes.clone(),
                         };
                     }
+                    desktop_notifier::notify_dedup(
+                        "updater",
+                        "success",
+                        &format!("Mise à jour v{ver} prête"),
+                        if gaming::is_game_active() {
+                            "Téléchargement terminé. Installation en pause pendant votre jeu."
+                        } else {
+                            "Téléchargement terminé. Cliquez pour installer et redémarrer."
+                        },
+                        &format!("upd-ready:{ver}"),
+                        Some("settings"),
+                    );
                     start_auto_install_countdown(emit);
                     let out = current_updater_json();
                     emit("updater:state-changed", out.clone());
@@ -769,33 +825,22 @@ pub fn dispatch(
             json!({ "success": true, "prefs": cur })
         }
         "notifications:emit" | "notification:send" | "notification:test" | "notifications:test" => {
-            let (sev, title, msg) = if let Some(s) = arg(args, 0).and_then(|v| v.as_str()) {
+            let (cat, sev, title, msg, tab) = if let Some(s) = arg(args, 0).and_then(|v| v.as_str()) {
                 match s {
-                    "warning" => ("warning", "Alerte de test", "Vérification des notifications d'avertissement Vanguard Core."),
-                    "error" => ("error", "Erreur de test", "Vérification des alertes critiques Vanguard Core."),
-                    _ => ("success", "Test réussi", "Les notifications Vanguard Core fonctionnent correctement."),
+                    "warning" => ("system", "warning", "Test d'avertissement".to_string(), "Exemple d'avertissement affiché près de la zone de notification.".to_string(), Some("settings")),
+                    "error" => ("system", "alert", "Test d'erreur".to_string(), "Exemple d'erreur : la fenêtre reste affichée plus longtemps.".to_string(), Some("settings")),
+                    _ => ("system", "success", "Test réussi".to_string(), "Les notifications de bureau Vanguard fonctionnent.".to_string(), Some("settings")),
                 }
             } else {
                 let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-                let sv = match p.get("severity").or_else(|| p.get("type")).and_then(|v| v.as_str()).unwrap_or("info") {
-                    "warning" => "warning",
-                    "error" => "error",
-                    "success" => "success",
-                    _ => "info",
-                };
+                let c = p.get("category").and_then(|v| v.as_str()).unwrap_or("system");
+                let sv = p.get("severity").or_else(|| p.get("type")).and_then(|v| v.as_str()).unwrap_or("info");
                 let t = p.get("title").and_then(|v| v.as_str()).unwrap_or("Vanguard Core").to_string();
                 let m = p.get("message").or_else(|| p.get("body")).and_then(|v| v.as_str()).unwrap_or("Notification de test.").to_string();
-                let item = profile::push_notification("system", sv, &t, &m, None);
-                emit("notification:toast", item.clone());
-                emit("notification:trigger", item.clone());
-                emit("notifications:updated", Value::Array(profile::get_notification_history()));
-                return json!({ "success": true, "delivered": true, "notification": item });
+                let tb = p.get("actionTarget").and_then(|a| a.get("tab")).and_then(|v| v.as_str());
+                return desktop_notifier::evaluate_and_enqueue(c, sv, p.get("tone").and_then(|v| v.as_str()), &t, &m, p.get("dedupKey").and_then(|v| v.as_str()), tb);
             };
-            let item = profile::push_notification("system", sev, title, msg, None);
-            emit("notification:toast", item.clone());
-            emit("notification:trigger", item.clone());
-            emit("notifications:updated", Value::Array(profile::get_notification_history()));
-            json!({ "success": true, "delivered": true, "notification": item })
+            desktop_notifier::evaluate_and_enqueue(cat, sev, None, &title, &msg, None, tab)
         }
 
         // Vault (VGV1 complet — pickers directs + rejet IPC sur success:false)
@@ -872,8 +917,18 @@ pub fn dispatch(
             res
         }
         "vault:lock" | "vault:close" => {
+            let was_open = vault::get_status()["isOpen"].as_bool().unwrap_or(false);
             let res = vault::lock_vault();
             emit("vault:status-changed", vault::get_status());
+            if was_open {
+                desktop_notifier::notify(
+                    "vault",
+                    "info",
+                    "Coffre Vanguard verrouillé",
+                    "Le coffre local a été verrouillé pour préserver la sécurité de vos données.",
+                    Some("vault"),
+                );
+            }
             res
         }
         "vault:import-files" => {

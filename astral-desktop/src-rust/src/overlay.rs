@@ -37,12 +37,12 @@ pub fn apply_overlay_exstyle(hwnd_raw: *mut std::ffi::c_void, click_through: boo
     unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         };
         let hwnd = HWND(hwnd_raw);
         let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        ex |= WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0;
+        ex |= WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0;
         if click_through {
             ex |= WS_EX_TRANSPARENT.0;
         } else {

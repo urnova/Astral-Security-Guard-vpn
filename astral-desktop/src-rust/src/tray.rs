@@ -9,10 +9,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING,
+    MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HSTRING, PCWSTR, w};
@@ -49,8 +50,30 @@ fn dispatch_action(action: TrayAction) {
     }
 }
 
-pub fn load_app_icon() -> HICON {
+fn load_icon_from_resource(cx: i32, cy: i32) -> Option<HICON> {
     unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        let handle = LoadImageW(
+            Some(hinst.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        let ic = HICON(handle.0);
+        if ic.is_invalid() { None } else { Some(ic) }
+    }
+}
+
+pub fn load_app_icon_small() -> HICON {
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        if let Some(ic) = load_icon_from_resource(cx, cy) {
+            return ic;
+        }
         if let Ok(exe) = std::env::current_exe() {
             let exe_h = HSTRING::from(exe.as_os_str());
             let mut small_icon = HICON::default();
@@ -58,9 +81,31 @@ pub fn load_app_icon() -> HICON {
             if count > 0 && !small_icon.is_invalid() {
                 return small_icon;
             }
+        }
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            if let Ok(ic) = LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)) {
+                if !ic.is_invalid() {
+                    return ic;
+                }
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
+pub fn load_app_icon_large() -> HICON {
+    unsafe {
+        // Charge la couche haute définition (64x64 ou métrique système) pour éviter tout flou dans la barre des tâches / Alt+Tab.
+        let cx = GetSystemMetrics(SM_CXICON).max(48).min(64);
+        let cy = GetSystemMetrics(SM_CYICON).max(48).min(64);
+        if let Some(ic) = load_icon_from_resource(cx, cy) {
+            return ic;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let exe_h = HSTRING::from(exe.as_os_str());
             let mut large_icon = HICON::default();
-            let count_l = ExtractIconExW(&exe_h, 0, Some(&mut large_icon), None, 1);
-            if count_l > 0 && !large_icon.is_invalid() {
+            let count = ExtractIconExW(&exe_h, 0, Some(&mut large_icon), None, 1);
+            if count > 0 && !large_icon.is_invalid() {
                 return large_icon;
             }
         }
@@ -73,6 +118,10 @@ pub fn load_app_icon() -> HICON {
         }
         LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
+}
+
+pub fn load_app_icon() -> HICON {
+    load_app_icon_small()
 }
 
 fn add_tray_icon_with_retry(nid: &NOTIFYICONDATAW) -> bool {

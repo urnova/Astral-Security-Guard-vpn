@@ -21,6 +21,7 @@ export interface SettingsTabProps {
   onRelaunchOnboarding?: () => void;
   currentTheme?:         string;
   onThemeChange?:        (theme: string) => void;
+  onOpenSupport?:        () => void;
 }
 
 type Section =
@@ -86,6 +87,7 @@ export default function SettingsTab({
   onRelaunchOnboarding,
   currentTheme = 'vanguard-dark',
   onThemeChange,
+  onOpenSupport,
 }: SettingsTabProps) {
   const [activeSection, setActiveSection] = useState<Section>('appearance');
   const [aiConsent, setAiConsent] = useState<'granted' | 'declined' | 'unprompted'>('unprompted');
@@ -1587,11 +1589,24 @@ export default function SettingsTab({
                   gap: 16,
                 }}
               >
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>Support intégré &amp; Télémétrie opt-in</div>
-                  <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3, lineHeight: 1.5 }}>
-                    Aucune donnée n’est envoyée sans votre action ou consentement explicite. Les échanges passent par le proxy sécurisé Astral Hub (zéro clé API dans l’application).
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>Support intégré &amp; Télémétrie opt-in</div>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3, lineHeight: 1.5 }}>
+                      Aucune donnée n’est envoyée sans votre action ou consentement explicite. Les échanges passent par le proxy sécurisé Astral Hub (zéro clé API dans l’application).
+                    </div>
                   </div>
+                  {onOpenSupport && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={onOpenSupport}
+                      style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                    >
+                      <ExternalLink size={12} />
+                      <span>Ouvrir l’onglet Support &amp; Eva</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Télémétrie opt-in stricte */}

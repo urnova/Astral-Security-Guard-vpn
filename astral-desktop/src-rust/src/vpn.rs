@@ -2,7 +2,7 @@
 // catalogue VPNGate multi-relais avec auto-failover, management TCP temps réel, profil .ovpn auth,
 // Kill Switch pare-feu Windows réel et détection des conflits VPN tiers).
 
-use crate::{profile, win_util};
+use crate::{desktop_notifier, profile, win_util};
 use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -158,7 +158,7 @@ pub fn download_engine_msi<F: Fn(Value)>(emit_progress: F) -> Value {
     let agent = win_util::http_agent(45);
     let resp = agent
         .get(OPENVPN_URL)
-        .header("User-Agent", "Vanguard-Core/2.0.1")
+        .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
         .call()
         .or_else(|_| agent.get(OPENVPN_MIRROR).header("User-Agent", "Vanguard-Core/2.0.1").call());
 
@@ -568,7 +568,7 @@ pub fn fetch_servers(force_refresh: bool) -> Value {
     let agent = win_util::http_agent(18);
     let body = match agent
         .get("https://www.vpngate.net/api/iphone/")
-        .header("User-Agent", "Vanguard-Core/2.0.1")
+        .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
         .call()
     {
         Ok(mut r) => r.body_mut().read_to_string().unwrap_or_default(),
@@ -612,6 +612,23 @@ pub fn fetch_servers(force_refresh: bool) -> Value {
     json!({ "success": true, "servers": summary, "countries": summary })
 }
 
+fn poll_mgmt_connected(port: u16) -> Option<bool> {
+    let addr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.write_all(b"state\n");
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    if text.contains(",CONNECTED,") {
+        Some(true)
+    } else if text.contains(",EXITING,") || text.contains(",RECONNECTING,") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, country: &str, code: &str, ip: &str) -> Value {
     let Some(exe) = find_openvpn_exe() else {
         return json!({ "success": false, "error": "Moteur OpenVPN non installé." });
@@ -631,8 +648,33 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
         cmd.args(["--auth-user-pass", &af.to_string_lossy()]);
     }
     match cmd.spawn() {
-        Ok(child) => {
+        Ok(mut child) => {
             let pid = child.id();
+            // Vérifier jusqu'à 10 s via le port de management que OpenVPN ne quitte pas en erreur
+            // et atteint CONNECTED (ou reste vivant sans échec précoce)
+            let mut early_exit = false;
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Ok(Some(_status)) = child.try_wait() {
+                    early_exit = true;
+                    break;
+                }
+                if let Some(true) = poll_mgmt_connected(MGMT_PORT) {
+                    break;
+                }
+                if let Some(false) = poll_mgmt_connected(MGMT_PORT) {
+                    early_exit = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+            if early_exit {
+                if let Some(af) = auth_file {
+                    let _ = fs::remove_file(af);
+                }
+                return json!({ "success": false, "error": format!("Échec de la négociation OpenVPN sur {label}.") });
+            }
             let ks_enabled = profile::get_bool("vpnKillSwitch", false);
             let ks_applied = if ks_enabled { apply_killswitch_rules(true) } else { false };
             if let Ok(mut g) = VPN_STATE.lock() {
@@ -648,12 +690,20 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
                     killswitch_applied: ks_applied,
                 });
             }
+            desktop_notifier::notify(
+                "vpn",
+                "success",
+                "VPN connecté",
+                &format!("Tunnel chiffré actif vers {label}."),
+                Some("vpn"),
+            );
             json!({ "success": true, "connected": true, "pid": pid, "serverName": label })
         }
         Err(e) => {
             if let Some(af) = auth_file {
                 let _ = fs::remove_file(af);
             }
+            desktop_notifier::notify("vpn", "alert", "Échec connexion VPN", &e.to_string(), Some("vpn"));
             json!({ "success": false, "error": e.to_string() })
         }
     }
@@ -725,6 +775,13 @@ pub fn connect(raw_server_id: &str) -> Value {
             return res;
         }
     }
+    desktop_notifier::notify(
+        "vpn",
+        "alert",
+        "Connexion VPN impossible",
+        "Aucun relais disponible n'a répondu pour ce pays.",
+        Some("vpn"),
+    );
     json!({ "success": false, "error": "Impossible de démarrer un relais VPN pour ce pays." })
 }
 
@@ -789,6 +846,13 @@ pub fn disconnect() -> Value {
         if let Some(af) = st.auth_file {
             let _ = fs::remove_file(af);
         }
+        desktop_notifier::notify(
+            "vpn",
+            "info",
+            "VPN déconnecté",
+            &format!("Session {} fermée.", st.server_name),
+            Some("vpn"),
+        );
     }
     let _ = fs::remove_file(win_util::app_data_dir().join("vpn-auth.tmp"));
     json!({ "success": true, "connected": false, "state": "disconnected" })

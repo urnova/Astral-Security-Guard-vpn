@@ -1,6 +1,6 @@
 // Orchestrateur Microsoft Defender complet (MpCmdRun / PowerShell masqué, menaces, planification, ClamAV optionnel, remédiation)
 
-use crate::{profile, win_util};
+use crate::{desktop_notifier, profile, win_util};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,6 +23,7 @@ pub fn get_status() -> Value {
 $s = Get-MpComputerStatus -ErrorAction SilentlyContinue
 $p = Get-MpPreference -ErrorAction SilentlyContinue
 $fw = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.Enabled }).Count -gt 0
+$tc = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Select-Object -First 30).Count
 if ($s) {
   @{
     realTimeEnabled = [bool]$s.RealTimeProtectionEnabled
@@ -38,6 +39,7 @@ if ($s) {
     puaEnabled = if($p){$p.PUAProtection -eq 1}else{$false}
     cfaEnabled = if($p){$p.EnableControlledFolderAccess -eq 1}else{$false}
     netProtEnabled = if($p){$p.EnableNetworkProtection -eq 1}else{$false}
+    threatsCount = [int]$tc
   } | ConvertTo-Json -Compress
 }
 "#;
@@ -46,10 +48,10 @@ if ($s) {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
 
-    let threats_count = get_threats()["threats"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let threats_count = parsed
+        .get("threatsCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
 
     let rt = parsed.get("realTimeEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let av = parsed.get("antivirusEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -129,6 +131,13 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
         Err(e) => (false, Some(e)),
     };
 
+    if let Ok(mut g) = STATUS_CACHE.lock() {
+        *g = None;
+    }
+    let threat_res = get_threats();
+    let threat_list = threat_res["threats"].as_array().cloned().unwrap_or_default();
+    let threats_count = threat_list.len();
+
     let when = chrono::Local::now().format("%d/%m/%Y %H:%M").to_string();
     let entry = json!({
         "id": uuid::Uuid::new_v4().to_string(),
@@ -138,10 +147,10 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
         "timestamp": started,
         "durationSec": elapsed,
         "duration": format!("{elapsed} s"),
-        "result": if ok { "Propre" } else { "Erreur" },
-        "status": if ok { "clean" } else { "error" },
-        "threats": 0,
-        "threatsFound": 0,
+        "result": if !ok { "Erreur" } else if threats_count > 0 { "Menaces détectées" } else { "Propre" },
+        "status": if !ok { "error" } else if threats_count > 0 { "warning" } else { "clean" },
+        "threats": threats_count,
+        "threatsFound": threats_count,
         "error": err_msg
     });
 
@@ -149,13 +158,39 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
     hist.insert(0, entry.clone());
     hist.truncate(50);
     save_scan_history_file(&hist);
+    emit("security:status-changed", get_status());
     emit("security:scan-complete", entry.clone());
-    emit("security:scan-event", json!({ "type": "complete", "ok": ok, "threats": 0, "entry": entry }));
+    emit("security:scan-event", json!({ "type": "complete", "ok": ok, "threats": threats_count, "entry": entry }));
 
     if ok {
-        json!({ "success": true, "type": mode_lc, "durationSec": elapsed, "threats": 0, "threatList": [] })
+        if threats_count > 0 {
+            desktop_notifier::notify(
+                "security",
+                "alert",
+                &format!("{label} : {threats_count} menace(s)"),
+                "Ouvrez l'onglet Sécurité pour consulter et traiter les détections.",
+                Some("security"),
+            );
+        } else {
+            desktop_notifier::notify(
+                "security",
+                "success",
+                &format!("{label} terminée"),
+                &format!("Aucune menace détectée ({elapsed} s)."),
+                Some("security"),
+            );
+        }
+        json!({ "success": true, "type": mode_lc, "durationSec": elapsed, "threats": threats_count, "threatList": threat_list })
     } else {
-        json!({ "success": false, "threats": 0, "error": err_msg.unwrap_or_else(|| "Échec de l'analyse Defender.".into()) })
+        let emsg = err_msg.unwrap_or_else(|| "Échec de l'analyse Defender.".into());
+        desktop_notifier::notify(
+            "security",
+            "warning",
+            &format!("{label} interrompue"),
+            &emsg,
+            Some("security"),
+        );
+        json!({ "success": false, "threats": threats_count, "error": emsg })
     }
 }
 

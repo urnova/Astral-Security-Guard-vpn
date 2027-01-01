@@ -7,6 +7,7 @@ import GamingTab from './components/tabs/GamingTab';
 import GameLibraryTab from './components/tabs/GameLibraryTab';
 import VpnTab from './components/tabs/VpnTab';
 import VaultTab from './components/tabs/VaultTab';
+import SupportTab from './components/tabs/SupportTab';
 import SettingsTab from './components/tabs/SettingsTab';
 import Sidebar from './components/Sidebar';
 import SplashScreen from './components/SplashScreen';
@@ -17,6 +18,19 @@ import DownloadScanModal from './components/DownloadScanModal';
 import { SystemProvider } from './context/SystemContext';
 
 const api = (window as any).vanguard;
+
+const VALID_THEMES = ['vanguard-dark', 'cyber-cyan', 'midnight-purple', 'stealth-oled'] as const;
+type ThemeId = typeof VALID_THEMES[number];
+
+function readInitialTheme(): ThemeId {
+  try {
+    const saved = window.localStorage.getItem('vanguard_theme');
+    if (saved && (VALID_THEMES as readonly string[]).includes(saved)) {
+      return saved as ThemeId;
+    }
+  } catch {}
+  return 'vanguard-dark';
+}
 
 export default function App() {
   const [activeTab, setActiveTab]         = useState('dashboard');
@@ -29,10 +43,15 @@ export default function App() {
   const [dndEnabled, setDndEnabled]       = useState(false);
   const [firstName, setFirstName]         = useState('');
   const [lastName, setLastName]           = useState('');
-  const [theme, setTheme]                 = useState<'vanguard-dark' | 'cyber-cyan' | 'midnight-purple' | 'stealth-oled'>('vanguard-dark');
+  const [theme, setTheme]                 = useState<ThemeId>(readInitialTheme);
   const [splashDone, setSplashDone]       = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [profileData, setProfileData]       = useState<any>(null);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { window.localStorage.setItem('vanguard_theme', theme); } catch {}
+  }, [theme]);
 
   // Refresh profile & preferences from main
   const refreshProfile = useCallback(() => {
@@ -41,7 +60,10 @@ export default function App() {
         setProfileData(p);
         if (p.firstName !== undefined) setFirstName(p.firstName);
         if (p.lastName  !== undefined) setLastName(p.lastName);
-        if (p.theme) setTheme(p.theme);
+        if (p.theme && (VALID_THEMES as readonly string[]).includes(p.theme)) {
+          setTheme(p.theme as ThemeId);
+          try { window.localStorage.setItem('vanguard_theme', p.theme); } catch {}
+        }
         if (typeof p.dndEnabled === 'boolean') {
           setDndEnabled(p.dndEnabled);
         }
@@ -260,6 +282,12 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="tab-pane" style={{ height: '100%', display: activeTab === 'support' ? 'block' : 'none' }}>
+                <div className="pane-scroll">
+                  <SupportTab />
+                </div>
+              </div>
+
               <div className="tab-pane" style={{ height: '100%', display: activeTab === 'settings' ? 'block' : 'none' }}>
                 <div className="pane-scroll">
                 <SettingsTab
@@ -269,6 +297,7 @@ export default function App() {
                   onRelaunchOnboarding={() => setShowOnboarding(true)}
                   currentTheme={theme}
                   onThemeChange={handleThemeChange}
+                  onOpenSupport={() => setActiveTab('support')}
                 />
                 </div>
               </div>

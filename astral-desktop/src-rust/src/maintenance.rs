@@ -1,10 +1,14 @@
 // Maintenance disque, santé des lecteurs, démarrage Windows (winreg natif) et planification.
 
-use crate::{profile, win_util};
+use crate::{desktop_notifier, profile, win_util};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use sysinfo::Disks;
+
+static PHYS_DISK_CACHE: OnceLock<Mutex<Option<(i64, HashMap<String, Value>)>>> = OnceLock::new();
 
 fn folder_size_bytes(path: &Path, max_depth: usize) -> (u64, u64) {
     if max_depth == 0 || !path.exists() {
@@ -165,6 +169,15 @@ pub fn run_disk_cleanup(params: Option<&Value>) -> Value {
     } else {
         format!("{:.0} Ko", freed_bytes as f64 / 1024.0)
     };
+    if freed_bytes > 0 {
+        desktop_notifier::notify(
+            "maintenance",
+            "success",
+            "Nettoyage disque terminé",
+            &format!("{freed_display} libérés ({removed_files} fichiers supprimés)."),
+            Some("performance"),
+        );
+    }
     json!({
         "success": true,
         "freedBytes": freed_bytes,
@@ -253,36 +266,74 @@ pub fn clean_disk_junk(drive_letter: &str, empty_recycle: bool) -> Value {
     })
 }
 
-pub fn get_disk_health() -> Value {
-    let disks = Disks::new_with_refreshed_list();
+fn physical_disk_map() -> HashMap<String, Value> {
+    let cache = PHYS_DISK_CACHE.get_or_init(|| Mutex::new(None));
+    let now = chrono::Utc::now().timestamp_millis();
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, ref m)) = *g {
+            if now - ts < 60_000 {
+                return m.clone();
+            }
+        }
+    }
+
     let ps = r#"
+$pd = @{}
 Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
-  @{
-    friendlyName = $_.FriendlyName
-    mediaType = "$($_.MediaType)"
-    busType = "$($_.BusType)"
-    healthStatus = "$($_.HealthStatus)"
-    sizeGB = [math]::Round($_.Size/1GB, 1)
+  $pd["$($_.DeviceId)"] = $_
+}
+$res = @()
+Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | ForEach-Object {
+  $dk = $null
+  try { $dk = Get-Disk -Number $_.DiskNumber -ErrorAction SilentlyContinue } catch {}
+  $phys = $pd["$($_.DiskNumber)"]
+  $model = if ($phys -and $phys.FriendlyName) { $phys.FriendlyName } elseif ($dk -and $dk.FriendlyName) { $dk.FriendlyName } else { '' }
+  $media = if ($phys) { "$($phys.MediaType)" } else { 'SSD' }
+  $bus = if ($dk) { "$($dk.BusType)" } elseif ($phys) { "$($phys.BusType)" } else { '' }
+  $health = if ($phys) { "$($phys.HealthStatus)" } elseif ($dk) { "$($dk.HealthStatus)" } else { 'Healthy' }
+  $res += @{
+    letter = "$($_.DriveLetter)".ToUpper()
+    friendlyName = "$model"
+    mediaType = "$media"
+    busType = "$bus"
+    healthStatus = "$health"
   }
-} | ConvertTo-Json -Compress
+}
+$res | ConvertTo-Json -Compress
 "#;
-    let phys_json: Vec<Value> = win_util::run_ps(ps)
+    let mut map = HashMap::new();
+    let parsed: Vec<Value> = win_util::run_ps(ps)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .map(|v| match v {
             Value::Array(a) => a,
-            other if other.is_object() => vec![other],
+            o if o.is_object() => vec![o],
             _ => vec![],
         })
         .unwrap_or_default();
+    for item in parsed {
+        if let Some(letter) = item.get("letter").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            map.insert(letter.to_uppercase(), item);
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((now, map.clone()));
+    }
+    map
+}
+
+pub fn get_disk_health() -> Value {
+    let disks = Disks::new_with_refreshed_list();
+    let phys_map = physical_disk_map();
 
     let mut out_disks = Vec::new();
-    for (idx, d) in disks.list().iter().enumerate() {
+    for d in disks.list().iter() {
         let letter = d.mount_point().to_string_lossy().trim_end_matches('\\').to_string();
+        let clean_letter = letter.trim_end_matches(':').to_uppercase();
         let total_gb = (d.total_space() as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
         let free_gb = (d.available_space() as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
         let used_gb = ((total_gb - free_gb).max(0.0) * 10.0).round() / 10.0;
-        let phys = phys_json.get(idx);
+        let phys = phys_map.get(&clean_letter);
         let model = phys
             .and_then(|p| p.get("friendlyName"))
             .and_then(|v| v.as_str())
@@ -305,8 +356,15 @@ Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let is_sys = letter.eq_ignore_ascii_case("C:");
-        let resolved_type = if bus.eq_ignore_ascii_case("NVMe") { "SSD NVMe".into() } else { media.to_string() };
-        let clean_letter = letter.trim_end_matches(':').to_uppercase();
+        let resolved_type = if bus.eq_ignore_ascii_case("NVMe") {
+            "SSD NVMe".into()
+        } else if !media.is_empty() && media != "Unspecified" {
+            media.to_string()
+        } else if !bus.is_empty() {
+            bus.to_string()
+        } else {
+            "SSD".into()
+        };
         out_disks.push(json!({
             "letter": letter,
             "drive": letter,

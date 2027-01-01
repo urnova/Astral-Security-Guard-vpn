@@ -1,40 +1,79 @@
 <!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" data-theme="vanguard-dark">
 <head>
   <meta charset="UTF-8">
   <title>Installation de Vanguard Core</title>
   <style>
-    :root {
-      --bg: #0b0e14;
-      --surface: rgba(16, 21, 32, 0.88);
-      --accent: #7aa7f7;
-      --accent-glow: rgba(122, 167, 247, 0.35);
-      --ok: #5eead4;
-      --line: rgba(255, 255, 255, 0.085);
-      --text: #f1f5f9;
-      --muted: #8b97aa;
+    /* 4 thèmes exacts du launcher (src/index.css) */
+    :root,
+    [data-theme="vanguard-dark"] {
+      --bg: #131518;
+      --surface: #1b1e23;
+      --line: #2c3037;
+      --text: #eceef0;
+      --muted: #a0a6af;
+      --a1: #8eaee8;
+      --a2: #577bc0;
+      --a1r: 142,174,232;
+      --ok: #68b894;
     }
+    [data-theme="cyber-cyan"] {
+      --bg: #111619;
+      --surface: #191e22;
+      --line: #2a3138;
+      --text: #eceef0;
+      --muted: #a0a6af;
+      --a1: #90b5ce;
+      --a2: #507e9d;
+      --a1r: 144,181,206;
+      --ok: #68b894;
+    }
+    [data-theme="midnight-purple"] {
+      --bg: #131218;
+      --surface: #1c1b22;
+      --line: #2d2b38;
+      --text: #eceef0;
+      --muted: #a0a6af;
+      --a1: #b4a9d6;
+      --a2: #8172aa;
+      --a1r: 180,169,214;
+      --ok: #68b894;
+    }
+    [data-theme="stealth-oled"] {
+      --bg: #080909;
+      --surface: #121514;
+      --line: #252d29;
+      --text: #e8edea;
+      --muted: #98a29d;
+      --a1: #9bbdaa;
+      --a2: #557e69;
+      --a1r: 155,189,170;
+      --ok: #68b894;
+    }
+
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
       width: 100%; height: 100%;
       background:
-        radial-gradient(480px 220px at 85% -10%, rgba(122, 167, 247, 0.16), transparent 65%),
-        radial-gradient(380px 200px at 10% 110%, rgba(94, 234, 212, 0.08), transparent 65%),
+        radial-gradient(460px 220px at 85% -10%, rgba(var(--a1r), 0.14), transparent 65%),
         var(--bg);
       color: var(--text);
       font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
       overflow: hidden; user-select: none;
-      border: 1px solid rgba(122, 167, 247, 0.18);
+      border: 1px solid rgba(var(--a1r), 0.22);
       display: flex; flex-direction: column;
     }
-    canvas#bg { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
     .topbar {
       position: relative; z-index: 10;
       height: 36px; display: flex; align-items: center; justify-content: space-between;
       padding: 0 0 0 14px;
       flex-shrink: 0;
     }
-    .topbar-left { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); font-weight: 600; letter-spacing: 0.02em; }
+    .topbar-left {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 11.5px; color: var(--muted); font-weight: 600; letter-spacing: 0.015em;
+    }
+    .topbar-logo { width: 16px; height: 16px; object-fit: contain; display: block; }
     .win-btns { display: flex; height: 100%; }
     .win-btn {
       width: 44px; height: 100%; background: none; border: none; color: var(--muted);
@@ -46,26 +85,27 @@
 
     .wrap {
       position: relative; z-index: 5; flex: 1;
-      padding: 10px 30px 24px;
+      padding: 12px 30px 24px;
       display: flex; flex-direction: column; gap: 15px;
     }
     .hero { display: flex; align-items: center; gap: 15px; }
     .badge-ico {
       position: relative;
-      width: 54px; height: 54px; border-radius: 15px;
-      background: linear-gradient(145deg, rgba(122,167,247,0.16), rgba(11,14,20,0.92));
-      border: 1px solid rgba(122,167,247,0.34);
+      width: 56px; height: 56px; border-radius: 50%;
+      background: rgba(var(--a1r), 0.09);
+      border: 1px solid rgba(var(--a1r), 0.28);
       display: flex; align-items: center; justify-content: center;
-      box-shadow: 0 0 28px rgba(122,167,247,0.18), 0 10px 24px rgba(0,0,0,0.5);
+      box-shadow: 0 0 24px rgba(var(--a1r), 0.14);
       flex-shrink: 0;
     }
-    .hero h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.025em; }
+    .badge-ico img { width: 32px; height: 32px; object-fit: contain; display: block; }
+    .hero h1 { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; color: var(--text); }
     .hero-meta { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); margin-top: 3px; }
     .ver-pill {
       font-family: "Cascadia Code", Consolas, monospace;
-      font-size: 10.5px; font-weight: 600; color: var(--accent);
-      background: rgba(122,167,247,0.12); border: 1px solid rgba(122,167,247,0.28);
-      padding: 1px 7px; border-radius: 999px;
+      font-size: 10.5px; font-weight: 600; color: var(--a1);
+      background: rgba(var(--a1r), 0.12); border: 1px solid rgba(var(--a1r), 0.28);
+      padding: 1px 8px; border-radius: 999px;
     }
 
     .path-box {
@@ -75,7 +115,7 @@
     }
     .path-box span { color: var(--muted); flex-shrink: 0; }
     .path-box code {
-      color: #dbeafe; font-family: "Cascadia Code", Consolas, monospace; font-size: 11px;
+      color: var(--text); font-family: "Cascadia Code", Consolas, monospace; font-size: 11px;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
 
@@ -84,92 +124,86 @@
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       padding: 10px 14px; border-radius: 11px;
       background: var(--surface); border: 1px solid var(--line);
-      font-size: 12.6px; color: #e2e8f0;
+      font-size: 12.6px; color: var(--text);
     }
     .opt small { display: block; font-size: 10.8px; color: var(--muted); margin-top: 1px; }
     .toggle {
       position: relative; width: 38px; height: 21px; border-radius: 999px;
-      background: #1f2735; border: 1px solid rgba(255,255,255,0.10);
+      background: #232830; border: 1px solid rgba(255,255,255,0.10);
       cursor: pointer; transition: background 0.18s ease, border-color 0.18s ease; flex-shrink: 0;
     }
     .toggle::after {
       content: ""; position: absolute; left: 2px; top: 2px;
-      width: 15px; height: 15px; border-radius: 50%; background: #cbd5e1;
+      width: 15px; height: 15px; border-radius: 50%; background: #d0d5dd;
       transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease;
     }
-    .toggle.on { background: var(--accent); border-color: transparent; box-shadow: 0 0 12px var(--accent-glow); }
-    .toggle.on::after { transform: translateX(17px); background: #070a10; }
+    .toggle.on { background: var(--a1); border-color: transparent; }
+    .toggle.on::after { transform: translateX(17px); background: var(--bg); }
     .toggle:disabled { opacity: 0.72; cursor: default; }
 
-    .progress-section { display: none; flex-direction: column; gap: 10px; margin: 12px 0; }
+    .progress-section { display: none; flex-direction: column; gap: 9px; margin: 12px 0; }
     .progress-section.show { display: flex; }
-    .prog-head { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: #cbd5e1; }
-    .prog-head strong { font-family: "Cascadia Code", Consolas, monospace; color: var(--accent); font-size: 12px; }
+    .prog-head { display: flex; justify-content: space-between; align-items: center; font-size: 12.2px; color: var(--muted); }
+    .prog-head strong { font-family: "Cascadia Code", Consolas, monospace; color: var(--a1); font-size: 11.8px; }
     .progress-track {
-      height: 6px; border-radius: 999px; background: rgba(255,255,255,0.08);
+      height: 5px; border-radius: 999px; background: rgba(255,255,255,0.08);
       overflow: hidden; position: relative;
     }
     .progress-fill {
       height: 100%; width: 0%;
-      background: linear-gradient(90deg, #5e8ff0, #7aa7f7, #5eead4);
-      box-shadow: 0 0 14px var(--accent-glow);
+      background: linear-gradient(90deg, var(--a2), var(--a1));
+      box-shadow: 0 0 12px rgba(var(--a1r), 0.38);
       border-radius: 999px;
-      transition: width 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: width 0.25s cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     .done-box { display: none; flex-direction: column; align-items: center; text-align: center; gap: 9px; margin: 14px 0; }
     .done-box.show { display: flex; }
     .done-check {
       width: 48px; height: 48px; border-radius: 50%;
-      background: rgba(94,234,212,0.12); border: 1px solid rgba(94,234,212,0.42);
+      background: rgba(104,184,148,0.12); border: 1px solid rgba(104,184,148,0.40);
       color: var(--ok); display: flex; align-items: center; justify-content: center;
-      box-shadow: 0 0 24px rgba(94,234,212,0.18);
     }
 
     .actions { margin-top: auto; display: flex; justify-content: flex-end; gap: 10px; }
     .btn {
       height: 36px; padding: 0 18px; border-radius: 999px;
       font-size: 12.8px; font-weight: 600; cursor: pointer;
-      border: 1px solid rgba(255,255,255,0.13); background: rgba(255,255,255,0.05); color: #f1f5f9;
-      transition: background 140ms ease, transform 120ms ease, filter 140ms ease;
+      border: 1px solid var(--line); background: rgba(255,255,255,0.04); color: var(--text);
+      transition: background 140ms ease, filter 140ms ease;
     }
-    .btn:hover { background: rgba(255,255,255,0.11); }
+    .btn:hover { background: rgba(255,255,255,0.09); }
     .btn-primary {
-      background: linear-gradient(135deg, #86b2ff, #5e8ff0);
-      border-color: transparent; color: #070a10;
-      box-shadow: 0 0 20px rgba(122,167,247,0.28);
+      background: var(--a1);
+      border-color: transparent; color: var(--bg);
     }
     .btn-primary:hover { filter: brightness(1.07); }
     .btn:disabled { opacity: 0.42; cursor: default; }
     .hidden { display: none !important; }
 
-    /* Mode compact auto-update (/S) 420×160 */
+    /* Mode compact auto-update (/S) — médaillon parfaitement rond + vrai anneau circulaire */
     body.update-mode .topbar { display: none; }
-    body.update-mode .wrap { padding: 20px 24px; justify-content: center; gap: 14px; }
-    body.update-mode .badge-ico { width: 44px; height: 44px; border-radius: 12px; }
-    body.update-mode .badge-ico svg { width: 26px; height: 26px; }
-    body.update-mode .hero h1 { font-size: 16.5px; }
+    body.update-mode .wrap { padding: 20px 24px; justify-content: center; gap: 15px; }
+    body.update-mode .badge-ico { width: 48px; height: 48px; border-radius: 50%; }
+    body.update-mode .badge-ico img { width: 28px; height: 28px; }
+    body.update-mode .hero h1 { font-size: 15.5px; }
     body.update-mode .actions,
     body.update-mode #setupView,
     body.update-mode #doneView { display: none !important; }
     body.update-mode #progressView { display: flex !important; margin: 0; gap: 8px; }
     body.update-mode .orbit {
-      position: absolute; inset: -4px; border-radius: 15px;
-      border: 1.5px solid transparent; border-top-color: var(--accent);
-      animation: spin 1.1s linear infinite;
+      position: absolute; inset: -4px; border-radius: 50%;
+      border: 2px solid rgba(var(--a1r), 0.16);
+      border-top-color: var(--a1);
+      animation: spin 0.95s linear infinite;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
   </style>
 </head>
 <body>
-  <canvas id="bg"></canvas>
-
   <div class="topbar" id="dragBar">
     <div class="topbar-left">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-        <path d="M12 2.2 4 5.5v5.9c0 5.1 3.4 9.6 8 10.9 4.6-1.3 8-5.8 8-10.9V5.5L12 2.2Z" stroke="#7aa7f7" stroke-width="1.8" stroke-linejoin="round"/>
-        <path d="M8.8 11.7 11.2 14.1 15.6 9.4" stroke="#5eead4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
+      <img class="topbar-logo" src="__VANGUARD_LOGO__" alt="Vanguard Core" />
       <span>Programme d'installation Vanguard Core</span>
     </div>
     <div class="win-btns">
@@ -190,16 +224,13 @@
     <div class="hero">
       <div class="badge-ico">
         <div class="orbit"></div>
-        <svg width="31" height="31" viewBox="0 0 24 24" fill="none">
-          <path d="M12 2.2 4 5.5v5.9c0 5.1 3.4 9.6 8 10.9 4.6-1.3 8-5.8 8-10.9V5.5L12 2.2Z" fill="rgba(122,167,247,0.14)" stroke="#7aa7f7" stroke-width="1.7" stroke-linejoin="round"/>
-          <path d="M8.7 11.8 11.1 14.2 15.7 9.3" stroke="#5eead4" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
+        <img src="__VANGUARD_LOGO__" alt="Vanguard Core" />
       </div>
       <div>
         <h1 id="heroTitle">Vanguard Core</h1>
         <div class="hero-meta">
-          <span class="ver-pill" id="versionPill">v2.0.1</span>
-          <span id="versionSub">Moteur Rust natif • Fait par Astral</span>
+          <span class="ver-pill" id="versionPill">v2.0.3</span>
+          <span id="versionSub">Moteur Rust natif • Astral</span>
         </div>
       </div>
     </div>
@@ -248,7 +279,7 @@
       </div>
       <strong style="font-size:17px;">Vanguard Core est prêt !</strong>
       <p style="font-size:12.4px;color:var(--muted);">Vos réglages, privilèges, démarrage auto et coffres-forts ont été conservés intacts.</p>
-      <p id="taskbarNote" style="display:none;font-size:11.2px;color:var(--accent);"></p>
+      <p id="taskbarNote" style="display:none;font-size:11.2px;color:var(--a1);"></p>
     </div>
 
     <div class="actions">
@@ -261,6 +292,7 @@
   <script>
     const send = (type, payload = {}) => window.ipc && window.ipc.postMessage(JSON.stringify({ type, ...payload }));
     const opts = { desktop: true, startmenu: true, startup: false };
+    const VALID_THEMES = new Set(["vanguard-dark", "cyber-cyan", "midnight-purple", "stealth-oled"]);
 
     document.querySelectorAll(".toggle[data-opt]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -296,9 +328,13 @@
           t.setAttribute("aria-checked", String(info.startup));
         }
       }
+      // Installateur complet : reste toujours sur la couleur par défaut (vanguard-dark)
+      document.documentElement.setAttribute("data-theme", "vanguard-dark");
     };
 
-    window.__setUpdateMode = (version) => {
+    window.__setUpdateMode = (version, theme) => {
+      const th = VALID_THEMES.has(theme) ? theme : "vanguard-dark";
+      document.documentElement.setAttribute("data-theme", th);
       document.body.classList.add("update-mode");
       document.getElementById("heroTitle").textContent = "Mise à jour de Vanguard Core";
       document.getElementById("versionPill").textContent = `v${version}`;
@@ -310,7 +346,7 @@
       document.getElementById("progPct").textContent = `${pct}%`;
       document.getElementById("progFill").style.width = `${pct}%`;
       document.getElementById("progText").textContent = msg;
-      document.getElementById("progText").style.color = "#cbd5e1";
+      document.getElementById("progText").style.color = "var(--text)";
     };
 
     window.__setDone = (autoLaunched, taskbarNote) => {
@@ -329,27 +365,13 @@
 
     window.__setError = (msg) => {
       document.getElementById("progText").textContent = msg;
-      document.getElementById("progText").style.color = "#f87171";
+      document.getElementById("progText").style.color = "#df8585";
       document.getElementById("btnCancel").disabled = false;
       document.getElementById("btnCancel").textContent = "Fermer";
       document.getElementById("btnInstall").disabled = false;
       document.getElementById("btnInstall").textContent = "Réessayer";
     };
 
-    const c = document.getElementById("bg"), ctx = c.getContext("2d");
-    const stars = Array.from({ length: 34 }, () => ({
-      x: Math.random(), y: Math.random(), r: 0.45 + Math.random() * 1.1, p: Math.random() * 6.28
-    }));
-    function resize() { c.width = innerWidth; c.height = innerHeight; }
-    resize(); addEventListener("resize", resize);
-    (function tick(t) {
-      ctx.clearRect(0, 0, c.width, c.height);
-      for (const s of stars) {
-        ctx.fillStyle = `rgba(186,214,255,${(0.10 + 0.24 * Math.sin(t * 0.0014 + s.p)).toFixed(2)})`;
-        ctx.beginPath(); ctx.arc(s.x * c.width, s.y * c.height, s.r, 0, 6.28); ctx.fill();
-      }
-      requestAnimationFrame(tick);
-    })(0);
     send("ready");
   </script>
 </body>

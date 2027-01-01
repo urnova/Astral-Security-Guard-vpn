@@ -1,6 +1,6 @@
 // Sentinelle de téléchargements temps réel (notify + politique 2 niveaux Orange/Rouge + index scanId complet)
 
-use crate::{profile, win_util, yara};
+use crate::{desktop_notifier, profile, win_util, yara};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -587,6 +587,32 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
                         let res = scan_file(&p);
                         let notify_clean = get_config()["notifyOnClean"].as_bool().unwrap_or(false);
                         let verdict = res["verdict"].as_str().unwrap_or("clean");
+                        let fname = res["fileName"].as_str().unwrap_or("Fichier");
+                        let reason = res["reason"].as_str().unwrap_or("Analyse de sécurité");
+                        if verdict == "threat" || res["isThreat"].as_bool().unwrap_or(false) {
+                            let auto_q = res["autoQuarantined"].as_bool().unwrap_or(false);
+                            desktop_notifier::notify_dedup(
+                                "scanner",
+                                "critical",
+                                &format!("Menace détectée : {fname}"),
+                                &if auto_q {
+                                    format!("{reason} — Placé en quarantaine automatiquement.")
+                                } else {
+                                    format!("{reason} — Action recommandée dans Sécurité.")
+                                },
+                                &format!("dl-threat:{fname}"),
+                                Some("security"),
+                            );
+                        } else if verdict == "suspicious" || res["isSuspicious"].as_bool().unwrap_or(false) {
+                            desktop_notifier::notify_dedup(
+                                "scanner",
+                                "warning",
+                                &format!("Fichier suspect : {fname}"),
+                                &format!("{reason} — Exécution verrouillée en attente de votre choix."),
+                                &format!("dl-susp:{fname}"),
+                                Some("security"),
+                            );
+                        }
                         if verdict != "clean" || notify_clean {
                             emit("download-scanner:scan-complete", res);
                         }

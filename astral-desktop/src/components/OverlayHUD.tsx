@@ -20,7 +20,7 @@ interface PresentMon {
 }
 
 function getFpsColor(fps: number | null) {
-  if (fps === null || fps === undefined) return '#94a3b8';
+  if (fps === null || fps === undefined) return 'var(--muted)';
   if (fps >= 60) return '#4ade80';
   if (fps >= 30) return '#facc15';
   return '#f87171';
@@ -31,7 +31,7 @@ function getUsageColor(v: number) {
 }
 
 function getPingColor(p: number) {
-  if (!p) return '#94a3b8';
+  if (!p) return 'var(--muted)';
   return p < 35 ? '#4ade80' : p < 75 ? '#facc15' : '#f87171';
 }
 
@@ -160,21 +160,13 @@ export default function OverlayHUD() {
     api?.hudToggle?.();
   };
 
-  const handleMouseEnter = () => {
-    api?.setIgnoreMouseEvents?.(false);
+  const handleDragStart = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement)?.closest('button')) return;
+    api?.dragOverlay?.();
   };
-
-  const handleMouseLeave = () => {
-    api?.setIgnoreMouseEvents?.(true, { forward: true });
-  };
-
-  const DRAG: React.CSSProperties = { WebkitAppRegion: 'drag' } as any;
-  const NODRAG: React.CSSProperties = { WebkitAppRegion: 'no-drag' } as any;
 
   return (
     <div
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
       style={{
         width: '100vw',
         height: '100vh',
@@ -191,20 +183,20 @@ export default function OverlayHUD() {
       }}
     >
       <div
+        onMouseDown={handleDragStart}
         style={{
           width: '100%',
-          height: 34,
+          height: 36,
           background: 'var(--surface)',
           border: '1px solid var(--line)',
-          borderRadius: 8,
-          boxShadow: 'none',
+          borderRadius: 10,
+          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '0 10px',
-          color: '#f8fafc',
+          color: 'var(--text)',
           cursor: 'grab',
-          ...DRAG,
         }}
       >
         {/* Status dot */}
@@ -321,14 +313,14 @@ export default function OverlayHUD() {
         </div>
 
         {/* Close Button */}
-        <div style={{ ...NODRAG, marginLeft: 4 }}>
+        <div style={{ marginLeft: 4 }}>
           <button
             onClick={handleClose}
             title="Masquer l'overlay (Ctrl+Shift+O)"
             style={{
               background: 'transparent',
               border: 'none',
-              color: '#94a3b8',
+              color: 'var(--muted)',
               cursor: 'pointer',
               display: 'flex',
               alignItems: 'center',
@@ -338,7 +330,7 @@ export default function OverlayHUD() {
               transition: 'color .15s ease',
             }}
             onMouseEnter={e => (e.currentTarget.style.color = '#ef4444')}
-            onMouseLeave={e => (e.currentTarget.style.color = '#94a3b8')}
+            onMouseLeave={e => (e.currentTarget.style.color = 'var(--muted)')}
           >
             <X size={12} />
           </button>

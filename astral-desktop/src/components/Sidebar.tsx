@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import {
-  Home, Shield, Wrench, Gauge, Wifi, Lock, Settings, ChevronRight, FolderLock, Gamepad2
+  Home, Shield, Wrench, Gauge, Wifi, Lock, ChevronRight, FolderLock, Gamepad2, LifeBuoy
 } from 'lucide-react';
 
 const NAV = [
@@ -12,6 +12,7 @@ const NAV = [
   { id: 'network',     label: 'Réseau',            Icon: Wifi },
   { id: 'vpn',         label: 'VPN',               Icon: Lock },
   { id: 'vault',       label: 'Vault',             Icon: FolderLock },
+  { id: 'support',     label: 'Support',           Icon: LifeBuoy },
 ];
 
 interface Props {

@@ -17,6 +17,7 @@ export interface OnboardingData {
   downloadScannerEnabled: boolean;
   autoUpdateEnabled: boolean;
   aiBriefConsent: 'granted' | 'declined';
+  telemetryConsent: boolean;
   scheduledMaintenanceEnabled: boolean;
   gamingAutoDetect: boolean;
   hudEnabled: boolean;
@@ -94,8 +95,9 @@ export default function OnboardingWizard({
   const [notificationsEnabled, setNotifs]           = useState(initialData?.notificationsEnabled ?? true);
   const [soundEnabled, setSounds]                   = useState(initialData?.soundEnabled ?? true);
 
-  // Step 4: Modules Avancés (Facultatifs)
+  // Step 4: Modules Avancés (Facultatifs) & Confidentialité
   const [aiBriefConsent, setAiBriefConsent] = useState<'granted' | 'declined'>(initialData?.aiBriefConsent ?? 'declined');
+  const [telemetryConsent, setTelemetryConsent] = useState<boolean>(initialData?.telemetryConsent ?? false);
 
   // Step 5: Intégration Windows & Privilèges
   const [openAtLogin, setOpenAtLogin]           = useState(initialData?.openAtLogin ?? true);
@@ -116,6 +118,7 @@ export default function OnboardingWizard({
       downloadScannerEnabled,
       autoUpdateEnabled,
       aiBriefConsent,
+      telemetryConsent,
       scheduledMaintenanceEnabled: scheduledMaintenance,
       gamingAutoDetect,
       hudEnabled,
@@ -243,7 +246,7 @@ export default function OnboardingWizard({
                   {((firstName?.[0] || '') + (lastName?.[0] || '')).toUpperCase() || 'VC'}
                 </div>
                 <div>
-                  <h2 style={{ fontSize: 17, fontWeight: 700, color: 'var(--text)', margin: 0 }}>Bienvenue dans Vanguard Core v2.0.2</h2>
+                  <h2 style={{ fontSize: 17, fontWeight: 700, color: 'var(--text)', margin: 0 }}>Bienvenue dans Vanguard Core v2.0.3</h2>
                   <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4, lineHeight: 1.5 }}>
                     Suite PC souveraine de sécurité locale et d'optimisation par Astral Security. Vos paramètres et profils sont stockés exclusivement sur cette machine.
                   </p>
@@ -501,6 +504,26 @@ export default function OnboardingWizard({
                 </div>
                 <p style={{ fontSize: 11, color: 'var(--muted)', margin: 0, lineHeight: 1.5 }}>
                   Chiffre votre connexion et change votre adresse IP en un clic grâce au moteur VPN intégré directement dans Vanguard Core.
+                </p>
+              </div>
+
+              {/* Télémétrie opt-in stricte */}
+              <div style={{ padding: 12, background: 'var(--bg)', border: '1px solid var(--line)', borderRadius: 'var(--r-sm)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <Shield size={16} style={{ color: 'var(--a1)' }} />
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>Télémétrie d’amélioration anonyme (optionnel)</span>
+                  </div>
+                  <div
+                    className={`sw ${telemetryConsent ? 'on' : ''}`}
+                    onClick={() => setTelemetryConsent(!telemetryConsent)}
+                    role="switch"
+                    aria-checked={telemetryConsent}
+                    tabIndex={0}
+                  />
+                </div>
+                <p style={{ fontSize: 11, color: 'var(--muted)', margin: 0, lineHeight: 1.5 }}>
+                  Désactivée par défaut. Si vous l’activez, seule la version et des statistiques agrégées sont envoyées à Astral Hub — aucun fichier personnel ni mot de passe. Modifiable à tout moment dans <em>Support</em>.
                 </p>
               </div>
             </div>

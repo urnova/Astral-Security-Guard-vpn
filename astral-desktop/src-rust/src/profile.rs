@@ -33,17 +33,20 @@ fn default_profile() -> Value {
         "aiConsent": "declined",
         "notificationPrefs": {
             "enabled": true,
+            "notificationsEnabled": true,
             "dndEnabled": false,
-            "sound": false,
+            "sound": true,
+            "soundEnabled": true,
+            "soundVolume": 70,
             "categories": {
                 "security": true,
-                "download": true,
-                "gaming": true,
+                "scanner": true,
+                "maintenance": true,
                 "network": true,
                 "vpn": true,
                 "vault": true,
                 "updater": true,
-                "maintenance": true
+                "system": true
             }
         }
     })

@@ -2,14 +2,15 @@
 // extraction d'icônes natives en cache, détection jeux actifs avec anti-rebond, suspension/reprise navigateurs réelle
 // (NtSuspendProcess / NtResumeProcess), profils par jeu, désinstallation, et lecture FPS PresentMon.
 
-use crate::{profile, telemetry, win_util};
+use crate::{desktop_notifier, profile, telemetry, win_util};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use sysinfo::System;
 
 static GAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -19,6 +20,204 @@ static PRESENTMON_PROC: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static LAST_FPS: AtomicU32 = AtomicU32::new(0);
 static GAMES_CACHE: OnceLock<Mutex<Option<Vec<Value>>>> = OnceLock::new();
 static MISS_STREAK: AtomicU32 = AtomicU32::new(0);
+static PROC_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+
+const IGNORED_FPS_PROCESSES: &[&str] = &[
+    "dwm.exe",
+    "vanguard-core.exe",
+    "vanguard core.exe",
+    "presentmon-x64.exe",
+    "explorer.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "steamwebhelper.exe",
+    "steam.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "discord.exe",
+];
+
+#[derive(Debug, Clone)]
+struct PresentMonState {
+    status: String,
+    status_message: String,
+    fps: Option<u32>,
+    frametime_ms: Option<f64>,
+    one_percent_low: Option<u32>,
+    game_process_name: Option<String>,
+    game_pid: Option<u32>,
+    is_capturing: bool,
+    header_parsed: bool,
+    app_col_idx: Option<usize>,
+    interval_col_idx: Option<usize>,
+    locked_proc: Option<String>,
+    locked_at: Option<Instant>,
+    last_frame_at: Option<Instant>,
+    history: VecDeque<(Instant, f64)>,
+}
+
+impl Default for PresentMonState {
+    fn default() -> Self {
+        let avail = win_util::bin_dir().join("PresentMon-x64.exe").exists();
+        Self {
+            status: if avail { "En attente".into() } else { "Indisponible".into() },
+            status_message: if avail { "En attente de trames 3D…".into() } else { "PresentMon non installé".into() },
+            fps: None,
+            frametime_ms: None,
+            one_percent_low: None,
+            game_process_name: None,
+            game_pid: None,
+            is_capturing: false,
+            header_parsed: false,
+            app_col_idx: None,
+            interval_col_idx: None,
+            locked_proc: None,
+            locked_at: None,
+            last_frame_at: None,
+            history: VecDeque::with_capacity(300),
+        }
+    }
+}
+
+impl PresentMonState {
+    fn reset_samples(&mut self) {
+        self.history.clear();
+        self.fps = None;
+        self.frametime_ms = None;
+        self.one_percent_low = None;
+        self.last_frame_at = None;
+    }
+
+    fn process_csv_line(&mut self, line: &str, now: Instant) -> bool {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 4 {
+            return false;
+        }
+
+        if !self.header_parsed {
+            let lower: Vec<String> = cols.iter().map(|c| c.trim().to_lowercase()).collect();
+            let app_idx = lower.iter().position(|c| c == "application");
+            let interval_idx = lower
+                .iter()
+                .position(|c| c == "msbetweenpresents")
+                .or_else(|| lower.iter().position(|c| c == "frametime"))
+                .or_else(|| lower.iter().position(|c| c == "msbetweenframes"));
+            if interval_idx.is_some() {
+                self.app_col_idx = app_idx;
+                self.interval_col_idx = interval_idx;
+                self.header_parsed = true;
+                self.is_capturing = true;
+                self.status = "Capture en cours".into();
+                self.status_message = "En attente de trames 3D…".into();
+                return false;
+            }
+            return false;
+        }
+
+        let Some(val_idx) = self.interval_col_idx else { return false };
+        if cols.len() <= val_idx {
+            return false;
+        }
+        let Ok(ms) = cols[val_idx].trim().parse::<f64>() else {
+            return false;
+        };
+        if !(0.5..1000.0).contains(&ms) {
+            return false;
+        }
+
+        let raw_proc = self
+            .app_col_idx
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let proc_lc = raw_proc.to_lowercase();
+        if !raw_proc.is_empty()
+            && (raw_proc.starts_with('<') || IGNORED_FPS_PROCESSES.contains(&proc_lc.as_str()))
+        {
+            return false;
+        }
+
+        // Isolation stricte par processus en capture globale (evite de melanger deux apps)
+        if self.game_pid.unwrap_or(0) == 0 && !raw_proc.is_empty() {
+            let expired = self
+                .locked_at
+                .map(|t| now.duration_since(t) > Duration::from_millis(1500))
+                .unwrap_or(true);
+            if self.locked_proc.is_none() || expired {
+                if self.locked_proc.as_deref().map(|s| s.to_lowercase()) != Some(proc_lc.clone()) {
+                    self.reset_samples();
+                }
+                self.locked_proc = Some(raw_proc.clone());
+                self.game_process_name = Some(raw_proc);
+            } else if self.locked_proc.as_deref().map(|s| s.to_lowercase()) != Some(proc_lc) {
+                return false;
+            }
+            self.locked_at = Some(now);
+        }
+
+        self.last_frame_at = Some(now);
+        self.history.push_back((now, ms));
+        while self.history.len() > 300 {
+            self.history.pop_front();
+        }
+
+        // Fenetre glissante 850 ms (max 60 echantillons) pour des FPS stables
+        let cutoff = now.checked_sub(Duration::from_millis(850)).unwrap_or(now);
+        let window: Vec<f64> = self
+            .history
+            .iter()
+            .rev()
+            .take(60)
+            .filter(|(t, _)| *t >= cutoff)
+            .map(|(_, v)| *v)
+            .collect();
+        let avg_ms = if !window.is_empty() {
+            window.iter().sum::<f64>() / window.len() as f64
+        } else {
+            ms
+        };
+        let fps = (1000.0 / avg_ms).round().clamp(1.0, 999.0) as u32;
+        self.frametime_ms = Some((avg_ms * 100.0).round() / 100.0);
+        self.fps = Some(fps);
+        self.status = "Capture en cours".into();
+        self.status_message = "Mesure temps réel active".into();
+        self.is_capturing = true;
+        LAST_FPS.store(fps, Ordering::Relaxed);
+
+        if self.history.len() >= 30 {
+            let mut sorted: Vec<f64> = self.history.iter().map(|(_, v)| *v).collect();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p99_idx = ((sorted.len() as f64) * 0.99).floor() as usize;
+            let p99_ms = sorted[p99_idx.min(sorted.len() - 1)];
+            if p99_ms > 0.1 {
+                self.one_percent_low = Some((1000.0 / p99_ms).round().clamp(1.0, 999.0) as u32);
+            }
+        }
+        true
+    }
+}
+
+fn presentmon_state() -> &'static Mutex<PresentMonState> {
+    static ST: OnceLock<Mutex<PresentMonState>> = OnceLock::new();
+    ST.get_or_init(|| Mutex::new(PresentMonState::default()))
+}
+
+fn proc_sys() -> &'static Mutex<System> {
+    PROC_SYS.get_or_init(|| Mutex::new(System::new()))
+}
 
 fn current_game_cell() -> &'static Mutex<Option<String>> {
     CURRENT_GAME.get_or_init(|| Mutex::new(None))
@@ -255,42 +454,140 @@ pub fn stop_presentmon() {
         let _ = child.wait();
     }
     LAST_FPS.store(0, Ordering::Relaxed);
+    if let Ok(mut st) = presentmon_state().lock() {
+        st.is_capturing = false;
+        st.header_parsed = false;
+        st.reset_samples();
+        st.game_pid = None;
+        st.game_process_name = None;
+        st.locked_proc = None;
+        let avail = win_util::bin_dir().join("PresentMon-x64.exe").exists();
+        st.status = if avail { "En attente".into() } else { "Indisponible".into() };
+        st.status_message = if avail { "En attente de trames 3D…".into() } else { "PresentMon non installé".into() };
+    }
+}
+
+pub fn is_presentmon_running() -> bool {
+    presentmon_cell()
+        .lock()
+        .ok()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+pub fn start_presentmon_global_if_idle() {
+    if !is_presentmon_running() {
+        start_presentmon_for_pid(0);
+    }
 }
 
 pub fn start_presentmon_for_pid(pid: u32) {
     stop_presentmon();
     let exe = win_util::bin_dir().join("PresentMon-x64.exe");
     if !exe.exists() {
+        if let Ok(mut st) = presentmon_state().lock() {
+            st.status = "Indisponible".into();
+            st.status_message = "PresentMon non installé".into();
+            st.is_capturing = false;
+        }
         return;
     }
-    let child = win_util::cmd_hidden(&exe.to_string_lossy())
-        .args(["--process_id", &pid.to_string(), "--output_stdout", "--stop_existing_session"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    if let Ok(mut ch) = child {
-        if let Some(stdout) = ch.stdout.take() {
-            std::thread::spawn(move || {
-                use std::io::{BufRead, BufReader};
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().flatten() {
-                    // Colonne msBetweenPresents (CSV PresentMon)
-                    let cols: Vec<&str> = line.split(',').collect();
-                    if cols.len() > 7 {
-                        if let Ok(ms) = cols[7].trim().parse::<f64>() {
-                            if ms > 0.5 && ms < 1000.0 {
-                                let fps = (1000.0 / ms).round().clamp(1.0, 999.0) as u32;
-                                LAST_FPS.store(fps, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        if let Ok(mut g) = presentmon_cell().lock() {
-            *g = Some(ch);
+
+    let mut cmd = win_util::cmd_hidden(&exe.to_string_lossy());
+    if pid > 0 {
+        cmd.args(["--process_id", &pid.to_string(), "--terminate_on_proc_exit"]);
+    } else {
+        for excl in [
+            "Vanguard Core.exe", "vanguard-core.exe", "dwm.exe", "PresentMon-x64.exe",
+            "explorer.exe", "SearchHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
+            "ApplicationFrameHost.exe", "TextInputHost.exe", "EpicGamesLauncher.exe",
+            "EpicWebHelper.exe", "steamwebhelper.exe", "chrome.exe", "msedge.exe",
+            "firefox.exe", "brave.exe", "opera.exe", "Discord.exe",
+        ] {
+            cmd.args(["--exclude", excl]);
         }
     }
+    cmd.args(["--output_stdout", "--stop_existing_session", "--no_console_stats", "--v1_metrics"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    if let Ok(mut st) = presentmon_state().lock() {
+        st.game_pid = if pid > 0 { Some(pid) } else { None };
+        st.game_process_name = current_game_cell().lock().ok().and_then(|g| g.clone());
+        st.is_capturing = true;
+        st.header_parsed = false;
+        st.reset_samples();
+        st.status = "Capture en cours".into();
+        st.status_message = "En attente de trames 3D…".into();
+    }
+
+    match cmd.spawn() {
+        Ok(mut ch) => {
+            if let Some(stderr) = ch.stderr.take() {
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    for line in BufReader::new(stderr).lines().flatten() {
+                        let lc = line.to_lowercase();
+                        if lc.contains("access denied") || (lc.contains("error") && (lc.contains("privilege") || lc.contains("admin") || lc.contains("0x5"))) {
+                            if let Ok(mut st) = presentmon_state().lock() {
+                                st.status = "Capture refusée".into();
+                                st.status_message = "Exécutez en administrateur pour capturer les FPS".into();
+                                st.is_capturing = false;
+                                st.reset_samples();
+                            }
+                            LAST_FPS.store(0, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            if let Some(stdout) = ch.stdout.take() {
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().flatten() {
+                        if let Ok(mut st) = presentmon_state().lock() {
+                            st.process_csv_line(&line, Instant::now());
+                        }
+                    }
+                });
+            }
+            if let Ok(mut g) = presentmon_cell().lock() {
+                *g = Some(ch);
+            }
+        }
+        Err(e) => {
+            if let Ok(mut st) = presentmon_state().lock() {
+                st.status = "Capture refusée".into();
+                st.status_message = format!("Impossible de lancer PresentMon : {e}");
+                st.is_capturing = false;
+            }
+        }
+    }
+}
+
+pub fn get_presentmon_metrics_json() -> Value {
+    let mut st = presentmon_state().lock().unwrap_or_else(|e| e.into_inner());
+    // Effacer des FPS figés si aucune nouvelle trame depuis > 2.5 s
+    if let Some(last) = st.last_frame_at {
+        if last.elapsed() > Duration::from_millis(2500) {
+            st.reset_samples();
+            LAST_FPS.store(0, Ordering::Relaxed);
+            if st.is_capturing {
+                st.status_message = "En attente de trames 3D…".into();
+            }
+        }
+    }
+    json!({
+        "status": st.status,
+        "statusMessage": st.status_message,
+        "fps": st.fps,
+        "frametimeMs": st.frametime_ms,
+        "onePercentLowFps": st.one_percent_low,
+        "gameProcessName": st.game_process_name,
+        "gamePid": st.game_pid,
+        "isCapturing": st.is_capturing,
+        "sampleCount": st.history.len()
+    })
 }
 
 pub fn restore_system_state() -> Value {
@@ -336,19 +633,15 @@ pub fn get_hud_metrics() -> Value {
     let m = telemetry::get_metrics();
     let cpu = m["data"]["cpuPercent"].clone();
     let ram = m["data"]["ramPercent"].clone();
-    let fps = LAST_FPS.load(Ordering::Relaxed);
+    let gpu = m["data"]["gpuUtilization"].clone();
+    let pm = get_presentmon_metrics_json();
+    let fps = pm["fps"].clone();
     let active = is_game_active();
-    let metrics = json!({
-        "cpu": cpu,
-        "ram": ram,
-        "ramPercent": ram,
-        "fps": fps,
-        "gamingActive": active
-    });
     json!({
         "success": true,
-        "metrics": metrics,
+        "metrics": pm,
         "cpu": cpu,
+        "gpu": gpu,
         "ram": ram,
         "ramPercent": ram,
         "fps": fps,
@@ -924,7 +1217,7 @@ pub fn get_running_games() -> Value {
         .and_then(|g| g.clone())
         .unwrap_or_else(|| scan_installed_games()["games"].as_array().cloned().unwrap_or_default());
 
-    let mut sys = System::new();
+    let mut sys = proc_sys().lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
     let mut matched = Vec::new();
@@ -986,6 +1279,14 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
             if pid > 0 {
                 start_presentmon_for_pid(pid);
             }
+            desktop_notifier::notify_dedup(
+                "system",
+                "success",
+                &format!("Boost auto activé — {gname}"),
+                "Mémoire optimisée et surveillance FPS démarrée pour votre session.",
+                &format!("game-start:{gname}"),
+                Some("gaming"),
+            );
             emit("gaming:game-started", json!({ "gameName": gname, "pid": pid }));
             return Some(true);
         }
@@ -993,7 +1294,20 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
         let misses = MISS_STREAK.fetch_add(1, Ordering::SeqCst) + 1;
         if misses >= 2 {
             MISS_STREAK.store(0, Ordering::SeqCst);
+            let prev_name = current_game_cell()
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Jeu".into());
             let _ = restore_system_state();
+            desktop_notifier::notify_dedup(
+                "system",
+                "info",
+                &format!("Session terminée — {prev_name}"),
+                "Boost automatique désactivé et état système restauré.",
+                &format!("game-stop:{prev_name}"),
+                Some("gaming"),
+            );
             emit("gaming:game-stopped", json!({}));
             return Some(false);
         }
@@ -1021,7 +1335,7 @@ pub fn stop_game(game: &Value) -> Value {
     let dir = game.get("installDir").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
     let gname = game.get("gameName").or_else(|| game.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
 
-    let mut sys = System::new();
+    let mut sys = proc_sys().lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let mut stopped = 0u32;
 
@@ -1086,5 +1400,28 @@ mod tests {
         assert!(!is_non_game_app(Some("Fortnite"), "Fortnite", r"C:\Program Files\Epic Games\Fortnite"));
         assert!(!is_non_game_app(Some("1245620"), "ELDEN RING", r"D:\SteamLibrary\steamapps\common\ELDEN RING"));
         assert!(!is_non_game_process("Cyberpunk2077.exe", r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe"));
+    }
+
+    #[test]
+    fn presentmon_parses_v1_and_v2_headers_and_filters_system() {
+        let now = Instant::now();
+        let mut st = PresentMonState::default();
+        assert!(!st.process_csv_line("Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,MsBetweenPresents", now));
+        assert!(st.header_parsed);
+        assert!(!st.process_csv_line("dwm.exe,100,0,DXGI,0,0,0,Hardware,16.6", now));
+        assert!(!st.process_csv_line("chrome.exe,200,0,DXGI,0,0,0,Hardware,16.6", now));
+        assert_eq!(st.fps, None);
+        for i in 0..35u64 {
+            let t = now + Duration::from_millis(i * 16);
+            assert!(st.process_csv_line("Cyberpunk2077.exe,4242,0,DXGI,0,0,0,Hardware,16.67", t));
+        }
+        assert_eq!(st.fps, Some(60));
+        assert_eq!(st.one_percent_low, Some(60));
+        assert_eq!(st.game_process_name.as_deref(), Some("Cyberpunk2077.exe"));
+
+        let mut st2 = PresentMonState::default();
+        assert!(!st2.process_csv_line("Application,ProcessID,FrameTime,GPUBusy", now));
+        assert!(st2.process_csv_line("FortniteClient-Win64-Shipping.exe,5555,33.33,12.0", now));
+        assert_eq!(st2.fps, Some(30));
     }
 }

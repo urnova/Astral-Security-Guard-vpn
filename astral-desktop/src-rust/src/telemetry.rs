@@ -2,11 +2,48 @@
 
 use crate::win_util;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{Disks, System};
 
 static SYS: OnceLock<Mutex<System>> = OnceLock::new();
 static HW_CACHE: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
+static DISKS_CACHE: OnceLock<Mutex<Option<(i64, f64, f64, f64, Vec<Value>)>>> = OnceLock::new();
+static GPU_UTIL: AtomicI32 = AtomicI32::new(-1);
+
+fn sample_gpu_utilization() -> Option<i32> {
+    if let Ok(out) = win_util::cmd_hidden("nvidia-smi")
+        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some(first) = txt.lines().next() {
+                if let Ok(v) = first.trim().parse::<f64>() {
+                    return Some(v.round().clamp(0.0, 100.0) as i32);
+                }
+            }
+        }
+    }
+    let ps = "try { [math]::Round(((Get-Counter '\\GPU Engine(*engtype_3D)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum).Sum) } catch { -1 }";
+    win_util::run_ps(ps)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|v| *v >= 0 && *v <= 100)
+}
+
+pub fn start_gpu_monitor() {
+    std::thread::spawn(|| {
+        // Préchauffe du cache matériel en arrière-plan pour ouverture instantanée des onglets
+        let _ = get_hardware_info();
+        loop {
+            if let Some(v) = sample_gpu_utilization() {
+                GPU_UTIL.store(v, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    });
+}
 
 fn sys_mutex() -> &'static Mutex<System> {
     SYS.get_or_init(|| {
@@ -41,39 +78,60 @@ pub fn get_metrics() -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Processeur Windows".into());
 
-    let disks = Disks::new_with_refreshed_list();
-    let mut disk_used_gb = 0.0f64;
-    let mut disk_free_gb = 0.0f64;
-    let mut disk_total_gb = 0.0f64;
-    let mut all_disks = Vec::new();
-    for d in disks.list() {
-        let mount = d.mount_point().to_string_lossy().to_string();
-        let total = d.total_space();
-        let avail = d.available_space();
-        let used = total.saturating_sub(avail);
-        let t_gb = total as f64 / 1_073_741_824.0;
-        let f_gb = avail as f64 / 1_073_741_824.0;
-        let u_gb = used as f64 / 1_073_741_824.0;
-        let pct = if total > 0 {
-            ((used as f64 / total as f64) * 100.0).round() as u32
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (disk_used_gb, disk_free_gb, disk_total_gb, all_disks) = {
+        let dcache = DISKS_CACHE.get_or_init(|| Mutex::new(None));
+        let cached = dcache.lock().ok().and_then(|g| {
+            g.as_ref().and_then(|(ts, u, f, t, arr)| {
+                if now_ms - *ts < 10_000 {
+                    Some((*u, *f, *t, arr.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(vals) = cached {
+            vals
         } else {
-            0
-        };
-        if mount.to_uppercase().starts_with("C:") {
-            disk_total_gb = t_gb;
-            disk_free_gb = f_gb;
-            disk_used_gb = u_gb;
+            let disks = Disks::new_with_refreshed_list();
+            let mut du = 0.0f64;
+            let mut df = 0.0f64;
+            let mut dt = 0.0f64;
+            let mut list = Vec::new();
+            for d in disks.list() {
+                let mount = d.mount_point().to_string_lossy().to_string();
+                let total = d.total_space();
+                let avail = d.available_space();
+                let used = total.saturating_sub(avail);
+                let t_gb = total as f64 / 1_073_741_824.0;
+                let f_gb = avail as f64 / 1_073_741_824.0;
+                let u_gb = used as f64 / 1_073_741_824.0;
+                let pct = if total > 0 {
+                    ((used as f64 / total as f64) * 100.0).round() as u32
+                } else {
+                    0
+                };
+                if mount.to_uppercase().starts_with("C:") {
+                    dt = t_gb;
+                    df = f_gb;
+                    du = u_gb;
+                }
+                list.push(json!({
+                    "letter": mount.trim_end_matches('\\'),
+                    "label": d.name().to_string_lossy().to_string(),
+                    "totalGB": (t_gb * 10.0).round() / 10.0,
+                    "freeGB": (f_gb * 10.0).round() / 10.0,
+                    "usedGB": (u_gb * 10.0).round() / 10.0,
+                    "usedPercent": pct,
+                    "fs": d.file_system().to_string_lossy().to_string()
+                }));
+            }
+            if let Ok(mut g) = dcache.lock() {
+                *g = Some((now_ms, du, df, dt, list.clone()));
+            }
+            (du, df, dt, list)
         }
-        all_disks.push(json!({
-            "letter": mount.trim_end_matches('\\'),
-            "label": d.name().to_string_lossy().to_string(),
-            "totalGB": (t_gb * 10.0).round() / 10.0,
-            "freeGB": (f_gb * 10.0).round() / 10.0,
-            "usedGB": (u_gb * 10.0).round() / 10.0,
-            "usedPercent": pct,
-            "fs": d.file_system().to_string_lossy().to_string()
-        }));
-    }
+    };
 
     let ram_total_gb = (ram_total as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
     let ram_used_gb = (ram_used as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
@@ -93,6 +151,8 @@ pub fn get_metrics() -> Value {
         .unwrap_or_default();
     let uptime_sec = System::uptime();
     let uptime_hours = (uptime_sec as f64 / 3600.0 * 10.0).round() / 10.0;
+    let gpu_u = GPU_UTIL.load(Ordering::Relaxed);
+    let gpu_json = if gpu_u >= 0 { json!(gpu_u) } else { Value::Null };
 
     json!({
         "success": true,
@@ -102,6 +162,7 @@ pub fn get_metrics() -> Value {
             "cpuName": cpu_name,
             "cpuModel": cpu_name,
             "gpuName": cached_gpu,
+            "gpuUtilization": gpu_json,
             "ramPercent": ram_percent,
             // ramUsed / ramTotal exposés en Go pour SystemContext (ramUsed.toFixed(1) Go)
             "ramUsed": ram_used_gb,

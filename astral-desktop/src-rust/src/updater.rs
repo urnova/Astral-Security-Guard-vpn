@@ -30,10 +30,14 @@ pub enum UpdaterState {
     Downloading {
         version: String,
         progress: u8,
+        #[serde(default)]
+        notes: String,
     },
     Ready {
         version: String,
         installer_path: String,
+        #[serde(default)]
+        notes: String,
     },
     Error {
         message: String,
@@ -55,8 +59,9 @@ impl UpdaterState {
                 "releaseNotes": notes,
                 "isPrerelease": is_prerelease,
             }),
-            UpdaterState::Downloading { version, .. } | UpdaterState::Ready { version, .. } => json!({
+            UpdaterState::Downloading { version, notes, .. } | UpdaterState::Ready { version, notes, .. } => json!({
                 "version": version,
+                "releaseNotes": notes,
             }),
             _ => Value::Null,
         };
@@ -403,7 +408,7 @@ mod tests {
 
     #[test]
     fn duplicate_download_guard_works() {
-        let dl = UpdaterState::Downloading { version: "2.1.0".into(), progress: 40 };
+        let dl = UpdaterState::Downloading { version: "2.1.0".into(), progress: 40, notes: String::new() };
         assert!(!should_start_download(&dl, "2.1.0"));
         assert!(should_start_download(&dl, "2.2.0"));
     }

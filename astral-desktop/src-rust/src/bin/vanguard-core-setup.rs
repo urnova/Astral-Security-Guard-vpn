@@ -29,6 +29,7 @@ const AUMID: &str = "Astral.VanguardCore.App";
 const APP_BIN: &str = "vanguard-core.exe";
 const UNINSTALL_BIN: &str = "vanguard-core-uninstall.exe";
 const INSTALLER_HTML: &str = include_str!("../../assets/installer.html");
+const LOGO_PNG: &[u8] = include_bytes!("../../../src/assets/vanguard-logo.png");
 
 const APP_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/vanguard-core.exe"));
 const UNINSTALL_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/vanguard-core-uninstall.exe"));
@@ -46,6 +47,39 @@ enum SetupEvent {
 fn install_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
     base.join(APP_ID)
+}
+
+fn build_installer_html() -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(LOGO_PNG);
+    let data_url = format!("data:image/png;base64,{b64}");
+    INSTALLER_HTML.replace("__VANGUARD_LOGO__", &data_url)
+}
+
+fn read_profile_theme() -> String {
+    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return "vanguard-dark".into();
+    };
+    let p = appdata.join("vanguard-core").join("profile.json");
+    let Ok(raw) = fs::read_to_string(p) else { return "vanguard-dark".into() };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return "vanguard-dark".into() };
+    match v.get("theme").and_then(|x| x.as_str()).unwrap_or("vanguard-dark") {
+        "cyber-cyan" => "cyber-cyan".into(),
+        "midnight-purple" => "midnight-purple".into(),
+        "stealth-oled" => "stealth-oled".into(),
+        _ => "vanguard-dark".into(),
+    }
+}
+
+fn center_window_on_primary_monitor(window: &tao::window::Window) {
+    if let Some(mon) = window.primary_monitor().or_else(|| window.current_monitor()) {
+        let mon_size = mon.size();
+        let mon_pos = mon.position();
+        let win_size = window.outer_size();
+        let x = mon_pos.x + ((mon_size.width as i32 - win_size.width as i32) / 2).max(0);
+        let y = mon_pos.y + ((mon_size.height as i32 - win_size.height as i32) / 2).max(0);
+        window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+    }
 }
 
 fn read_profile_bool(key: &str) -> bool {
@@ -346,13 +380,16 @@ fn run_update_mini_window() -> bool {
             );
         }
     }
+    center_window_on_primary_monitor(&window);
 
+    let active_theme = read_profile_theme();
+    let html = build_installer_html();
     let mut web_context =
         WebContext::new(Some(std::env::temp_dir().join(format!("{APP_ID}-Updater-WebView2"))));
     let ipc_proxy = proxy.clone();
     let Ok(webview) = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_html(INSTALLER_HTML)
-        .with_background_color((11, 14, 20, 255))
+        .with_html(html)
+        .with_background_color((19, 21, 24, 255))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(SetupEvent::Ipc(req.body().to_string()));
         })
@@ -374,8 +411,8 @@ fn run_update_mini_window() -> bool {
                         if val.get("type").and_then(|v| v.as_str()) == Some("ready") && !started.get() {
                             started.set(true);
                             let _ = webview.evaluate_script(&format!(
-                                "window.__setUpdateMode && window.__setUpdateMode({:?});",
-                                APP_VERSION
+                                "window.__setUpdateMode && window.__setUpdateMode({:?}, {:?});",
+                                APP_VERSION, active_theme
                             ));
                             let p = proxy.clone();
                             std::thread::spawn(move || {
@@ -451,13 +488,15 @@ fn main() {
             );
         }
     }
+    center_window_on_primary_monitor(&window);
 
+    let html = build_installer_html();
     let mut web_context =
         WebContext::new(Some(std::env::temp_dir().join(format!("{APP_ID}-Setup-WebView2"))));
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_html(INSTALLER_HTML)
-        .with_background_color((11, 14, 20, 255))
+        .with_html(html)
+        .with_background_color((19, 21, 24, 255))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(SetupEvent::Ipc(req.body().to_string()));
         })
