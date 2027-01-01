@@ -78,6 +78,95 @@ fn arg_bool(args: &[Value], idx: usize, default: bool) -> bool {
     args.get(idx).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
+const VALID_TELEMETRY_CATEGORIES: &[&str] = &[
+    "lifecycle",
+    "navigation",
+    "feature",
+    "perf",
+    "support",
+    "diagnostic",
+];
+
+fn normalize_telemetry_event_name(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.len() > 64 {
+        return None;
+    }
+    const FORBIDDEN: &[&str] = &[
+        "app_launch",
+        "app-lunch",
+        "app_heartbeat",
+        "support_tab_ping",
+        "support-app-ping",
+        "manual_diagnostic_ping",
+        "ping",
+        "event",
+        "test",
+        "click",
+    ];
+    if FORBIDDEN.contains(&s.as_str()) {
+        return None;
+    }
+    let mut parts = s.split('.');
+    let domain = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || domain.is_empty() || action.is_empty() {
+        return None;
+    }
+    let valid_seg = |seg: &str| {
+        seg.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    if valid_seg(domain) && valid_seg(action) {
+        Some(format!("{domain}.{action}"))
+    } else {
+        None
+    }
+}
+
+fn infer_telemetry_category(event_name: &str, requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested {
+        let low = req.trim().to_ascii_lowercase();
+        for &cat in VALID_TELEMETRY_CATEGORIES {
+            if low == cat {
+                return cat;
+            }
+        }
+    }
+    let prefix = event_name.split('.').next().unwrap_or("");
+    for &cat in VALID_TELEMETRY_CATEGORIES {
+        if prefix == cat {
+            return cat;
+        }
+    }
+    "feature"
+}
+
+fn spawn_telemetry_event(name: &'static str, category: &'static str, label: &'static str) {
+    if !profile::get_bool("telemetryConsent", false) {
+        return;
+    }
+    let Some(clean_name) = normalize_telemetry_event_name(name) else {
+        return;
+    };
+    let cat = infer_telemetry_category(&clean_name, Some(category));
+    std::thread::spawn(move || {
+        let body = json!({
+            "kind": "event",
+            "consent": { "analytics": true },
+            "name": clean_name,
+            "category": cat,
+            "label": label,
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "platform": "windows-rust"
+        });
+        let _ = win_util::http_agent(8)
+            .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
+            .header("Content-Type", "application/json")
+            .send_json(&body);
+    });
+}
+
 pub fn dispatch(
     cmd: &str,
     args: &[Value],
@@ -150,12 +239,20 @@ pub fn dispatch(
             let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let title = payload.get("title").or_else(|| payload.get("subject")).and_then(|v| v.as_str()).unwrap_or("Signalement Vanguard Core");
             let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
-            let email = payload.get("email").or_else(|| payload.get("userEmail")).and_then(|v| v.as_str()).unwrap_or("");
+            let session = astral_auth::load_session();
+            let raw_email = payload.get("email").or_else(|| payload.get("userEmail")).and_then(|v| v.as_str()).unwrap_or("");
+            let effective_email = if !raw_email.trim().is_empty() {
+                Some(raw_email.trim().to_string())
+            } else {
+                session.as_ref().and_then(|s| s.email.clone())
+            };
+            let user_id = session.as_ref().and_then(|s| s.uid.clone());
             let body = json!({
                 "title": title,
                 "subject": title,
                 "message": msg,
-                "userEmail": if email.is_empty() { Value::Null } else { json!(email) },
+                "userId": user_id,
+                "userEmail": effective_email,
                 "category": payload.get("category").and_then(|v| v.as_str()).unwrap_or("bug"),
                 "evaTranscript": payload.get("evaTranscript").cloned().unwrap_or(Value::Null),
                 "appVersion": env!("CARGO_PKG_VERSION"),
@@ -170,12 +267,22 @@ pub fn dispatch(
                 Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
                 Err(e) => json!({ "success": false, "ok": false, "error": format!("Service support indisponible : {e}") }),
             };
-            if payload.get("sendAsTelemetryError").and_then(|v| v.as_bool()).unwrap_or(false) && !msg.trim().is_empty() {
+            let ticket_ok = ticket_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+                || ticket_res.get("success").and_then(|v| v.as_bool()).unwrap_or(false)
+                || ticket_res.get("ticketId").is_some()
+                || ticket_res.get("id").is_some();
+            if ticket_ok {
+                spawn_telemetry_event("support.ticket_opened", "support", "Ticket support ouvert");
+            }
+            if payload.get("sendAsTelemetryError").and_then(|v| v.as_bool()).unwrap_or(false)
+                && profile::get_bool("crashReportingEnabled", true)
+                && !msg.trim().is_empty()
+            {
                 let err_body = json!({
                     "kind": "error",
                     "level": "error",
                     "errorType": "UserBugReport",
-                    "message": format!("{title}: {msg}"),
+                    "message": desktop_notifier::sanitize_text(&format!("{title}: {msg}")),
                     "appVersion": env!("CARGO_PKG_VERSION"),
                     "platform": "windows-rust"
                 });
@@ -187,7 +294,11 @@ pub fn dispatch(
             ticket_res
         }
         "support:chat" => {
-            let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let mut payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("userKey".to_string())
+                    .or_insert_with(|| json!(profile::get_or_create_install_id()));
+            }
             let agent = win_util::http_agent(18);
             match agent
                 .post("https://vanguardcore.astraltechnologie.fr/api/support?action=chat")
@@ -198,15 +309,97 @@ pub fn dispatch(
                 Err(e) => json!({ "success": false, "error": format!("Assistant support indisponible : {e}") }),
             }
         }
+        "support:get-ticket" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let id = p.get("ticketId").or_else(|| p.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+            let tok = p.get("trackingToken").or_else(|| p.get("token")).and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || tok.is_empty() {
+                return json!({ "success": false, "error": "Identifiant ou jeton de suivi manquant." });
+            }
+            let url = format!("https://vanguardcore.astraltechnologie.fr/api/support?action=ticket&id={id}&token={tok}");
+            match win_util::http_agent(12).get(&url).call() {
+                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": false, "error": "Réponse invalide." })),
+                Err(e) => json!({ "success": false, "error": format!("Suivi ticket indisponible : {e}") }),
+            }
+        }
+        "support:reply-ticket" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let id = p.get("ticketId").or_else(|| p.get("id")).and_then(|v| v.as_str()).unwrap_or("");
+            let tok = p.get("trackingToken").or_else(|| p.get("token")).and_then(|v| v.as_str()).unwrap_or("");
+            let msg = p.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() || tok.is_empty() || msg.trim().is_empty() {
+                return json!({ "success": false, "error": "Message ou identifiant de ticket manquant." });
+            }
+            let body = json!({ "ticketId": id, "trackingToken": tok, "message": msg.trim() });
+            match win_util::http_agent(12)
+                .post("https://vanguardcore.astraltechnologie.fr/api/support?action=reply")
+                .header("Content-Type", "application/json")
+                .send_json(&body)
+            {
+                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
+                Err(e) => json!({ "success": false, "error": format!("Envoi de réponse impossible : {e}") }),
+            }
+        }
+        "telemetry:report-error" => {
+            if !profile::get_bool("crashReportingEnabled", true) {
+                return json!({ "success": false, "skipped": true, "error": "Rapports automatiques de crashs désactivés." });
+            }
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let level = match p.get("level").and_then(|v| v.as_str()).unwrap_or("error") {
+                "fatal" => "fatal",
+                _ => "error",
+            };
+            let err_type = p.get("errorType").and_then(|v| v.as_str()).unwrap_or("RendererError");
+            let msg = desktop_notifier::sanitize_text(p.get("message").and_then(|v| v.as_str()).unwrap_or(""));
+            if msg.trim().is_empty() {
+                return json!({ "success": false, "error": "Message d'erreur vide." });
+            }
+            let stack = p
+                .get("stack")
+                .and_then(|v| v.as_str())
+                .map(desktop_notifier::sanitize_text)
+                .unwrap_or_default();
+            let body = json!({
+                "kind": "error",
+                "level": level,
+                "errorType": err_type,
+                "message": msg,
+                "stack": if stack.is_empty() { Value::Null } else { json!(stack) },
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "platform": "windows-rust"
+            });
+            match win_util::http_agent(8)
+                .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
+                .header("Content-Type", "application/json")
+                .send_json(&body)
+            {
+                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
+                Err(e) => json!({ "success": false, "error": format!("Service de rapports d'erreurs indisponible : {e}") }),
+            }
+        }
         "telemetry:send-event" => {
             if !profile::get_bool("telemetryConsent", false) {
                 return json!({ "success": false, "error": "Consentement télémétrie non accordé (opt-in strict)." });
             }
             let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let raw_name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(clean_name) = normalize_telemetry_event_name(raw_name) else {
+                return json!({
+                    "success": false,
+                    "error": "Nom d'événement invalide (format requis : <domaine>.<action>, noms génériques ou pings refusés)."
+                });
+            };
+            let cat = infer_telemetry_category(&clean_name, payload.get("category").and_then(|v| v.as_str()));
+            let label = payload
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(|s| desktop_notifier::sanitize_text(&s.chars().take(80).collect::<String>()));
             let body = json!({
                 "kind": "event",
                 "consent": { "analytics": true },
-                "name": payload.get("name").and_then(|v| v.as_str()).unwrap_or("app_heartbeat"),
+                "name": clean_name,
+                "category": cat,
+                "label": label,
                 "appVersion": env!("CARGO_PKG_VERSION"),
                 "platform": "windows-rust"
             });
@@ -233,8 +426,16 @@ pub fn dispatch(
             let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"), &ch);
             {
                 let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
-                g.state = res.clone();
-                g.deferred = false;
+                let keep_existing = match &res {
+                    updater::UpdaterState::Available { version, .. } => {
+                        !updater::should_start_download(&g.state, version)
+                    }
+                    _ => false,
+                };
+                if !keep_existing {
+                    g.state = res.clone();
+                    g.deferred = false;
+                }
             }
             let out = current_updater_json();
             emit("updater:state-changed", out.clone());
@@ -258,15 +459,24 @@ pub fn dispatch(
             })
         }
         "updater:download" => {
-            let target = {
+            let (already_ready, target) = {
                 let g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                 match &g.state {
-                    updater::UpdaterState::Available { version, notes, download_url, asset_name, .. } => {
-                        Some((version.clone(), notes.clone(), download_url.clone(), asset_name.clone()))
+                    updater::UpdaterState::Ready { installer_path, .. } => {
+                        (Some(installer_path.clone()), None)
                     }
-                    _ => None,
+                    updater::UpdaterState::Available { version, notes, download_url, asset_name, .. } => {
+                        (None, Some((version.clone(), notes.clone(), download_url.clone(), asset_name.clone())))
+                    }
+                    _ => (None, None),
                 }
             };
+            if let Some(existing_path) = already_ready {
+                start_auto_install_countdown(emit);
+                let out = current_updater_json();
+                emit("updater:state-changed", out.clone());
+                return json!({ "success": true, "path": existing_path, "state": out });
+            }
             let Some((ver, notes, url, asset)) = target else {
                 return json!({ "success": false, "error": "Aucune mise à jour prête à télécharger." });
             };
@@ -676,6 +886,9 @@ pub fn dispatch(
             let st = vpn::get_status();
             emit("vpn:state-changed", st.clone());
             emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
+            if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+                spawn_telemetry_event("feature.vpn_connected", "feature", "Connexion VPN établie");
+            }
             res
         }
         "vpn:disconnect" => {
@@ -1043,5 +1256,27 @@ pub fn dispatch(
         "overlay:status" | "hud:get-state" => overlay::status_json(),
 
         _ => json!({ "success": false, "error": format!("Commande IPC non prise en charge : {cmd}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_event_naming_enforces_domain_action_and_rejects_noise() {
+        assert_eq!(normalize_telemetry_event_name("support.ticket_opened").as_deref(), Some("support.ticket_opened"));
+        assert_eq!(normalize_telemetry_event_name("Feature.VPN_Connected").as_deref(), Some("feature.vpn_connected"));
+        assert_eq!(normalize_telemetry_event_name("app_launch"), None);
+        assert_eq!(normalize_telemetry_event_name("app-lunch"), None);
+        assert_eq!(normalize_telemetry_event_name("support_tab_ping"), None);
+        assert_eq!(normalize_telemetry_event_name("support-app-ping"), None);
+        assert_eq!(normalize_telemetry_event_name("manual_diagnostic_ping"), None);
+        assert_eq!(normalize_telemetry_event_name("ping"), None);
+        assert_eq!(normalize_telemetry_event_name("event"), None);
+        assert_eq!(normalize_telemetry_event_name("test"), None);
+        assert_eq!(normalize_telemetry_event_name("click"), None);
+        assert_eq!(normalize_telemetry_event_name("a.b.c"), None);
+        assert_eq!(normalize_telemetry_event_name("bad-domain.action"), None);
     }
 }

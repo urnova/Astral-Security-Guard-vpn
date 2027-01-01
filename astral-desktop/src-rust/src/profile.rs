@@ -31,6 +31,8 @@ fn default_profile() -> Value {
         "previewChannel": false,
         "updateChannel": "stable",
         "aiConsent": "declined",
+        "crashReportingEnabled": true,
+        "telemetryConsent": false,
         "notificationPrefs": {
             "enabled": true,
             "notificationsEnabled": true,
@@ -108,6 +110,18 @@ pub fn get_str(key: &str, default: &str) -> String {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| default.to_string())
+}
+
+/// Retourne un identifiant opaque d'installation (UUID v4 sans donnée personnelle)
+/// utilisé comme `userKey` pour isoler le rate-limit Eva par utilisateur.
+pub fn get_or_create_install_id() -> String {
+    let existing = get_str("installId", "");
+    if existing.len() >= 16 {
+        return existing;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    save_profile_patch(&json!({ "installId": id }));
+    id
 }
 
 pub fn get_notification_history() -> Vec<Value> {

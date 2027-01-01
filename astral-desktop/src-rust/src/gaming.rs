@@ -843,10 +843,26 @@ fn is_non_game_process(proc_name: &str, exe_path: &str) -> bool {
     NON_GAME_KEYWORDS.iter().any(|kw| ep.contains(kw))
 }
 
-fn find_steam_local_icon(steam_root: &Path, appid: &str) -> Option<String> {
+fn find_steam_local_artwork(steam_root: &Path, appid: &str) -> (Option<String>, Option<String>) {
     use base64::Engine;
     let lc = steam_root.join("appcache").join("librarycache");
-    let mut candidates = vec![
+    let read_data_url = |cand: &Path| -> Option<String> {
+        if !cand.is_file() {
+            return None;
+        }
+        let bytes = fs::read(cand).ok()?;
+        if bytes.is_empty() || bytes.len() > 768 * 1024 {
+            return None;
+        }
+        let mime = if cand.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false) {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    };
+
+    let mut icon_cands = vec![
         lc.join(format!("{appid}_icon.jpg")),
         lc.join(appid).join("icon.jpg"),
         lc.join(format!("{appid}_header.jpg")),
@@ -858,56 +874,75 @@ fn find_steam_local_icon(steam_root: &Path, appid: &str) -> Option<String> {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_lowercase();
                 if name.contains("icon") && (name.ends_with(".jpg") || name.ends_with(".png")) {
-                    candidates.insert(0, e.path());
+                    icon_cands.insert(0, e.path());
                 }
             }
         }
     }
-    for cand in candidates {
-        if cand.is_file() {
-            if let Ok(bytes) = fs::read(&cand) {
-                if !bytes.is_empty() && bytes.len() <= 512 * 1024 {
-                    let mime = if cand.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false) {
-                        "image/png"
-                    } else {
-                        "image/jpeg"
-                    };
-                    return Some(format!(
-                        "data:{mime};base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                    ));
-                }
-            }
-        }
-    }
-    None
+    let icon = icon_cands.iter().find_map(|p| read_data_url(p));
+
+    let portrait_cands = [
+        lc.join(format!("{appid}_library_600x900.jpg")),
+        lc.join(appid).join("library_600x900.jpg"),
+        lc.join(format!("{appid}_library_capsule.jpg")),
+        lc.join(appid).join("library_capsule.jpg"),
+    ];
+    let portrait = portrait_cands.iter().find_map(|p| read_data_url(p));
+    (icon, portrait)
 }
 
-fn find_largest_exe_in_dir(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    let Ok(entries) = fs::read_dir(dir) else { return None };
+fn find_largest_exe_recursive(dir: &Path, depth: u8, best: &mut Option<(u64, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_file() && p.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("exe")).unwrap_or(false) {
-            let nl = e.file_name().to_string_lossy().to_lowercase();
-            if is_non_game_process(&nl, &p.to_string_lossy()) {
+        let name_lc = e.file_name().to_string_lossy().to_lowercase();
+        if p.is_file()
+            && p.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("exe")).unwrap_or(false)
+        {
+            if is_non_game_process(&name_lc, &p.to_string_lossy()) {
                 continue;
             }
             if let Ok(m) = fs::metadata(&p) {
                 if best.as_ref().map(|(sz, _)| m.len() > *sz).unwrap_or(true) {
-                    best = Some((m.len(), p));
+                    *best = Some((m.len(), p));
                 }
             }
+        } else if p.is_dir() && depth > 0 {
+            if matches!(
+                name_lc.as_str(),
+                "redist" | "_commonredist" | "directx" | "vcredist" | "engine" | "crash" | "support" | "docs" | "data" | "mods" | "saved"
+            ) {
+                continue;
+            }
+            find_largest_exe_recursive(&p, depth - 1, best);
         }
     }
+}
+
+fn find_largest_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    find_largest_exe_recursive(dir, 2, &mut best);
     best.map(|(_, p)| p)
 }
 
 fn scan_steam_games(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
-    let roots = [
+    let mut roots = vec![
         PathBuf::from(r"C:\Program Files (x86)\Steam"),
         PathBuf::from(r"C:\Program Files\Steam"),
     ];
+    // Lire aussi le chemin Steam personnalisé depuis le registre HKCU
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+        if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Valve\Steam") {
+            if let Ok(sp) = k.get_value::<String, _>("SteamPath") {
+                let p = PathBuf::from(sp.replace('/', "\\"));
+                if !roots.contains(&p) {
+                    roots.insert(0, p);
+                }
+            }
+        }
+    }
     let mut steam_root: Option<PathBuf> = None;
     let mut libraries = Vec::new();
     for r in roots {
@@ -965,21 +1000,30 @@ fn scan_steam_games(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                let icon = steam_root
+                let exe = find_largest_exe_in_dir(&dir);
+                let (local_icon, local_portrait) = steam_root
                     .as_deref()
-                    .and_then(|sr| find_steam_local_icon(sr, &appid))
-                    .or_else(|| {
-                        find_largest_exe_in_dir(&dir)
-                            .and_then(|exe| extract_icon_data_url(&id, &exe.to_string_lossy()))
-                    });
+                    .map(|sr| find_steam_local_artwork(sr, &appid))
+                    .unwrap_or((None, None));
+                let icon = local_icon.or_else(|| {
+                    exe.as_ref()
+                        .and_then(|p| extract_icon_data_url(&id, &p.to_string_lossy()))
+                });
+                let banner = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg");
+                let portrait = local_portrait.unwrap_or_else(|| {
+                    format!("https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appid}/library_600x900_2x.jpg")
+                });
                 out.push(json!({
                     "id": id,
                     "name": title,
                     "launcher": "Steam",
                     "appId": appid,
                     "installDir": dir_str,
+                    "exePath": exe.map(|p| p.to_string_lossy().to_string()),
                     "launchUrl": format!("steam://rungameid/{appid}"),
                     "uninstallUrl": format!("steam://uninstall/{appid}"),
+                    "bannerUrl": banner,
+                    "portraitBannerUrl": portrait,
                     "iconUrl": icon
                 }));
             }

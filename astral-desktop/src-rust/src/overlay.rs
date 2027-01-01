@@ -37,25 +37,33 @@ pub fn apply_overlay_exstyle(hwnd_raw: *mut std::ffi::c_void, click_through: boo
     unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
-            ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            ShowWindow, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         };
         let hwnd = HWND(hwnd_raw);
         let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        // CRITICAL: NE PAS poser WS_EX_LAYERED sans SetLayeredWindowAttributes (sinon alpha=0 invisible).
-        ex &= !WS_EX_LAYERED.0;
-        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+        // CRITICAL: NE PAS poser WS_EX_LAYERED ni WS_EX_APPWINDOW (alpha=0 invisible / icône séparée barre des tâches).
+        ex &= !(WS_EX_LAYERED.0 | WS_EX_APPWINDOW.0);
+        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
         if click_through {
             ex |= WS_EX_TRANSPARENT.0;
         } else {
             ex &= !WS_EX_TRANSPARENT.0;
         }
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
-
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&dark) as u32,
+        );
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -63,7 +71,6 @@ pub fn apply_overlay_exstyle(hwnd_raw: *mut std::ffi::c_void, click_through: boo
             &pref as *const _ as *const std::ffi::c_void,
             std::mem::size_of_val(&pref) as u32,
         );
-
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -74,6 +81,16 @@ pub fn apply_overlay_exstyle(hwnd_raw: *mut std::ffi::c_void, click_through: boo
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // S'assurer que HWND_TOPMOST est appliqué même après ShowWindow sur un bureau occupé
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -96,8 +113,8 @@ mod tests {
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, IsWindowVisible,
-                RegisterClassW, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-                WS_EX_TOPMOST, WS_POPUP,
+                RegisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             };
             use windows_core::w;
 
@@ -111,7 +128,7 @@ mod tests {
             };
             let _ = RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                Default::default(),
+                WS_EX_TOPMOST | WS_EX_APPWINDOW,
                 cls,
                 w!("TestOverlay"),
                 WS_POPUP,
@@ -129,6 +146,7 @@ mod tests {
             apply_overlay_exstyle(hwnd.0, false);
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             assert_eq!(ex & WS_EX_LAYERED.0, 0, "WS_EX_LAYERED must NOT be set without SetLayeredWindowAttributes");
+            assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "WS_EX_APPWINDOW must NOT be set");
             assert_ne!(ex & WS_EX_TOPMOST.0, 0);
             assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
             assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);

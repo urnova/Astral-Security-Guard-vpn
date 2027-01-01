@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "vanguard-core"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "argon2",
  "base64 0.22.1",

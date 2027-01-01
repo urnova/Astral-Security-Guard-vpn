@@ -11,6 +11,7 @@ export default async function handler(req: any, res: any) {
 
   const action = String(req.query?.action || req.body?.action || 'chat');
   const routeMap: Record<string, string> = {
+    config: '/config',
     chat: '/support/chat',
     ticket: '/support/ticket',
     reply: '/support/ticket/reply',
@@ -22,9 +23,11 @@ export default async function handler(req: any, res: any) {
 
   try {
     const url =
-      req.method === 'GET' && action === 'ticket'
-        ? `${HUB_BASE}/support/ticket?id=${encodeURIComponent(String(req.query?.id || ''))}&token=${encodeURIComponent(String(req.query?.token || ''))}`
-        : `${HUB_BASE}${suffix}`;
+      req.method === 'GET' && action === 'config'
+        ? `${HUB_BASE}/config`
+        : req.method === 'GET' && action === 'ticket'
+          ? `${HUB_BASE}/support/ticket?id=${encodeURIComponent(String(req.query?.id || ''))}&token=${encodeURIComponent(String(req.query?.token || ''))}`
+          : `${HUB_BASE}${suffix}`;
 
     const upstream = await fetch(url, {
       method: req.method === 'GET' ? 'GET' : 'POST',

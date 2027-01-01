@@ -139,8 +139,14 @@ function installWryBridge() {
       invoke('support:report-issue', payload),
     supportChat: (payload: { message: string; history?: Array<{ role: string; content: string }> }) =>
       invoke('support:chat', payload),
-    sendTelemetryEvent: (payload: { name: string }) =>
+    supportGetTicket: (payload: { ticketId: string; trackingToken: string }) =>
+      invoke('support:get-ticket', payload),
+    supportReplyTicket: (payload: { ticketId: string; trackingToken: string; message: string }) =>
+      invoke('support:reply-ticket', payload),
+    sendTelemetryEvent: (payload: { name: string; category?: string; label?: string }) =>
       invoke('telemetry:send-event', payload),
+    reportError: (payload: { errorType?: string; level?: 'error' | 'fatal'; message: string; stack?: string }) =>
+      invoke('telemetry:report-error', payload),
 
     // Admin & Elevation
     getAdminStatus: () => invoke('admin:get-status'),

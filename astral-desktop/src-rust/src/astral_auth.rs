@@ -13,6 +13,8 @@ const TOKEN_VERIFY_URL: &str = "https://www.astraltechnologie.fr/api/connect/ver
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmployeeSession {
+    #[serde(default)]
+    pub uid: Option<String>,
     pub employee_id: String,
     pub display_name: String,
     pub email: Option<String>,
@@ -50,6 +52,7 @@ pub fn get_status_json() -> Value {
             "authenticated": true,
             "verified": true,
             "session": {
+                "uid": s.uid,
                 "employeeId": s.employee_id,
                 "displayName": s.display_name,
                 "email": s.email,
@@ -127,6 +130,7 @@ pub fn verify(employee_id: &str, code: &str) -> Value {
     let now = chrono::Utc::now().timestamp_millis();
     let token = data.get("sessionToken").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let sess = EmployeeSession {
+        uid: data.get("uid").and_then(|v| v.as_str()).map(|s| s.to_string()),
         employee_id: data.get("employeeId").and_then(|v| v.as_str()).unwrap_or(&clean_id).to_string(),
         display_name: data.get("displayName").and_then(|v| v.as_str()).unwrap_or("Employé Astral").to_string(),
         email: data.get("email").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -147,6 +151,7 @@ pub fn verify(employee_id: &str, code: &str) -> Value {
         "authenticated": true,
         "verified": true,
         "session": {
+            "uid": sess.uid,
             "employeeId": sess.employee_id,
             "displayName": sess.display_name,
             "email": sess.email,

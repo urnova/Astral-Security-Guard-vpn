@@ -141,6 +141,35 @@ export default function App() {
     };
   }, [refreshProfile]);
 
+  // Rapports automatiques de crashs/erreurs renderer (auto-censurés côté Rust, dédupliqués, max 5/session)
+  useEffect(() => {
+    if (!api?.reportError) return;
+    const seen = new Set<string>();
+    let count = 0;
+    const sendErr = (errorType: string, message: string, stack?: string) => {
+      const msg = String(message || '').trim();
+      if (!msg || count >= 5) return;
+      const key = `${errorType}:${msg.slice(0, 120)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      count += 1;
+      api.reportError({ errorType, level: 'error', message: msg, stack }).catch(() => {});
+    };
+    const onError = (e: ErrorEvent) => {
+      sendErr(e.error?.name || 'WindowError', e.message || e.error?.message || 'Erreur JS', e.error?.stack);
+    };
+    const onRejection = (e: PromiseRejectionEvent) => {
+      const r: any = e.reason;
+      sendErr('UnhandledRejection', r?.message || String(r || 'Promise rejetée'), r?.stack);
+    };
+    window.addEventListener('error', onError);
+    window.addEventListener('unhandledrejection', onRejection);
+    return () => {
+      window.removeEventListener('error', onError);
+      window.removeEventListener('unhandledrejection', onRejection);
+    };
+  }, []);
+
   const handleFinishOnboarding = async (data: OnboardingData) => {
     setFirstName(data.firstName);
     setLastName(data.lastName);

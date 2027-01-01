@@ -47,6 +47,7 @@ enum AppEvent {
         tab: Option<String>,
         seq: u64,
     },
+    DesktopNotifAfterHide,
     ShowMain,
     Quit,
 }
@@ -104,6 +105,29 @@ fn serve_embedded(path_raw: &str) -> wry::http::Response<std::borrow::Cow<'stati
 
 fn main() {
     win_util::set_process_aumid(AUMID);
+
+    // Hook de panic / crash report automatique (auto-censuré, désactivable dans Paramètres)
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if profile::get_bool("crashReportingEnabled", true) {
+            let raw_msg = info.to_string();
+            let clean = desktop_notifier::sanitize_text(&raw_msg);
+            let body = json!({
+                "kind": "error",
+                "level": "fatal",
+                "errorType": "RustPanic",
+                "message": clean,
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "platform": "windows-rust"
+            });
+            let _ = win_util::http_agent(5)
+                .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
+                .header("Content-Type", "application/json")
+                .send_json(&body);
+        }
+        prev_hook(info);
+    }));
+
     let args: Vec<String> = std::env::args().collect();
     let elevated_takeover = args.iter().any(|a| a == "--elevated-takeover");
 
@@ -417,14 +441,17 @@ fn main() {
         });
     }
 
-    // Vérification silencieuse de mise à jour au démarrage (après 6s) + téléchargement auto si activé
+    // Vérification automatique périodique de mise à jour (6 s au boot, puis toutes les 30 min)
     {
         let em = emitter.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(6));
-            let res = ipc::dispatch("updater:check", &[], em.as_ref());
-            if res["status"].as_str() == Some("available") && profile::get_bool("autoUpdateEnabled", true) {
-                let _ = ipc::dispatch("updater:download", &[], em.as_ref());
+            loop {
+                let res = ipc::dispatch("updater:check", &[], em.as_ref());
+                if res["status"].as_str() == Some("available") && profile::get_bool("autoUpdateEnabled", true) {
+                    let _ = ipc::dispatch("updater:download", &[], em.as_ref());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1800));
             }
         });
     }
@@ -432,17 +459,64 @@ fn main() {
     let mut overlay_win: Option<(Window, WebView)> = None;
     let overlay_dir = win_util::install_dir().join("WebView2-Overlay");
     let _ = std::fs::create_dir_all(&overlay_dir);
-    // CRITICAL: garder les WebContext vivants pour toute la durée du processus (jamais dropés dans un bloc if !)
     let mut overlay_ctx = WebContext::new(Some(overlay_dir));
 
-    let mut notif_win: Option<(Window, WebView)> = None;
+    // Préchauffage unique de la fenêtre de notification (coquille sombre prête -> zéro flash blanc,
+    // zéro entrée barre des tâches, Web Audio autorisé sans clic préalable)
     let notif_dir = win_util::install_dir().join("WebView2-Notify");
     let _ = std::fs::create_dir_all(&notif_dir);
     let mut notif_ctx = WebContext::new(Some(notif_dir));
-    let notif_html_cell: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
     let notif_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let notif_tab: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let mut notif_active = false;
+    let notif_win: Option<(Window, WebView)> = {
+        let (nw_w, nw_h) = desktop_notifier::logical_size();
+        #[cfg(target_os = "windows")]
+        use tao::platform::windows::WindowBuilderExtWindows;
+        let wb = WindowBuilder::new()
+            .with_title("Vanguard Notification")
+            .with_decorations(false)
+            .with_always_on_top(true)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_position(LogicalPosition::new(-32000.0, -32000.0))
+            .with_inner_size(LogicalSize::new(nw_w as f64, nw_h as f64));
+        #[cfg(target_os = "windows")]
+        let wb = wb.with_skip_taskbar(true);
+        wb.build(&event_loop).ok().and_then(|win_n| {
+            #[cfg(target_os = "windows")]
+            {
+                use tao::platform::windows::WindowExtWindows;
+                desktop_notifier::configure_tool_window_no_taskbar(
+                    win_n.hwnd() as *mut std::ffi::c_void,
+                );
+            }
+            let p_close = proxy.clone();
+            let seq_ref = notif_seq.clone();
+            let tab_ref = notif_tab.clone();
+            #[cfg(target_os = "windows")]
+            use wry::WebViewBuilderExtWindows;
+            let wvb = WebViewBuilder::new_with_web_context(&mut notif_ctx)
+                .with_background_color((27, 30, 35, 255))
+                .with_html(desktop_notifier::host_shell_html())
+                .with_ipc_handler(move |req| {
+                    let opened = req.body() == "open";
+                    let cur_seq = seq_ref.load(std::sync::atomic::Ordering::SeqCst);
+                    let tab = tab_ref.lock().ok().and_then(|g| g.clone());
+                    let _ = p_close.send_event(AppEvent::DesktopNotifClose {
+                        opened,
+                        tab,
+                        seq: cur_seq,
+                    });
+                });
+            #[cfg(target_os = "windows")]
+            let wvb = wvb.with_additional_browser_args("--autoplay-policy=no-user-gesture-required");
+            wvb.build(&win_n).ok().map(|wv_n| {
+                let _ = wv_n.set_visible(true);
+                (win_n, wv_n)
+            })
+        })
+    };
 
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -479,107 +553,74 @@ fn main() {
                     let Some(next) = desktop_notifier::pop_next() else {
                         return;
                     };
+                    let Some((ref win_n, ref wv_n)) = notif_win else {
+                        return;
+                    };
                     let seq = notif_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    let html = desktop_notifier::build_notification_html(&next);
-                    if let Ok(mut h) = notif_html_cell.lock() {
-                        *h = html;
-                    }
                     if let Ok(mut t) = notif_tab.lock() {
                         *t = next.action_tab.clone();
                     }
-                    let (nw_w, nw_h) = desktop_notifier::logical_size();
-                    if notif_win.is_none() {
-                        if let Ok(win_n) = WindowBuilder::new()
-                            .with_title("Vanguard Notification")
-                            .with_decorations(false)
-                            .with_always_on_top(true)
-                            .with_resizable(false)
-                            .with_visible(false)
-                            .with_inner_size(LogicalSize::new(nw_w as f64, nw_h as f64))
-                            .build(elwt)
-                        {
-                            let html_ref = notif_html_cell.clone();
-                            let p_close = proxy.clone();
-                            let seq_ref = notif_seq.clone();
-                            let tab_ref = notif_tab.clone();
-                            if let Ok(wv_n) = WebViewBuilder::new_with_web_context(&mut notif_ctx)
-                                .with_custom_protocol("vgnotif".into(), move |_id, _req| {
-                                    let body = html_ref
-                                        .lock()
-                                        .map(|s| s.clone())
-                                        .unwrap_or_default();
-                                    wry::http::Response::builder()
-                                        .header("Content-Type", "text/html; charset=utf-8")
-                                        .header("Cache-Control", "no-store")
-                                        .status(200)
-                                        .body(std::borrow::Cow::Owned(body.into_bytes()))
-                                        .unwrap()
-                                })
-                                .with_background_color((27, 30, 35, 255))
-                                .with_url(&format!("http://vgnotif.localhost/toast?seq={seq}"))
-                                .with_ipc_handler(move |req| {
-                                    let opened = req.body() == "open";
-                                    let cur_seq = seq_ref.load(std::sync::atomic::Ordering::SeqCst);
-                                    let tab = tab_ref.lock().ok().and_then(|g| g.clone());
-                                    let _ = p_close.send_event(AppEvent::DesktopNotifClose {
-                                        opened,
-                                        tab,
-                                        seq: cur_seq,
-                                    });
-                                })
-                                .build(&win_n)
-                            {
-                                notif_win = Some((win_n, wv_n));
-                            }
-                        }
-                    } else if let Some((_, ref wv_n)) = notif_win {
-                        let _ = wv_n.load_url(&format!("http://vgnotif.localhost/toast?seq={seq}"));
+                    let payload_js = serde_json::to_string(&desktop_notifier::to_js_payload(&next))
+                        .unwrap_or_else(|_| "{}".into());
+                    let _ = wv_n.set_visible(true);
+                    let _ = wv_n.evaluate_script(&format!(
+                        "window.__showToast && window.__showToast({payload_js});"
+                    ));
+                    #[cfg(target_os = "windows")]
+                    {
+                        use tao::platform::windows::WindowExtWindows;
+                        desktop_notifier::slide_in_no_activate(
+                            win_n.hwnd() as *mut std::ffi::c_void,
+                            win_n.scale_factor(),
+                        );
                     }
-                    if let Some((ref win_n, ref wv_n)) = notif_win {
-                        let _ = wv_n.set_visible(true);
-                        #[cfg(target_os = "windows")]
-                        {
-                            use tao::platform::windows::WindowExtWindows;
-                            desktop_notifier::position_bottom_right_no_activate(
-                                win_n.hwnd() as *mut std::ffi::c_void,
-                                win_n.scale_factor(),
-                            );
-                        }
-                        notif_active = true;
-                        let p_timer = proxy.clone();
-                        let dur = next.duration_ms;
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(dur));
-                            let _ = p_timer.send_event(AppEvent::DesktopNotifClose {
-                                opened: false,
-                                tab: None,
-                                seq,
-                            });
+                    notif_active = true;
+                    let p_timer = proxy.clone();
+                    let dur = next.duration_ms;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(dur));
+                        let _ = p_timer.send_event(AppEvent::DesktopNotifClose {
+                            opened: false,
+                            tab: None,
+                            seq,
                         });
-                    }
+                    });
                 }
                 AppEvent::DesktopNotifClose { opened, tab, seq } => {
                     let cur_seq = notif_seq.load(std::sync::atomic::Ordering::SeqCst);
                     if seq != cur_seq || !notif_active {
                         return;
                     }
-                    notif_active = false;
                     if let Some((ref win_n, ref wv_n)) = notif_win {
-                        let _ = wv_n.set_visible(false);
-                        win_n.set_visible(false);
-                        // Stopper tout audio restant en déchargeant la carte
-                        let _ = wv_n.load_html("<html><body style='background:#1b1e23'></body></html>");
-                    }
-                    if opened {
-                        let _ = proxy.send_event(AppEvent::ShowMain);
-                        if let Some(t) = tab {
-                            emitter("navigation:go-to", json!(t));
+                        let _ = wv_n.evaluate_script("window.__stopAudio && window.__stopAudio();");
+                        if opened {
+                            let _ = proxy.send_event(AppEvent::ShowMain);
+                            if let Some(ref t) = tab {
+                                emitter("navigation:go-to", json!(t));
+                            }
                         }
+                        #[cfg(target_os = "windows")]
+                        {
+                            use tao::platform::windows::WindowExtWindows;
+                            let p_done = proxy.clone();
+                            desktop_notifier::slide_out_and_hide(
+                                win_n.hwnd() as *mut std::ffi::c_void,
+                                win_n.scale_factor(),
+                                move || {
+                                    let _ = p_done.send_event(AppEvent::DesktopNotifAfterHide);
+                                },
+                            );
+                        }
+                    } else {
+                        notif_active = false;
                     }
+                }
+                AppEvent::DesktopNotifAfterHide => {
+                    notif_active = false;
                     if desktop_notifier::has_pending() {
                         let p_next = proxy.clone();
                         std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            std::thread::sleep(std::time::Duration::from_millis(220));
                             let _ = p_next.send_event(AppEvent::DesktopNotifPump);
                         });
                     }
@@ -592,15 +633,18 @@ fn main() {
                         gaming::stop_presentmon();
                     }
                     if show && overlay_win.is_none() {
-                        if let Ok(ow) = WindowBuilder::new()
+                        #[cfg(target_os = "windows")]
+                        use tao::platform::windows::WindowBuilderExtWindows;
+                        let owb = WindowBuilder::new()
                             .with_title("Vanguard Overlay")
                             .with_decorations(false)
                             .with_always_on_top(true)
                             .with_resizable(false)
                             .with_position(LogicalPosition::new(32.0, 32.0))
-                            .with_inner_size(LogicalSize::new(410.0, 40.0))
-                            .build(elwt)
-                        {
+                            .with_inner_size(LogicalSize::new(410.0, 40.0));
+                        #[cfg(target_os = "windows")]
+                        let owb = owb.with_skip_taskbar(true);
+                        if let Ok(ow) = owb.build(elwt) {
                             let ov_ipc_proxy = proxy.clone();
                             if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut overlay_ctx)
                                 .with_custom_protocol("vanguard".into(), move |_id, req| {

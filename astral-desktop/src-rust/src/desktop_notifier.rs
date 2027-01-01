@@ -447,6 +447,7 @@ fn tone_kind(n: &DesktopNotification) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn build_notification_html(n: &DesktopNotification) -> String {
     let theme = profile::get_str("theme", "vanguard-dark");
     build_notification_html_with_theme(n, &theme)
@@ -542,22 +543,167 @@ pub fn logical_size() -> (i32, i32) {
     (CARD_WIDTH, CARD_HEIGHT)
 }
 
-/// Place la fenêtre de notification en bas à droite de la zone utile (jamais sous la barre des tâches)
-/// sans jamais voler le focus d'un jeu ou d'une application active.
+pub fn to_js_payload(n: &DesktopNotification) -> Value {
+    let theme = profile::get_str("theme", "vanguard-dark");
+    let p = palette_for_theme(&theme);
+    json!({
+        "theme": theme,
+        "bg": p.bg,
+        "surface": p.surface,
+        "line": p.line,
+        "text": p.text,
+        "muted": p.muted,
+        "a1": p.a1,
+        "accent": accent_color(n),
+        "toneKind": tone_kind(n),
+        "label": n.label,
+        "title": n.title,
+        "message": n.message,
+        "soundEnabled": n.sound_enabled,
+        "volume": n.volume,
+        "durationMs": n.duration_ms
+    })
+}
+
+/// Coquille HTML sombre préchauffée une seule fois au démarrage (zéro flash blanc,
+/// zéro protocole custom, logo officiel PNG embarqué, Web Audio pilotable via __showToast / __stopAudio).
+pub fn host_shell_html() -> String {
+    let logo = logo_data_url();
+    format!(
+        r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<style>
+:root{{--bg:#131518;--surface:#1b1e23;--line:#2c3037;--text:#eceef0;--muted:#a0a6af;--a1:#8eaee8;--accent:#7aa7d4}}
+*{{box-sizing:border-box;margin:0;padding:0}}
+html,body{{width:100%;height:100%;background:var(--surface);overflow:hidden;font-family:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-user-select:none;user-select:none;color:var(--text)}}
+.card{{position:relative;width:100%;height:100%;background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px;padding:12px 36px 12px 14px;display:flex;align-items:center;gap:12px;cursor:pointer;overflow:hidden;transition:border-color .14s ease}}
+.card:hover{{border-color:var(--a1)}}
+.logo{{width:28px;height:28px;flex:none;object-fit:contain;border-radius:6px}}
+.body{{min-width:0;flex:1}}
+.label{{font-size:10px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:3px;display:flex;align-items:center;gap:6px}}
+.dot{{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none;box-shadow:0 0 8px var(--accent)}}
+.title{{font-size:13px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}}
+.msg{{font-size:11.5px;line-height:1.38;color:var(--muted);margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}}
+.close{{position:absolute;top:8px;right:8px;width:22px;height:22px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--muted);font-size:12px;cursor:pointer;display:grid;place-items:center;transition:all .12s ease}}
+.close:hover{{background:var(--bg);border-color:var(--line);color:var(--text)}}
+.life{{position:absolute;left:0;bottom:0;height:2px;background:var(--accent);opacity:.6;width:100%;transform-origin:left center;transform:scaleX(1)}}
+.life.run{{animation-name:shrink;animation-timing-function:linear;animation-fill-mode:forwards}}
+@keyframes shrink{{from{{transform:scaleX(1)}}to{{transform:scaleX(0)}}}}
+</style></head><body>
+<div class="card" id="card" role="alert" tabindex="0" title="Ouvrir Vanguard Core">
+<img class="logo" src="{logo}" alt="Vanguard Core">
+<div class="body">
+<div class="label"><span class="dot"></span><span id="lbl">Vanguard Core</span></div>
+<div class="title" id="ttl"></div>
+<div class="msg" id="msg"></div>
+</div>
+<button class="close" id="close" aria-label="Fermer la notification" title="Fermer">✕</button>
+<div class="life" id="life"></div>
+</div>
+<script>
+window.__activeAudioCtx=null;
+window.__stopAudio=function(){{
+  try{{if(window.__activeAudioCtx){{window.__activeAudioCtx.close();window.__activeAudioCtx=null;}}}}catch(e){{}}
+}};
+function playTone(kind,volume){{
+  window.__stopAudio();
+  var C=window.AudioContext||window.webkitAudioContext;
+  if(!C||!(volume>0))return;
+  try{{
+    var ctx=new C();
+    window.__activeAudioCtx=ctx;
+    if(ctx.state==='suspended')ctx.resume();
+    var t0=ctx.currentTime,m=ctx.createGain();
+    m.gain.setValueAtTime(Math.min(1,volume)*0.4,t0);m.connect(ctx.destination);
+    function tone(type,f0,f1,start,dur,lvl){{
+      var o=ctx.createOscillator(),g=ctx.createGain();
+      o.type=type;o.frequency.setValueAtTime(f0,t0+start);
+      if(f1!==f0)o.frequency.exponentialRampToValueAtTime(f1,t0+start+dur*0.8);
+      g.gain.setValueAtTime(lvl,t0+start);
+      g.gain.exponentialRampToValueAtTime(0.001,t0+start+dur);
+      o.connect(g);g.connect(m);o.start(t0+start);o.stop(t0+start+dur+0.02);
+    }}
+    if(kind==='alert'){{tone('sawtooth',880,600,0,0.20,0.85);tone('sawtooth',880,600,0.24,0.20,0.85);tone('sawtooth',980,520,0.48,0.30,0.90);}}
+    else if(kind==='warning'){{tone('triangle',540,340,0,0.13,0.75);tone('triangle',540,340,0.17,0.14,0.75);}}
+    else if(kind==='success'){{tone('sine',587.33,587.33,0,0.2,0.4);tone('sine',880,880,0.12,0.26,0.5);}}
+    else{{tone('sine',587.33,880,0,0.2,0.4);}}
+    setTimeout(function(){{if(window.__activeAudioCtx===ctx){{try{{ctx.close();}}catch(e){{}}window.__activeAudioCtx=null;}}}},1300);
+  }}catch(e){{}}
+}}
+window.__showToast=function(p){{
+  if(!p)return;
+  var r=document.documentElement.style;
+  if(p.bg)r.setProperty('--bg',p.bg);
+  if(p.surface){{r.setProperty('--surface',p.surface);document.body.style.background=p.surface;}}
+  if(p.line)r.setProperty('--line',p.line);
+  if(p.text)r.setProperty('--text',p.text);
+  if(p.muted)r.setProperty('--muted',p.muted);
+  if(p.a1)r.setProperty('--a1',p.a1);
+  if(p.accent)r.setProperty('--accent',p.accent);
+  document.getElementById('lbl').textContent=p.label||'Vanguard Core';
+  document.getElementById('ttl').textContent=p.title||'';
+  document.getElementById('msg').textContent=p.message||'';
+  var life=document.getElementById('life');
+  life.classList.remove('run');
+  life.style.animationDuration=((p.durationMs||6000)/1000).toFixed(2)+'s';
+  void life.offsetWidth;
+  life.classList.add('run');
+  if(p.soundEnabled&&p.volume>0)playTone(p.toneKind||'info',p.volume);
+}};
+document.getElementById('card').addEventListener('click',function(){{window.ipc&&window.ipc.postMessage('open');}});
+document.getElementById('close').addEventListener('click',function(e){{e.stopPropagation();window.ipc&&window.ipc.postMessage('close');}});
+document.addEventListener('keydown',function(e){{if(e.key==='Escape'){{window.ipc&&window.ipc.postMessage('close');}}else if(e.key==='Enter'){{window.ipc&&window.ipc.postMessage('open');}}}});
+</script></body></html>"#
+    )
+}
+
 #[cfg(target_os = "windows")]
-pub fn position_bottom_right_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_factor: f64) {
+static ANIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Configure la fenêtre de notification en fenêtre outil sans entrée barre des tâches,
+/// sans vol de focus, sans WS_EX_LAYERED, coins arrondis Windows 11 et thème sombre DWM.
+#[cfg(target_os = "windows")]
+pub fn configure_tool_window_no_taskbar(hwnd_raw: *mut std::ffi::c_void) {
     unsafe {
-        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+            DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
-            ShowWindow, SystemParametersInfoW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         };
 
         let hwnd = HWND(hwnd_raw);
+        let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        ex &= !(WS_EX_LAYERED.0 | WS_EX_APPWINDOW.0);
+        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&dark) as u32,
+        );
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+/// Retourne (offscreen_x, target_x, target_y, phys_w, phys_h) dans la zone utile de l'écran principal.
+#[cfg(target_os = "windows")]
+pub fn compute_slide_coords(scale_factor: f64) -> (i32, i32, i32, i32, i32) {
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+
         let scale = if scale_factor > 0.5 { scale_factor } else { 1.0 };
         let w = (CARD_WIDTH as f64 * scale).round() as i32;
         let h = (CARD_HEIGHT as f64 * scale).round() as i32;
@@ -572,42 +718,153 @@ pub fn position_bottom_right_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_
         )
         .is_ok();
 
-        let (x, y) = if ok && (work.right - work.left) > w {
+        if ok && (work.right - work.left) > w {
             let taskbar_top = work.top > 0;
-            let px = work.right - w - margin;
-            let py = if taskbar_top {
+            let offscreen_x = work.right + margin;
+            let target_x = work.right - w - margin;
+            let target_y = if taskbar_top {
                 work.top + margin
             } else {
                 work.bottom - h - margin
             };
-            (px, py)
+            (offscreen_x, target_x, target_y, w, h)
         } else {
-            (100, 100)
+            (100 + w, 100, 100, w, h)
+        }
+    }
+}
+
+/// Fait glisser la fenêtre de notification depuis la droite (ease-out cubic, 60 FPS, zéro vol de focus).
+#[cfg(target_os = "windows")]
+pub fn slide_in_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_factor: f64) {
+    let my_seq = ANIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let hwnd_val = hwnd_raw as usize;
+    let (offscreen_x, target_x, target_y, w, h) = compute_slide_coords(scale_factor);
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetWindowPos, ShowWindow,
         };
-
-        let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        ex &= !WS_EX_LAYERED.0;
-        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
-        SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
-
-        let pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const _ as *const std::ffi::c_void,
-            std::mem::size_of_val(&pref) as u32,
-        );
-
+        configure_tool_window_no_taskbar(hwnd_raw);
+        let hwnd = HWND(hwnd_raw);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            x,
-            y,
+            offscreen_x,
+            target_y,
             w,
             h,
             SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    std::thread::spawn(move || {
+        let steps = 12i32;
+        for i in 1..=steps {
+            std::thread::sleep(std::time::Duration::from_millis(14));
+            if ANIM_SEQ.load(std::sync::atomic::Ordering::SeqCst) != my_seq {
+                return;
+            }
+            let t = i as f64 / steps as f64;
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let x = offscreen_x + ((target_x - offscreen_x) as f64 * ease).round() as i32;
+            unsafe {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
+                };
+                let _ = SetWindowPos(
+                    HWND(hwnd_val as *mut std::ffi::c_void),
+                    Some(HWND_TOPMOST),
+                    x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    });
+}
+
+/// Fait glisser la fenêtre de notification vers la droite avant de la masquer (ease-in cubic, 60 FPS).
+#[cfg(target_os = "windows")]
+pub fn slide_out_and_hide<F: FnOnce() + Send + 'static>(
+    hwnd_raw: *mut std::ffi::c_void,
+    scale_factor: f64,
+    on_done: F,
+) {
+    let my_seq = ANIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let hwnd_val = hwnd_raw as usize;
+    let (offscreen_x, target_x, target_y, _w, _h) = compute_slide_coords(scale_factor);
+    std::thread::spawn(move || {
+        let steps = 10i32;
+        for i in 1..=steps {
+            std::thread::sleep(std::time::Duration::from_millis(14));
+            if ANIM_SEQ.load(std::sync::atomic::Ordering::SeqCst) != my_seq {
+                return;
+            }
+            let t = i as f64 / steps as f64;
+            let ease = t.powi(3);
+            let x = target_x + ((offscreen_x - target_x) as f64 * ease).round() as i32;
+            unsafe {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
+                };
+                let _ = SetWindowPos(
+                    HWND(hwnd_val as *mut std::ffi::c_void),
+                    Some(HWND_TOPMOST),
+                    x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+            let _ = ShowWindow(HWND(hwnd_val as *mut std::ffi::c_void), SW_HIDE);
+        }
+        on_done();
+    });
+}
+
+/// Place la fenêtre de notification en bas à droite de la zone utile (utilisé par les tests).
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn position_bottom_right_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_factor: f64) {
+    let (_offscreen_x, target_x, target_y, w, h) = compute_slide_coords(scale_factor);
+    configure_tool_window_no_taskbar(hwnd_raw);
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+        };
+        let hwnd = HWND(hwnd_raw);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target_x,
+            target_y,
+            w,
+            h,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target_x,
+            target_y,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -665,6 +922,16 @@ mod tests {
         assert!(html.contains("background:#1c1b22"));
     }
 
+    #[test]
+    fn host_shell_html_is_dark_prewarmed_with_logo_and_audio() {
+        let shell = host_shell_html();
+        assert!(shell.contains("window.__showToast"));
+        assert!(shell.contains("window.__stopAudio"));
+        assert!(shell.contains("data:image/png;base64,"));
+        assert!(shell.contains("#1b1e23"));
+        assert!(shell.contains("AudioContext"));
+    }
+
     #[cfg(target_os = "windows")]
     unsafe extern "system" fn test_notif_wnd_proc(
         hwnd: windows::Win32::Foundation::HWND,
@@ -684,8 +951,8 @@ mod tests {
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, GetWindowRect,
                 IsWindowVisible, RegisterClassW, SPI_GETWORKAREA, SystemParametersInfoW,
-                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_POPUP,
+                WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             };
             use windows_core::w;
 
@@ -699,7 +966,7 @@ mod tests {
             };
             let _ = RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                Default::default(),
+                WS_EX_TOPMOST | WS_EX_APPWINDOW,
                 cls,
                 w!("TestNotif"),
                 WS_POPUP,
@@ -717,6 +984,7 @@ mod tests {
             position_bottom_right_no_activate(hwnd.0, 1.0);
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             assert_eq!(ex & WS_EX_LAYERED.0, 0, "Notification window must NOT set WS_EX_LAYERED");
+            assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "Notification window must NOT set WS_EX_APPWINDOW");
             assert_ne!(ex & WS_EX_TOPMOST.0, 0);
             assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
             assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
