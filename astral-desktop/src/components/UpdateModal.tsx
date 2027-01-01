@@ -110,7 +110,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
   };
 
   const progress     = updaterState?.progressPercent || 0;
-  const currentVer   = updaterState?.currentVersion || '2.0.8';
+  const currentVer   = updaterState?.currentVersion || '2.0.9';
   const targetVer    = info?.version || '';
   const isDownloaded = updaterState?.status === 'downloaded';
   const isInstalling = installing || updaterState?.status === 'installing';

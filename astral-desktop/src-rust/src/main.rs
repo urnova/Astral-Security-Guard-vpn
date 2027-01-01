@@ -763,6 +763,7 @@ fn main() {
                 AppEvent::Quit => {
                     let _ = vault::lock_vault();
                     let _ = vpn::disconnect();
+                    gaming::stop_presentmon();
                     let _ = gaming::restore_system_state();
                     *control_flow = ControlFlow::Exit;
                 }

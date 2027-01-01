@@ -86,11 +86,23 @@ const IGNORED_FPS_PROCESSES: &[&str] = &[
     "steam.exe",
     "chrome.exe",
     "msedge.exe",
+    "msedgewebview2.exe",
+    "webview2.exe",
     "firefox.exe",
     "brave.exe",
     "opera.exe",
     "opera_gx.exe",
+    "vivaldi.exe",
     "discord.exe",
+    "discord_clips.exe",
+    "nvidia overlay.exe",
+    "nvcontainer.exe",
+    "rtss.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "obs64.exe",
+    "code.exe",
+    "antigravity ide.exe",
 ];
 
 #[derive(Debug, Clone)]
@@ -178,7 +190,7 @@ impl PresentMonState {
     }
 
     fn process_csv_line_with_fg(&mut self, line: &str, now: Instant, fg_pid: Option<u32>) -> bool {
-        let trimmed = line.trim();
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             return false;
         }
@@ -188,7 +200,10 @@ impl PresentMonState {
         }
 
         if !self.header_parsed {
-            let lower: Vec<String> = cols.iter().map(|c| c.trim().to_lowercase()).collect();
+            let lower: Vec<String> = cols
+                .iter()
+                .map(|c| c.trim().trim_matches('"').to_lowercase())
+                .collect();
             let app_idx = lower.iter().position(|c| c == "application");
             let pid_idx = lower.iter().position(|c| c == "processid" || c == "pid");
             let interval_idx = lower
@@ -213,22 +228,22 @@ impl PresentMonState {
         if cols.len() <= val_idx {
             return false;
         }
-        let Ok(ms) = cols[val_idx].trim().parse::<f64>() else {
+        let Ok(ms) = cols[val_idx].trim().trim_matches('"').parse::<f64>() else {
             return false;
         };
-        if !(0.5..1000.0).contains(&ms) {
+        if !(0.1..=5000.0).contains(&ms) {
             return false;
         }
 
         let raw_proc = self
             .app_col_idx
             .and_then(|i| cols.get(i))
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().trim_matches('"').to_string())
             .unwrap_or_default();
         let row_pid = self
             .pid_col_idx
             .and_then(|i| cols.get(i))
-            .and_then(|s| s.trim().parse::<u32>().ok())
+            .and_then(|s| s.trim().trim_matches('"').parse::<u32>().ok())
             .unwrap_or(0);
         let proc_lc = raw_proc.to_lowercase();
         if !raw_proc.is_empty() && IGNORED_FPS_PROCESSES.contains(&proc_lc.as_str()) {
@@ -309,7 +324,7 @@ impl PresentMonState {
         } else {
             ms
         };
-        let fps = (1000.0 / avg_ms).round().clamp(1.0, 999.0) as u32;
+        let fps = (1000.0 / avg_ms).round().clamp(1.0, 9999.0) as u32;
         self.frametime_ms = Some((avg_ms * 100.0).round() / 100.0);
         self.fps = Some(fps);
         self.status = "Capture en cours".into();
@@ -323,7 +338,7 @@ impl PresentMonState {
             let p99_idx = ((sorted.len() as f64) * 0.99).floor() as usize;
             let p99_ms = sorted[p99_idx.min(sorted.len() - 1)];
             if p99_ms > 0.1 {
-                self.one_percent_low = Some((1000.0 / p99_ms).round().clamp(1.0, 999.0) as u32);
+                self.one_percent_low = Some((1000.0 / p99_ms).round().clamp(1.0, 9999.0) as u32);
             }
         }
         true
@@ -592,6 +607,28 @@ fn presentmon_session_name() -> String {
     format!("VanguardFPS_{}", std::process::id())
 }
 
+fn presentmon_diag_path() -> PathBuf {
+    win_util::app_data_dir().join("presentmon-diag.log")
+}
+
+fn reset_presentmon_diag(header_line: &str) {
+    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let _ = fs::write(presentmon_diag_path(), format!("[{ts}] {header_line}\n"));
+}
+
+fn append_presentmon_diag(line: &str) {
+    use std::io::Write;
+    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(presentmon_diag_path())
+    {
+        let _ = writeln!(f, "[{ts}] {line}");
+        let _ = f.flush();
+    }
+}
+
 pub fn stop_presentmon() {
     if let Some(mut child) = presentmon_cell().lock().ok().and_then(|mut g| g.take()) {
         let _ = child.kill();
@@ -623,11 +660,19 @@ pub fn stop_presentmon() {
 }
 
 pub fn is_presentmon_running() -> bool {
-    presentmon_cell()
-        .lock()
-        .ok()
-        .map(|g| g.is_some())
-        .unwrap_or(false)
+    let Ok(mut g) = presentmon_cell().lock() else {
+        return false;
+    };
+    if let Some(ref mut child) = *g {
+        match child.try_wait() {
+            Ok(None) => return true,
+            _ => {
+                *g = None;
+                return false;
+            }
+        }
+    }
+    false
 }
 
 pub fn start_presentmon_global_if_idle() {
@@ -640,6 +685,7 @@ pub fn start_presentmon_for_pid(pid: u32) {
     stop_presentmon();
     let exe = win_util::bin_dir().join("PresentMon-x64.exe");
     if !exe.exists() {
+        append_presentmon_diag(&format!("missing bin={}", exe.to_string_lossy()));
         if let Ok(mut st) = presentmon_state().lock() {
             st.status = "Indisponible".into();
             st.status_message = "PresentMon non installé".into();
@@ -648,7 +694,8 @@ pub fn start_presentmon_for_pid(pid: u32) {
         return;
     }
 
-    // Toujours capturer en mode global sur une session ETW unique par PID (zéro collision ni session orpheline).
+    // Capture globale sur session ETW unique par PID avec contournement Intel PresentMon #748 (Windows 11 25H2/26H2) :
+    // --no_track_display --no_track_gpu --no_track_input (les 3 ensemble, sinon CommandLine.cpp réactive mTrackDisplay).
     let sess_name = presentmon_session_name();
     let mut cmd = win_util::cmd_hidden(&exe.to_string_lossy());
     for excl in [
@@ -656,10 +703,14 @@ pub fn start_presentmon_for_pid(pid: u32) {
         "explorer.exe", "SearchHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
         "ApplicationFrameHost.exe", "TextInputHost.exe", "EpicGamesLauncher.exe",
         "EpicWebHelper.exe", "steamwebhelper.exe", "chrome.exe", "msedge.exe",
-        "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe", "Discord.exe",
+        "msedgewebview2.exe", "webview2.exe", "firefox.exe", "brave.exe",
+        "opera.exe", "opera_gx.exe", "vivaldi.exe", "Discord.exe", "discord_clips.exe",
+        "NVIDIA Overlay.exe", "nvcontainer.exe", "RTSS.exe",
+        "wallpaper32.exe", "wallpaper64.exe", "obs64.exe", "Code.exe",
     ] {
         cmd.args(["--exclude", excl]);
     }
+    let flags_summary = "--v1_metrics --no_track_display --no_track_gpu --no_track_input";
     cmd.args([
         "--session_name",
         &sess_name,
@@ -667,9 +718,20 @@ pub fn start_presentmon_for_pid(pid: u32) {
         "--stop_existing_session",
         "--no_console_stats",
         "--v1_metrics",
+        "--no_track_display",
+        "--no_track_gpu",
+        "--no_track_input",
     ])
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
+
+    reset_presentmon_diag(&format!(
+        "start bin={} admin={} session={} target_pid={} flags={flags_summary}",
+        exe.to_string_lossy(),
+        win_util::is_admin(),
+        sess_name,
+        pid
+    ));
 
     if let Ok(mut st) = presentmon_state().lock() {
         st.game_pid = if pid > 0 { Some(pid) } else { None };
@@ -688,10 +750,11 @@ pub fn start_presentmon_for_pid(pid: u32) {
             if let Some(stderr) = ch.stderr.take() {
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader};
-                    let mut diag_lines = Vec::new();
+                    let mut logged = 0usize;
                     for line in BufReader::new(stderr).lines().flatten() {
-                        if diag_lines.len() < 10 {
-                            diag_lines.push(line.clone());
+                        if logged < 20 {
+                            append_presentmon_diag(&format!("stderr: {}", line.trim()));
+                            logged += 1;
                         }
                         let lc = line.to_lowercase();
                         if lc.contains("access denied")
@@ -714,21 +777,45 @@ pub fn start_presentmon_for_pid(pid: u32) {
                             LAST_FPS.store(0, Ordering::Relaxed);
                         }
                     }
-                    if !diag_lines.is_empty() {
-                        let log_path = win_util::app_data_dir().join("presentmon-diag.log");
-                        let _ = fs::write(log_path, diag_lines.join("\n"));
-                    }
                 });
             }
             if let Some(stdout) = ch.stdout.take() {
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader};
                     let reader = BufReader::new(stdout);
+                    let mut header_logged = false;
+                    let mut first_sample_logged = false;
                     for line in reader.lines().flatten() {
-                        if let Ok(mut st) = presentmon_state().lock() {
-                            st.process_csv_line(&line, Instant::now());
+                        let (parsed_header, accepted_info) = if let Ok(mut st) = presentmon_state().lock() {
+                            let was_parsed = st.header_parsed;
+                            let accepted = st.process_csv_line(&line, Instant::now());
+                            let newly_parsed = !was_parsed && st.header_parsed;
+                            let info = if accepted && !first_sample_logged {
+                                Some((
+                                    st.game_process_name.clone().unwrap_or_else(|| "?".into()),
+                                    st.locked_pid.unwrap_or(0),
+                                    st.fps.unwrap_or(0),
+                                    st.frametime_ms.unwrap_or(0.0),
+                                ))
+                            } else {
+                                None
+                            };
+                            (newly_parsed, info)
+                        } else {
+                            (false, None)
+                        };
+                        if parsed_header && !header_logged {
+                            header_logged = true;
+                            append_presentmon_diag(&format!("header: {}", line.trim()));
+                        }
+                        if let Some((proc_name, row_pid, fps, ms)) = accepted_info {
+                            first_sample_logged = true;
+                            append_presentmon_diag(&format!(
+                                "first_sample proc={proc_name} pid={row_pid} fps={fps} ms={ms:.2}"
+                            ));
                         }
                     }
+                    append_presentmon_diag("stdout_eof");
                 });
             }
             if let Ok(mut g) = presentmon_cell().lock() {
@@ -736,6 +823,7 @@ pub fn start_presentmon_for_pid(pid: u32) {
             }
         }
         Err(e) => {
+            append_presentmon_diag(&format!("spawn_error: {e}"));
             if let Ok(mut st) = presentmon_state().lock() {
                 st.status = "Capture refusée".into();
                 st.status_message = format!("Impossible de lancer PresentMon : {e}");
@@ -1748,5 +1836,23 @@ mod tests {
         }
         assert_eq!(st.fps, Some(120));
         assert_eq!(st.locked_pid, Some(4242));
+    }
+
+    #[test]
+    fn presentmon_v261_no_track_header_bom_quotes_high_fps_and_exclusions() {
+        let now = Instant::now();
+        let mut st = PresentMonState::default();
+        // En-tête PresentMon 2.6.1 avec --v1_metrics --no_track_display --no_track_gpu --no_track_input (sans AllowsTearing/PresentMode/msUntilDisplayed)
+        let hdr = "\u{feff}\"Application\",\"ProcessID\",\"SwapChainAddress\",\"Runtime\",\"SyncInterval\",\"PresentFlags\",\"Dropped\",\"TimeInSeconds\",\"msInPresentAPI\",\"MsBetweenPresents\"";
+        assert!(!st.process_csv_line_with_fg(hdr, now, Some(7777)));
+        assert!(st.header_parsed);
+        assert!(!st.process_csv_line_with_fg("msedgewebview2.exe,111,0,DXGI,0,0,0,1.0,0.1,16.6", now, Some(7777)));
+        assert!(!st.process_csv_line_with_fg("wallpaper64.exe,222,0,DXGI,0,0,0,1.0,0.1,16.6", now, Some(7777)));
+        assert!(!st.process_csv_line_with_fg("discord_clips.exe,333,0,DXGI,0,0,0,1.0,0.1,16.6", now, Some(7777)));
+        assert_eq!(st.fps, None);
+        // Menu haut FPS (>2000 FPS, 0.25 ms)
+        assert!(st.process_csv_line_with_fg("\"HTGame.exe\",\"7777\",0,DXGI,0,0,0,1.0,0.05,0.25", now, Some(7777)));
+        assert_eq!(st.fps, Some(4000));
+        assert_eq!(st.game_process_name.as_deref(), Some("HTGame.exe"));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "vanguard-core"
-version = "2.0.8"
+version = "2.0.9"
 edition = "2024"
 description = "Vanguard Core — Application PC Windows de sécurité, maintenance, gaming, VPN et coffre-fort local"
 repository = "https://github.com/urnova/Astral-Security-Guard-vpn"

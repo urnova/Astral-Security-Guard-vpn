@@ -154,11 +154,26 @@ pub fn ensure_perf_log_users_group() {
 try {
   $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-559')
   $grp = $sid.Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
-  $user = $env:USERNAME
-  if ($grp -and $user) {
+  $who = (whoami).Trim()
+  $short = if ($who -match '\\') { $who.Split('\')[-1] } else { $env:USERNAME }
+  if ($grp -and ($who -or $short)) {
     $members = (Get-LocalGroupMember -Group $grp -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ' '
-    if ($members -notmatch [regex]::Escape($user)) {
-      Add-LocalGroupMember -Group $grp -Member $user -ErrorAction SilentlyContinue
+    if ($members -notmatch [regex]::Escape($short)) {
+      $added = $false
+      try {
+        Add-LocalGroupMember -Group $grp -Member $who -ErrorAction Stop
+        $added = $true
+      } catch {}
+      if (-not $added -and $short) {
+        try {
+          Add-LocalGroupMember -Group $grp -Member $short -ErrorAction Stop
+          $added = $true
+        } catch {}
+      }
+      if (-not $added) {
+        $target = if ($who) { $who } else { $short }
+        & net localgroup "$grp" "$target" /add 2>$null | Out-Null
+      }
     }
   }
 } catch {}

@@ -20,7 +20,6 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
 use wry::{WebContext, WebViewBuilder};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 const APP_NAME: &str = "Vanguard Core";
 const APP_ID: &str = "Vanguard-Core";
@@ -241,10 +240,34 @@ foreach ($d in $dirs) {{
         .output();
 }
 
+fn write_binary_replacing(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let old_path = dest.with_extension("exe.old");
+    if old_path.exists() {
+        let _ = fs::remove_file(&old_path);
+    }
+    for attempt in 0..2 {
+        if fs::write(dest, bytes).is_ok() {
+            return Ok(());
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    // Sous Windows, renommer un binaire verrouillé est autorisé même s'il est en cours d'exécution.
+    if dest.exists() {
+        let _ = fs::rename(dest, &old_path);
+    }
+    fs::write(dest, bytes).map_err(|e| format!("Écriture {} impossible : {e}", dest.display()))
+}
+
 fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -> Result<PathBuf, String> {
     progress(12, "Arrêt des instances en cours…");
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", APP_BIN])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "PresentMon-x64.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     let (legacy_run, legacy_admin) = detect_and_clean_legacy_run_and_admin();
@@ -259,12 +282,12 @@ fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -
     progress(38, "Extraction de Vanguard Core (Rust natif)…");
     let app_exe = dir.join(APP_BIN);
     let uninst_exe = dir.join(UNINSTALL_BIN);
-    fs::write(&app_exe, APP_BYTES).map_err(|e| format!("Écriture {APP_BIN} impossible : {e}"))?;
-    fs::write(&uninst_exe, UNINSTALL_BYTES).map_err(|e| format!("Écriture {UNINSTALL_BIN} impossible : {e}"))?;
+    write_binary_replacing(&app_exe, APP_BYTES)?;
+    write_binary_replacing(&uninst_exe, UNINSTALL_BYTES)?;
 
     progress(64, "Installation des composants auxiliaires…");
-    let _ = fs::write(bin_sub.join("astral-helper.exe"), HELPER_BYTES);
-    let _ = fs::write(bin_sub.join("PresentMon-x64.exe"), PRESENTMON_BYTES);
+    let _ = write_binary_replacing(&bin_sub.join("astral-helper.exe"), HELPER_BYTES);
+    write_binary_replacing(&bin_sub.join("PresentMon-x64.exe"), PRESENTMON_BYTES)?;
 
     progress(82, "Migration des privilèges & registre Windows…");
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);

@@ -454,6 +454,7 @@ export default function SettingsTab({
         setEmployeeSession(res.session);
         setBetaChannel(true);
         setBetaAuthOpen(false);
+        setEmpIdInput('');
         setEmpCodeInput('');
         showToast(`Canal Bêta débloqué (${res.session.displayName} · ${res.session.grade})`);
         handleCheckUpdate();
@@ -1369,7 +1370,7 @@ export default function SettingsTab({
                         </span>
                         <button
                           type="button"
-                          onClick={() => api?.openExternal?.('https://www.astraltechnologie.fr')}
+                          onClick={() => api?.openExternal?.('https://www.astraltechnologie.fr/mon-espace')}
                           style={{
                             background: 'none',
                             border: 'none',
@@ -1414,10 +1415,15 @@ export default function SettingsTab({
                           <input
                             type="text"
                             value={empIdInput}
-                            onChange={(e) => setEmpIdInput((prev) => formatEmployeeIdInput(e.target.value, prev))}
+                            onChange={(e) => {
+                              const rawVal = e.target.value;
+                              setEmpIdInput((prev) => formatEmployeeIdInput(rawVal, prev));
+                            }}
                             placeholder="AAAA-0000"
                             maxLength={9}
                             autoComplete="off"
+                            spellCheck={false}
+                            autoCapitalize="characters"
                             disabled={empVerifying}
                             style={{
                               width: '100%',

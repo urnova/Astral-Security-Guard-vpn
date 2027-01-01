@@ -669,7 +669,9 @@ pub fn dispatch(
                 p.get("employeeId").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("code").and_then(|v| v.as_str()).unwrap_or(""),
             );
-            emit("astral:employee-session-changed", astral_auth::get_status_json());
+            if res.get("success").and_then(|v| v.as_bool()) == Some(true) {
+                emit("astral:employee-session-changed", astral_auth::get_status_json());
+            }
             res
         }
         "astral:employee-verify-token" => astral_auth::verify_token(),
