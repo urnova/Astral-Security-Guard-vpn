@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
+import { ShieldAlert } from 'lucide-react';
 import VanguardLogo from './common/VanguardLogo';
 
 const api = (window as any).vanguard;
 
 interface Props {
-  gamingActive:    boolean;
-  currentGame:     string | null;
-  updaterState?:   any;
+  gamingActive:     boolean;
+  currentGame:      string | null;
+  updaterState?:    any;
   onRestoreUpdate?: () => void;
 }
 
@@ -22,6 +23,14 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
       if (s?.currentVersion) setAppVersion(s.currentVersion);
     }).catch(() => {});
   }, []);
+
+  const handleRequestAdmin = async () => {
+    try {
+      await api?.relaunchElevated?.();
+    } catch {
+      // handled silently if UAC cancelled
+    }
+  };
 
   return (
     <div
@@ -39,14 +48,10 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
       }}
     >
       {/* Brand & Logo */}
-      <div className="tb-brand" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-        <VanguardLogo size={25} glow={false} />
-        <span className="tb-name" style={{ fontWeight: 600, letterSpacing: '-0.01em', color: 'var(--text)', fontSize: 13 }}>
-          Vanguard Core
-        </span>
-        <span className="tb-ver" style={{ fontSize: 10, color: 'var(--dim)', background: 'rgba(255,255,255,0.05)', padding: '2px 6px', borderRadius: '4px', border: '1px solid var(--line)' }}>
-          v{appVersion || '2.0.0'}
-        </span>
+      <div className="tb-brand">
+        <VanguardLogo size={22} glow={false} />
+        <span className="tb-name">Vanguard Core</span>
+        <span className="tb-ver mono">v{appVersion || '2.0.1'}</span>
         {Boolean(appVersion && appVersion.includes('-')) && (
           <span
             style={{
@@ -57,7 +62,7 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
               background: 'rgba(var(--a1r), 0.12)',
               border: '1px solid rgba(var(--a1r), 0.35)',
               padding: '2px 7px',
-              borderRadius: '4px',
+              borderRadius: 999,
               textTransform: 'uppercase',
             }}
           >
@@ -68,8 +73,30 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
 
       <span className="tb-spacer" />
 
-      {/* Dynamic Status Chips — displayed only when a live state requires attention */}
-      <div className="tb-status-wrap" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+      {/* Dynamic Status Chips — displayed only when live state requires attention */}
+      <div className="tb-status-wrap">
+        {!isAdmin && (
+          <button
+            type="button"
+            className="chip"
+            onClick={handleRequestAdmin}
+            title="Activer les privilèges administrateur (relance avec UAC)"
+            data-no-drag="true"
+            style={{
+              WebkitAppRegion: 'no-drag',
+              cursor: 'pointer',
+              background: 'rgba(214, 173, 104, 0.08)',
+              border: '1px solid rgba(214, 173, 104, 0.28)',
+              color: 'var(--warn)',
+              borderRadius: 999,
+              padding: '3px 10px',
+              fontSize: 10.5,
+            } as any}
+          >
+            <ShieldAlert size={11} />
+            <span>Mode standard</span>
+          </button>
+        )}
         {updaterState && ['available', 'downloading', 'downloaded', 'installing'].includes(updaterState.status) && updaterState.updateInfo && (
           <button
             type="button"
@@ -77,7 +104,12 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
             onClick={() => onRestoreUpdate?.()}
             title="Afficher la fenêtre de mise à jour"
             data-no-drag="true"
-            style={{ WebkitAppRegion: 'no-drag', cursor: 'pointer', border: '1px solid rgba(var(--a1r), 0.35)' } as any}
+            style={{
+              WebkitAppRegion: 'no-drag',
+              cursor: 'pointer',
+              border: '1px solid rgba(var(--a1r), 0.35)',
+              borderRadius: 999,
+            } as any}
           >
             <span className="dot" />
             {updaterState.pausedForGame
@@ -90,47 +122,50 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
           </button>
         )}
         {gamingActive && (
-          <span className="chip warn" data-no-drag="true" style={{ WebkitAppRegion: 'no-drag' } as any}>
+          <span
+            className="chip warn"
+            data-no-drag="true"
+            style={{ WebkitAppRegion: 'no-drag', borderRadius: 999 } as any}
+          >
             <span className="dot" />
             {currentGame ? `Jeu : ${currentGame}` : 'Mode Gaming actif'}
           </span>
         )}
       </div>
 
-      {/* Window controls */}
-      <div className="win-controls" style={{ display: 'flex', alignItems: 'center', marginLeft: 8 }}>
+      {/* Crisp flush-right Window Controls (Strix / Windows 11 precision) */}
+      <div className="win-controls">
         <button
+          type="button"
           className="win-btn"
           onClick={() => api?.minimizeWindow?.()}
           title="Réduire"
           aria-label="Réduire"
-          style={{ WebkitAppRegion: 'no-drag' } as any}
         >
-          <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-            <line x1="4.5" y1="9" x2="13.5" y2="9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" shapeRendering="crispEdges">
+            <line x1="1" y1="6.5" x2="11" y2="6.5" stroke="currentColor" strokeWidth="1.2" />
           </svg>
         </button>
         <button
+          type="button"
           className="win-btn"
           onClick={() => api?.maximizeWindow?.()}
           title="Agrandir / Restaurer"
           aria-label="Agrandir / Restaurer"
-          style={{ WebkitAppRegion: 'no-drag' } as any}
         >
-          <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-            <rect x="4.5" y="4.5" width="9" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" shapeRendering="crispEdges">
+            <rect x="1.5" y="1.5" width="9" height="9" stroke="currentColor" strokeWidth="1.2" />
           </svg>
         </button>
         <button
+          type="button"
           className="win-btn close"
           onClick={() => api?.closeWindow?.()}
           title="Fermer"
           aria-label="Fermer"
-          style={{ WebkitAppRegion: 'no-drag' } as any}
         >
-          <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-            <line x1="5" y1="5" x2="13" y2="13" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-            <line x1="13" y1="5" x2="5" y2="13" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M1.75 1.75L10.25 10.25M10.25 1.75L1.75 10.25" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
           </svg>
         </button>
       </div>

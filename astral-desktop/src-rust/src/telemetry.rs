@@ -332,3 +332,134 @@ pub fn set_power_plan(guid: &str) -> Value {
         _ => json!({ "success": false, "error": "Échec d'activation du plan d'alimentation." }),
     }
 }
+
+pub fn check_gpu_driver_update(gpu_info: Option<&Value>) -> Value {
+    let hw = get_hardware_info();
+    let gpu_name = gpu_info
+        .and_then(|g| g.get("gpuName").or_else(|| g.get("name")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hw["gpuName"].as_str().unwrap_or(""));
+    let current = gpu_info
+        .and_then(|g| g.get("driverVersion").or_else(|| g.get("gpuDriver")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hw["gpuDriver"].as_str().unwrap_or(""));
+
+    let lower = gpu_name.to_lowercase();
+    let vendor = if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") || lower.contains("gtx") {
+        "nvidia"
+    } else if lower.contains("amd") || lower.contains("radeon") {
+        "amd"
+    } else if lower.contains("intel") {
+        "intel"
+    } else {
+        "unknown"
+    };
+
+    if vendor == "nvidia" {
+        let agent = win_util::http_agent(10);
+        let url = "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup&psid=127&pfid=995&osID=57&languageCode=1036&beta=0&isWHQL=1&dch=1&sort1=0&numberOfResults=1";
+        if let Ok(mut resp) = agent.get(url).header("User-Agent", "Vanguard-Core/2.0.1").call() {
+            if let Ok(data) = resp.body_mut().read_json::<Value>() {
+                if let Some(info) = data.get("IDS").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|x| x.get("downloadInfo")) {
+                    let latest = info["Version"].as_str().unwrap_or("").to_string();
+                    let dl = info["DownloadURL"].as_str().unwrap_or("").to_string();
+                    let rel = info["ReleaseDateTime"].as_str().unwrap_or("").to_string();
+                    let update_avail = !latest.is_empty() && !current.contains(&latest);
+                    return json!({
+                        "success": true,
+                        "vendor": vendor,
+                        "gpuName": gpu_name,
+                        "currentVersion": current,
+                        "latestVersion": latest,
+                        "releaseDate": rel,
+                        "downloadUrl": dl,
+                        "updateAvailable": update_avail
+                    });
+                }
+            }
+        }
+    }
+
+    let portal = match vendor {
+        "nvidia" => "https://www.nvidia.fr/drivers/",
+        "amd" => "https://www.amd.com/fr/support",
+        "intel" => "https://www.intel.fr/content/www/fr/fr/download-center/home.html",
+        _ => "",
+    };
+    json!({
+        "success": true,
+        "vendor": vendor,
+        "gpuName": gpu_name,
+        "currentVersion": current,
+        "updateAvailable": false,
+        "portalUrl": portal
+    })
+}
+
+pub fn download_gpu_driver<F: Fn(Value)>(download_url: &str, version: &str, emit_progress: F) -> Value {
+    if !(download_url.starts_with("https://") && (download_url.contains("nvidia.com") || download_url.contains("amd.com") || download_url.contains("intel.com"))) {
+        return json!({ "success": false, "error": "URL pilote GPU non autorisée (source officielle requise)." });
+    }
+    let dir = win_util::app_data_dir().join("drivers");
+    let _ = std::fs::create_dir_all(&dir);
+    let safe_ver: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+    let dest = dir.join(format!("gpu-driver-{safe_ver}.exe"));
+    let part = dir.join(format!("gpu-driver-{safe_ver}.exe.part"));
+    let agent = win_util::http_agent(60);
+    let Ok(mut resp) = agent.get(download_url).header("User-Agent", "Vanguard-Core/2.0.1").call() else {
+        return json!({ "success": false, "error": "Échec de téléchargement du pilote GPU." });
+    };
+    let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    use std::io::{Read, Write};
+    let mut reader = resp.body_mut().as_reader();
+    let Ok(mut f) = std::fs::File::create(&part) else {
+        return json!({ "success": false, "error": "Création fichier pilote impossible." });
+    };
+    let mut buf = [0u8; 32 * 1024];
+    let mut dl = 0u64;
+    let mut last = 0u8;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if f.write_all(&buf[..n]).is_err() {
+                    let _ = std::fs::remove_file(&part);
+                    return json!({ "success": false, "error": "Erreur d'écriture pilote." });
+                }
+                dl += n as u64;
+                if total > 0 {
+                    let pct = ((dl as f64 / total as f64) * 100.0).min(100.0) as u8;
+                    if pct >= last + 2 || pct == 100 {
+                        last = pct;
+                        emit_progress(json!({ "percent": pct, "version": version }));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return json!({ "success": false, "error": e.to_string() });
+            }
+        }
+    }
+    drop(f);
+    let _ = std::fs::remove_file(&dest);
+    if std::fs::rename(&part, &dest).is_err() {
+        return json!({ "success": false, "error": "Finalisation fichier pilote impossible." });
+    }
+    json!({ "success": true, "filePath": dest.to_string_lossy().to_string(), "sizeBytes": dl })
+}
+
+pub fn launch_gpu_driver_installer(file_path: &str) -> Value {
+    let dir = win_util::app_data_dir().join("drivers");
+    let target = std::path::Path::new(file_path);
+    if !target.is_file() || !target.to_string_lossy().to_lowercase().starts_with(&dir.to_string_lossy().to_lowercase()) {
+        return json!({ "success": false, "error": "Fichier installateur GPU invalide ou hors dossier drivers." });
+    }
+    match win_util::cmd_hidden(file_path).spawn() {
+        Ok(_) => json!({ "success": true }),
+        Err(e) => json!({ "success": false, "error": e.to_string() }),
+    }
+}
+

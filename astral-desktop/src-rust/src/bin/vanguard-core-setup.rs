@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-// Installateur auto-extractible officiel Astral Desktop (620×430, HKCU, zéro UAC, zéro flash CMD).
-// Inclut la migration transparente depuis l'ancienne version Electron (Vanguard Core.exe / NSIS)
-// en préservant intégralement %APPDATA%\vanguard-core\ et les coffres-forts utilisateur.
+// Installateur auto-extractible officiel Astral Desktop (HKCU, zéro UAC, zéro flash CMD).
+// Inclut la migration transparente complète depuis Electron (privilèges RUNASADMIN, autostart,
+// raccourcis, coffres-forts, profils et données %APPDATA%\vanguard-core\) et une micro-fenêtre
+// futuriste de progression lors des mises à jour automatiques (/S).
 
 use serde_json::{Value, json};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -15,10 +16,12 @@ use tao::window::WindowBuilder;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use winreg::RegKey;
-use winreg::enums::HKEY_CURRENT_USER;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
 use wry::{WebContext, WebViewBuilder};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
 const APP_NAME: &str = "Vanguard Core";
 const APP_ID: &str = "Vanguard-Core";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -37,6 +40,7 @@ enum SetupEvent {
     Progress(u8, String),
     Done(bool, String),
     Error(String),
+    AutoFinish(Option<PathBuf>),
 }
 
 fn install_dir() -> PathBuf {
@@ -44,16 +48,74 @@ fn install_dir() -> PathBuf {
     base.join(APP_ID)
 }
 
+fn read_profile_bool(key: &str) -> bool {
+    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return false;
+    };
+    let p = appdata.join("vanguard-core").join("profile.json");
+    let Ok(raw) = fs::read_to_string(p) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return false };
+    v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
+}
+
+fn detect_and_clean_legacy_run_and_admin() -> (bool, bool) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut had_legacy_run = false;
+    let mut had_runasadmin = false;
+
+    if let Ok(run) = hkcu.open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_ALL_ACCESS,
+    ) {
+        for legacy in [
+            "com.astral.vanguard",
+            "com.astral.vanguardcore",
+            "electron.app.Astral Vanguard",
+        ] {
+            if run.get_value::<String, _>(legacy).is_ok() {
+                had_legacy_run = true;
+                let _ = run.delete_value(legacy);
+            }
+        }
+        if run.get_value::<String, _>("VanguardCore").is_ok() {
+            had_legacy_run = true;
+        }
+    }
+
+    if let Ok(layers) = hkcu.open_subkey_with_flags(
+        r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
+        KEY_ALL_ACCESS,
+    ) {
+        let matched: Vec<String> = layers
+            .enum_values()
+            .flatten()
+            .filter_map(|(name, val)| {
+                let nl = name.to_lowercase();
+                let vs = val.to_string().to_uppercase();
+                if (nl.contains("vanguard core.exe") || nl.contains("vanguard-core.exe"))
+                    && vs.contains("RUNASADMIN")
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !matched.is_empty() {
+            had_runasadmin = true;
+        }
+    }
+
+    (had_legacy_run, had_runasadmin)
+}
+
 fn cleanup_legacy_electron_install() {
-    // 1. Arrêter l'ancien exécutable Electron si présent
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", "Vanguard Core.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    std::thread::sleep(std::time::Duration::from_millis(350));
+    std::thread::sleep(std::time::Duration::from_millis(300));
 
-    // 2. Nettoyer l'ancien dossier d'installation Electron NSIS (%LOCALAPPDATA%\Programs\Vanguard Core)
-    //    afin d'éviter que le splash v1.0.13 ne relance l'ancien Electron après retour de /S.
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         let old_dir = local.join("Programs").join("Vanguard Core");
         if old_dir.exists() {
@@ -64,18 +126,16 @@ fn cleanup_legacy_electron_install() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
-        // Nettoyer aussi les anciens installateurs Electron en attente
         let old_pending = local.join("vanguard-core-updater").join("pending");
         if old_pending.exists() {
             let _ = fs::remove_dir_all(&old_pending);
         }
     }
 
-    // 3. Nettoyer l'ancienne entrée NSIS Uninstall HKCU pointant vers Programs\Vanguard Core
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(uninst) = hkcu.open_subkey_with_flags(
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-        winreg::enums::KEY_ALL_ACCESS,
+        KEY_ALL_ACCESS,
     ) {
         let to_remove: Vec<String> = uninst
             .enum_keys()
@@ -148,28 +208,31 @@ foreach ($d in $dirs) {{
 }
 
 fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -> Result<PathBuf, String> {
-    progress(10, "Arrêt des instances en cours…");
+    progress(12, "Arrêt des instances en cours…");
     let _ = Command::new("taskkill")
         .args(["/F", "/IM", APP_BIN])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+    let (legacy_run, legacy_admin) = detect_and_clean_legacy_run_and_admin();
+    let profile_autostart = read_profile_bool("openAtLogin");
+    let profile_admin = read_profile_bool("preferAdmin");
     cleanup_legacy_electron_install();
 
     let dir = install_dir();
     let bin_sub = dir.join("bin");
     fs::create_dir_all(&bin_sub).map_err(|e| format!("Création dossier impossible : {e}"))?;
 
-    progress(35, "Extraction de Vanguard Core (Rust natif)…");
+    progress(38, "Extraction de Vanguard Core (Rust natif)…");
     let app_exe = dir.join(APP_BIN);
     let uninst_exe = dir.join(UNINSTALL_BIN);
     fs::write(&app_exe, APP_BYTES).map_err(|e| format!("Écriture {APP_BIN} impossible : {e}"))?;
     fs::write(&uninst_exe, UNINSTALL_BYTES).map_err(|e| format!("Écriture {UNINSTALL_BIN} impossible : {e}"))?;
 
-    progress(60, "Installation des composants auxiliaires…");
+    progress(64, "Installation des composants auxiliaires…");
     let _ = fs::write(bin_sub.join("astral-helper.exe"), HELPER_BYTES);
     let _ = fs::write(bin_sub.join("PresentMon-x64.exe"), PRESENTMON_BYTES);
 
-    progress(80, "Enregistrement Windows (HKCU, zéro UAC)…");
+    progress(82, "Migration des privilèges & registre Windows…");
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok((key, _)) = hkcu.create_subkey(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}")) {
         let _ = key.set_value("DisplayName", &APP_NAME);
@@ -192,13 +255,19 @@ fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -
         }
     }
 
-    if startup {
+    if startup || profile_autostart || legacy_run {
         if let Ok((run, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
             let _ = run.set_value("VanguardCore", &format!("\"{}\" --hidden", app_exe.to_string_lossy()));
         }
     }
 
-    progress(92, "Création et réparation des raccourcis…");
+    if profile_admin || legacy_admin {
+        if let Ok((layers, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers") {
+            let _ = layers.set_value(app_exe.to_string_lossy().to_string(), &"~ RUNASADMIN");
+        }
+    }
+
+    progress(93, "Réparation des raccourcis…");
     if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
         let start_lnk = appdata
             .join(r"Microsoft\Windows\Start Menu\Programs")
@@ -213,23 +282,147 @@ fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -
     }
     heal_existing_shortcuts(&app_exe, &dir);
 
-    progress(100, "Installation terminée.");
+    progress(100, "Mise à jour terminée.");
     Ok(app_exe)
 }
 
+/// Délègue le lancement au Shell Windows (`explorer.exe`) afin de ne jamais bloquer l'installeur
+/// et de laisser Windows respecter proprement `~ RUNASADMIN` dans AppCompatFlags\Layers.
+/// Fallback sur `ShellExecuteW` (appelé depuis le thread principal STA).
 fn launch_app(exe: &Path) {
-    let _ = Command::new(exe)
-        .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    if Command::new("explorer.exe")
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return;
+    }
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    unsafe {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows_core::{HSTRING, w};
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(exe.as_os_str()),
+            None,
+            &HSTRING::from(dir.as_os_str()),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[allow(unreachable_code)]
+fn run_update_mini_window() -> bool {
+    let event_loop = EventLoopBuilder::<SetupEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let Ok(window) = WindowBuilder::new()
+        .with_title("Mise à jour de Vanguard Core")
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_always_on_top(true)
+        .with_inner_size(LogicalSize::new(420.0, 152.0))
+        .build(&event_loop)
+    else {
+        return false;
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    let mut web_context =
+        WebContext::new(Some(std::env::temp_dir().join(format!("{APP_ID}-Updater-WebView2"))));
+    let ipc_proxy = proxy.clone();
+    let Ok(webview) = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_html(INSTALLER_HTML)
+        .with_background_color((11, 14, 20, 255))
+        .with_ipc_handler(move |req| {
+            let _ = ipc_proxy.send_event(SetupEvent::Ipc(req.body().to_string()));
+        })
+        .build(&window)
+    else {
+        return false;
+    };
+
+    let started = std::rc::Rc::new(std::cell::Cell::new(false));
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(ev) => match ev {
+                SetupEvent::Ipc(raw) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if val.get("type").and_then(|v| v.as_str()) == Some("ready") && !started.get() {
+                            started.set(true);
+                            let _ = webview.evaluate_script(&format!(
+                                "window.__setUpdateMode && window.__setUpdateMode({:?});",
+                                APP_VERSION
+                            ));
+                            let p = proxy.clone();
+                            std::thread::spawn(move || {
+                                let installed = perform_install(true, false, |pct, msg| {
+                                    let _ = p.send_event(SetupEvent::Progress(pct, msg.to_string()));
+                                })
+                                .ok();
+                                std::thread::sleep(std::time::Duration::from_millis(260));
+                                let _ = p.send_event(SetupEvent::AutoFinish(installed));
+                            });
+                        }
+                    }
+                }
+                SetupEvent::Progress(pct, msg) => {
+                    let msg_js = serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".into());
+                    let _ = webview.evaluate_script(&format!("window.__setProgress({pct}, {msg_js});"));
+                }
+                SetupEvent::AutoFinish(maybe_exe) => {
+                    window.set_visible(false);
+                    if let Some(exe) = maybe_exe {
+                        launch_app(&exe);
+                    }
+                    std::process::exit(0);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    });
+    true
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let silent = args.iter().any(|a| a == "--silent" || a == "/S");
+    let no_ui = args.iter().any(|a| a == "--no-ui");
     if silent {
-        if let Ok(exe) = perform_install(true, false, |_, _| {}) {
-            launch_app(&exe);
+        if no_ui {
+            if let Ok(exe) = perform_install(true, false, |_, _| {}) {
+                launch_app(&exe);
+            }
+            return;
+        }
+        if !run_update_mini_window() {
+            if let Ok(exe) = perform_install(true, false, |_, _| {}) {
+                launch_app(&exe);
+            }
         }
         return;
     }
@@ -241,7 +434,7 @@ fn main() {
         .with_title(format!("Installer {APP_NAME}"))
         .with_decorations(false)
         .with_resizable(false)
-        .with_inner_size(LogicalSize::new(620.0, 430.0))
+        .with_inner_size(LogicalSize::new(620.0, 440.0))
         .build(&event_loop)
         .expect("Failed to create setup window");
 
@@ -264,7 +457,7 @@ fn main() {
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_html(INSTALLER_HTML)
-        .with_background_color((17, 18, 21, 255))
+        .with_background_color((11, 14, 20, 255))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(SetupEvent::Ipc(req.body().to_string()));
         })
@@ -301,11 +494,13 @@ fn main() {
                                 "appName": APP_NAME,
                                 "version": APP_VERSION,
                                 "path": install_dir().to_string_lossy().to_string(),
-                                "protocol": "vanguard"
+                                "protocol": "vanguard",
+                                "startup": read_profile_bool("openAtLogin")
                             });
                             let _ = webview.evaluate_script(&format!("window.__setMeta({meta});"));
                         }
                         Some("drag") => { let _ = window.drag_window(); }
+                        Some("minimize") => { window.set_minimized(true); }
                         Some("close") => *control_flow = ControlFlow::Exit,
                         Some("launch") => {
                             let exe = installed_exe
@@ -326,7 +521,7 @@ fn main() {
                                     Ok(_exe) => {
                                         let _ = p.send_event(SetupEvent::Done(
                                             false,
-                                            "Raccourcis mis à jour pour éviter tout doublon dans la barre des tâches.".into(),
+                                            "Raccourcis, privilèges et préférences migrés sans doublon.".into(),
                                         ));
                                     }
                                     Err(e) => {
@@ -337,6 +532,9 @@ fn main() {
                         }
                         _ => {}
                     }
+                }
+                SetupEvent::AutoFinish(_) => {
+                    *control_flow = ControlFlow::Exit;
                 }
             },
             _ => {}

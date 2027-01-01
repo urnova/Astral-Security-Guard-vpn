@@ -109,7 +109,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
   };
 
   const progress     = updaterState?.progressPercent || 0;
-  const currentVer   = updaterState?.currentVersion || '2.0.0';
+  const currentVer   = updaterState?.currentVersion || '2.0.1';
   const targetVer    = info?.version || '';
   const isDownloaded = updaterState?.status === 'downloaded';
   const isInstalling = installing || updaterState?.status === 'installing';
@@ -121,22 +121,25 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
         position: 'fixed',
         inset: 0,
         zIndex: 10000,
-        background: 'rgba(0, 0, 0, 0.65)',
+        background: 'rgba(6, 9, 14, 0.72)',
+        backdropFilter: 'blur(12px)',
+        WebkitBackdropFilter: 'blur(12px)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         padding: 20,
-        animation: 'fadeIn .2s var(--ease) both',
+        animation: 'fadeIn .18s cubic-bezier(0.22, 1, 0.36, 1) both',
       }}
     >
       <div
         style={{
           width: '100%',
-          maxWidth: 480,
-          background: 'var(--surface)',
-          border: '1px solid var(--line)',
-          borderRadius: 'var(--r-md)',
-          boxShadow: 'var(--shadow-lg)',
+          maxWidth: 496,
+          background:
+            'radial-gradient(420px 180px at 85% -15%, rgba(122,167,247,0.16), transparent 65%), #0e121a',
+          border: '1px solid rgba(122, 167, 247, 0.22)',
+          borderRadius: 18,
+          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255,255,255,0.03) inset',
           overflow: 'hidden',
           fontFamily: 'Inter, -apple-system, sans-serif',
           color: 'var(--text)',
@@ -149,56 +152,88 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '16px 20px',
-            borderBottom: '1px solid var(--line)',
-            background: 'var(--bg)',
+            borderBottom: '1px solid rgba(255,255,255,0.07)',
+            background: 'rgba(8, 11, 17, 0.55)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <div
               style={{
-                width: 36,
-                height: 36,
-                borderRadius: 'var(--r-sm)',
-                background: 'rgba(var(--a1r), 0.10)',
-                border: '1px solid rgba(var(--a1r), 0.25)',
+                width: 38,
+                height: 38,
+                borderRadius: 12,
+                background: 'linear-gradient(145deg, rgba(122,167,247,0.18), rgba(14,18,26,0.9))',
+                border: '1px solid rgba(122, 167, 247, 0.32)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                boxShadow: '0 0 20px rgba(122,167,247,0.15)',
               }}
             >
-              <RefreshCw size={16} style={{ color: 'var(--a1)' }} className={isInstalling ? 'animate-spin' : ''} />
+              <RefreshCw size={16} style={{ color: '#8ab4ff' }} className={isInstalling ? 'animate-spin' : ''} />
             </div>
             <div>
-              <h2 style={{ fontSize: 14, fontWeight: 600 }}>
-                {isInstalling ? 'Mise à jour en cours d\'application' : 'Mise à jour logicielle'}
+              <h2 style={{ fontSize: 14.5, fontWeight: 700, letterSpacing: '-0.01em' }}>
+                {isInstalling ? 'Application de la mise à jour' : 'Mise à jour Vanguard Core'}
               </h2>
-              <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
-                <span className="mono">v{currentVer}</span>
-                {' → '}
-                <span className="mono" style={{ color: 'var(--a1)', fontWeight: 600 }}>v{targetVer}</span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 3 }}>
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--muted)' }}>v{currentVer}</span>
+                <span style={{ fontSize: 10, color: 'var(--dim)' }}>→</span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 10.5,
+                    color: '#8ab4ff',
+                    fontWeight: 700,
+                    background: 'rgba(122,167,247,0.12)',
+                    border: '1px solid rgba(122,167,247,0.28)',
+                    padding: '1px 7px',
+                    borderRadius: 999,
+                  }}
+                >
+                  v{targetVer}
+                </span>
               </div>
             </div>
           </div>
 
           {!isInstalling && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <button
                 type="button"
                 onClick={handleMinimize}
-                style={{ color: 'var(--muted)', padding: '4px 7px', borderRadius: 'var(--r-xs)', display: 'flex', alignItems: 'center', gap: 4, fontSize: 11 }}
-                title="Réduire en arrière-plan (barre des tâches)"
+                style={{
+                  color: 'var(--muted)',
+                  padding: '5px 10px',
+                  borderRadius: 999,
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  background: 'rgba(255,255,255,0.03)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  fontSize: 11,
+                }}
+                title="Réduire en arrière-plan"
                 aria-label="Réduire en arrière-plan"
               >
-                <Minus size={14} />
+                <Minus size={12} />
                 <span>Réduire</span>
               </button>
               <button
                 type="button"
                 onClick={onClose}
-                style={{ color: 'var(--muted)', padding: 4, borderRadius: 'var(--r-xs)' }}
+                style={{
+                  color: 'var(--muted)',
+                  width: 28,
+                  height: 28,
+                  borderRadius: 999,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
                 aria-label="Fermer"
               >
-                <X size={16} />
+                <X size={15} />
               </button>
             </div>
           )}
@@ -418,17 +453,19 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
               {/* Progress bar if downloading */}
               {downloading && (
                 <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 7 }}>
                     <span style={{ color: 'var(--muted)' }}>Téléchargement du paquet signé…</span>
-                    <span className="mono" style={{ color: 'var(--text)', fontWeight: 600 }}>{Math.round(progress)}%</span>
+                    <span className="mono" style={{ color: '#8ab4ff', fontWeight: 700 }}>{Math.round(progress)}%</span>
                   </div>
-                  <div style={{ height: 4, background: 'var(--bg)', borderRadius: 2, overflow: 'hidden' }}>
+                  <div style={{ height: 6, background: 'rgba(255,255,255,0.07)', borderRadius: 999, overflow: 'hidden' }}>
                     <div
                       style={{
                         height: '100%',
                         width: `${progress}%`,
-                        background: 'var(--a1)',
-                        transition: 'width 0.2s ease',
+                        background: 'linear-gradient(90deg, #5e8ff0, #7aa7f7, #5eead4)',
+                        boxShadow: '0 0 14px rgba(122,167,247,0.45)',
+                        borderRadius: 999,
+                        transition: 'width 0.2s cubic-bezier(0.22, 1, 0.36, 1)',
                       }}
                     />
                   </div>
@@ -557,19 +594,28 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                 justifyContent: 'space-between',
                 gap: 10,
                 padding: '14px 20px',
-                borderTop: '1px solid var(--line)',
-                background: 'var(--bg)',
+                borderTop: '1px solid rgba(255,255,255,0.07)',
+                background: 'rgba(8, 11, 17, 0.55)',
                 flexWrap: 'wrap',
               }}
             >
-              <button type="button" className="btn btn-ghost btn-sm" onClick={handleMinimize}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={handleMinimize}
+                style={{ borderRadius: 999 }}
+              >
                 <Minus size={13} />
-                <span>Réduire (arrière-plan)</span>
+                <span>Arrière-plan</span>
               </button>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <button className="btn btn-secondary" onClick={isDownloaded ? handleDefer : onClose}>
-                  {isDownloaded ? 'Reporter l\'installation' : 'Plus tard'}
+                <button
+                  className="btn btn-secondary"
+                  onClick={isDownloaded ? handleDefer : onClose}
+                  style={{ borderRadius: 999, padding: '8px 16px' }}
+                >
+                  {isDownloaded ? 'Reporter' : 'Plus tard'}
                 </button>
 
                 {!isDownloaded ? (
@@ -577,24 +623,46 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                     className="btn btn-primary"
                     onClick={handleStartDownload}
                     disabled={downloading}
-                    style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      borderRadius: 999,
+                      padding: '8px 18px',
+                      background: 'linear-gradient(135deg, #86b2ff, #5e8ff0)',
+                      color: '#070a10',
+                      border: 'none',
+                      boxShadow: '0 0 22px rgba(122,167,247,0.32)',
+                      fontWeight: 700,
+                    }}
                   >
                     <Download size={13} />
-                    <span>{downloading ? 'Téléchargement…' : 'Télécharger la mise à jour'}</span>
+                    <span>{downloading ? 'Téléchargement…' : 'Télécharger'}</span>
                   </button>
                 ) : (
                   <button
                     className="btn btn-primary"
                     onClick={() => handleInstallNow(Boolean(gamingActive || updaterState?.pausedForGame))}
                     disabled={installing}
-                    style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      borderRadius: 999,
+                      padding: '8px 18px',
+                      background: 'linear-gradient(135deg, #86b2ff, #5eead4)',
+                      color: '#070a10',
+                      border: 'none',
+                      boxShadow: '0 0 22px rgba(94,234,212,0.28)',
+                      fontWeight: 700,
+                    }}
                   >
                     <RefreshCw size={13} className={installing ? 'animate-spin' : ''} />
                     <span>
                       {installing
-                        ? 'Redémarrage et installation…'
+                        ? 'Redémarrage…'
                         : gamingActive || updaterState?.pausedForGame
-                        ? 'Installer maintenant quand même'
+                        ? 'Installer maintenant'
                         : 'Installer et redémarrer'}
                     </span>
                   </button>

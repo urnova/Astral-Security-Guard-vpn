@@ -103,11 +103,44 @@ pub fn is_admin() -> bool {
     }
 }
 
-/// Relance l'exécutable actuel avec élévation UAC (`runas`).
+/// Vérifie si le lancement persistant en mode administrateur (`RUNASADMIN`) est actif dans HKCU.
+pub fn is_admin_persistent() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe_str = exe.to_string_lossy().to_string();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers") {
+        let val: Result<String, _> = key.get_value(&exe_str);
+        return val.map(|s| s.to_uppercase().contains("RUNASADMIN")).unwrap_or(false);
+    }
+    false
+}
+
+/// Active ou désactive `~ RUNASADMIN` dans HKCU pour l'exécutable courant (zéro UAC requis).
+pub fn set_admin_persistent(enabled: bool) {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe_str = exe.to_string_lossy().to_string();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers") {
+        if enabled {
+            let _ = key.set_value(&exe_str, &"~ RUNASADMIN");
+        } else {
+            let _ = key.delete_value(&exe_str);
+        }
+    }
+}
+
+/// Relance l'exécutable actuel avec élévation UAC (`runas`) et passage de témoin `--elevated-takeover`.
 pub fn relaunch_elevated() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_str = exe.to_string_lossy().replace('\'', "''");
-    run_ps(&format!("Start-Process -FilePath '{exe_str}' -Verb RunAs"))?;
+    run_ps(&format!(
+        "Start-Process -FilePath '{exe_str}' -ArgumentList '--elevated-takeover' -Verb RunAs"
+    ))?;
+    set_admin_persistent(true);
     Ok(())
 }
 
@@ -235,7 +268,31 @@ pub fn apply_dwm_style(hwnd_raw: *mut std::ffi::c_void) {
     }
 }
 
-/// Autostart Windows via registre HKCU (zéro UAC).
+/// Nettoie les anciennes clés Run Electron (doublons fantômes).
+pub fn cleanup_legacy_autostart_keys() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS};
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut had_legacy = false;
+    if let Ok(key) = hkcu.open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_ALL_ACCESS,
+    ) {
+        for legacy in [
+            "com.astral.vanguard",
+            "com.astral.vanguardcore",
+            "electron.app.Astral Vanguard",
+        ] {
+            if key.get_value::<String, _>(legacy).is_ok() {
+                had_legacy = true;
+                let _ = key.delete_value(legacy);
+            }
+        }
+    }
+    had_legacy
+}
+
+/// Autostart Windows via registre HKCU (zéro UAC) avec nettoyage des clés Electron héritées.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
@@ -250,6 +307,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     } else {
         let _ = key.delete_value("VanguardCore");
     }
+    let _ = cleanup_legacy_autostart_keys();
     Ok(())
 }
 
@@ -259,7 +317,7 @@ pub fn get_autostart() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run") {
         let val: Result<String, _> = key.get_value("VanguardCore");
-        return val.is_ok();
+        return val.map(|s| !s.trim().is_empty()).unwrap_or(false);
     }
     false
 }

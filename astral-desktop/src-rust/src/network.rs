@@ -155,12 +155,12 @@ pub fn flush_dns_cache() -> Value {
 
 pub fn speedtest() -> Value {
     let ping = tcp_ping_ms("1.1.1.1", 443);
-    let agent = win_util::http_agent(20);
+    let agent = win_util::http_agent(25);
     let start = Instant::now();
     let mut down_mbps = 0.0f64;
     if let Ok(mut resp) = agent
         .get("https://speed.cloudflare.com/__down?bytes=10000000")
-        .header("User-Agent", "Vanguard-Core/2.0.0")
+        .header("User-Agent", "Vanguard-Core/2.0.1")
         .call()
     {
         let mut buf = [0u8; 32768];
@@ -175,12 +175,124 @@ pub fn speedtest() -> Value {
         let secs = start.elapsed().as_secs_f64().max(0.05);
         down_mbps = ((total as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
     }
+
+    // Mesure réelle d'upload via Cloudflare __up (2 Mo)
+    let mut up_mbps = 0.0f64;
+    let payload = vec![0u8; 2_000_000];
+    let up_start = Instant::now();
+    if agent
+        .post("https://speed.cloudflare.com/__up")
+        .header("User-Agent", "Vanguard-Core/2.0.1")
+        .header("Content-Type", "application/octet-stream")
+        .send(&payload[..])
+        .is_ok()
+    {
+        let secs = up_start.elapsed().as_secs_f64().max(0.05);
+        up_mbps = ((payload.len() as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
+    }
+
     json!({
         "success": down_mbps > 0.0,
         "downloadMbps": down_mbps,
-        "uploadMbps": 0.0,
+        "uploadMbps": up_mbps,
         "pingMs": ping
     })
+}
+
+pub fn get_stack_status() -> Value {
+    let entries = win_util::run_ps("@(Get-DnsClientCache -ErrorAction SilentlyContinue).Count")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let tcp_raw = win_util::cmd_hidden("netsh")
+        .args(["int", "tcp", "show", "global"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let autotuning = tcp_raw
+        .lines()
+        .find(|l| l.to_lowercase().contains("auto-tuning") || l.to_lowercase().contains("réglage auto"))
+        .map(|l| l.splitn(2, ':').nth(1).unwrap_or("normal").trim().to_string())
+        .unwrap_or_else(|| "normal".into());
+    json!({
+        "success": true,
+        "status": "ok",
+        "dnsCacheEntries": entries,
+        "autoTuning": autotuning,
+        "profile": "Windows Standard"
+    })
+}
+
+pub fn optimize_network() -> Value {
+    let _ = flush_dns_cache();
+    let _ = win_util::cmd_hidden("netsh")
+        .args(["int", "tcp", "set", "global", "autotuninglevel=normal"])
+        .output();
+    json!({ "success": true, "message": "Cache DNS purgé et réglages TCP standard optimisés." })
+}
+
+pub fn get_qos_status() -> Value {
+    let ps = "@(Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'VanguardCore_*' } | Select-Object Name, AppPathNameMatchCondition, ThrottleRateActionBitsPerSecond) | ConvertTo-Json -Compress";
+    let policies: Vec<Value> = win_util::run_ps(ps)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| match v {
+            Value::Array(a) => a,
+            o if o.is_object() => vec![o],
+            _ => vec![],
+        })
+        .unwrap_or_default();
+    json!({ "success": true, "policies": policies })
+}
+
+pub fn set_qos(name: &str, app_path: &str, throttle_kbps: u64) -> Value {
+    let safe_name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    if safe_name.is_empty() || app_path.trim().is_empty() {
+        return json!({ "success": false, "error": "Nom ou chemin d'application invalide." });
+    }
+    let full_name = if safe_name.starts_with("VanguardCore_") { safe_name } else { format!("VanguardCore_{safe_name}") };
+    let esc_path = app_path.replace('\'', "''");
+    let bps = throttle_kbps.saturating_mul(1000);
+    let ps = format!(
+        "Remove-NetQosPolicy -Name '{full_name}' -Confirm:$false -ErrorAction SilentlyContinue; New-NetQosPolicy -Name '{full_name}' -AppPathNameMatchCondition '{esc_path}' -ThrottleRateActionBitsPerSecond {bps} -ErrorAction Stop"
+    );
+    match win_util::run_ps(&ps) {
+        Ok(_) => json!({ "success": true, "name": full_name, "throttleKbps": throttle_kbps }),
+        Err(e) => json!({ "success": false, "error": format!("Droits administrateur requis pour QoS : {e}") }),
+    }
+}
+
+pub fn remove_qos(name: &str) -> Value {
+    let safe_name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let full_name = if safe_name.starts_with("VanguardCore_") { safe_name } else { format!("VanguardCore_{safe_name}") };
+    match win_util::run_ps(&format!("Remove-NetQosPolicy -Name '{full_name}' -Confirm:$false -ErrorAction Stop")) {
+        Ok(_) => json!({ "success": true, "removed": full_name }),
+        Err(e) => json!({ "success": false, "error": e }),
+    }
+}
+
+pub fn remove_all_vanguard_qos() -> Value {
+    match win_util::run_ps("Get-NetQosPolicy -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'VanguardCore_*' } | Remove-NetQosPolicy -Confirm:$false -ErrorAction SilentlyContinue") {
+        Ok(_) => json!({ "success": true }),
+        Err(e) => json!({ "success": false, "error": e }),
+    }
+}
+
+pub fn fix_keyboard() -> Value {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((k, _)) = hkcu.create_subkey(r"Control Panel\Accessibility\Keyboard Response") {
+        let _ = k.set_value("Flags", &"122");
+        let _ = k.set_value("DelayBeforeAcceptance", &"0");
+        let _ = k.set_value("AutoRepeatDelay", &"200");
+        let _ = k.set_value("AutoRepeatRate", &"15");
+    }
+    if let Ok((k, _)) = hkcu.create_subkey(r"Control Panel\Accessibility\StickyKeys") {
+        let _ = k.set_value("Flags", &"506");
+    }
+    json!({ "success": true, "message": "Touches filtres et rémanentes réinitialisées pour une réactivité optimale." })
 }
 
 pub fn wifi_diag() -> Value {
@@ -191,5 +303,25 @@ pub fn wifi_diag() -> Value {
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     let connected = out.to_lowercase().contains("state") && out.to_lowercase().contains("connected");
-    json!({ "success": true, "connected": connected, "raw": out })
+    let mut ssid = String::new();
+    let mut signal = String::new();
+    let mut channel = String::new();
+    for line in out.lines() {
+        let t = line.trim();
+        if t.starts_with("SSID") && !t.starts_with("BSSID") {
+            ssid = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
+        } else if t.starts_with("Signal") {
+            signal = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
+        } else if t.starts_with("Canal") || t.starts_with("Channel") {
+            channel = t.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
+        }
+    }
+    json!({
+        "success": true,
+        "connected": connected,
+        "ssid": ssid,
+        "signal": signal,
+        "channel": channel,
+        "raw": out
+    })
 }

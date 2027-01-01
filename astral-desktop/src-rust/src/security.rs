@@ -1,7 +1,8 @@
-// Orchestrateur Microsoft Defender (MpCmdRun.exe / PowerShell masqué CREATE_NO_WINDOW)
+// Orchestrateur Microsoft Defender complet (MpCmdRun / PowerShell masqué, menaces, planification, ClamAV optionnel, remédiation)
 
 use crate::{profile, win_util};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,7 @@ if ($s) {
     realTimeEnabled = [bool]$s.RealTimeProtectionEnabled
     antivirusEnabled = [bool]$s.AntivirusEnabled
     behaviorMonitor = [bool]$s.BehaviorMonitorEnabled
+    ioavEnabled = [bool]$s.IoavProtectionEnabled
     signatureVersion = "$($s.AntivirusSignatureVersion)"
     quickScanAge = [int]$s.QuickScanAge
     fullScanAge = [int]$s.FullScanAge
@@ -37,6 +39,11 @@ if ($s) {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
 
+    let threats_count = get_threats()["threats"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+
     let rt = parsed.get("realTimeEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let av = parsed.get("antivirusEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let res = json!({
@@ -45,11 +52,12 @@ if ($s) {
         "realTimeProtection": rt,
         "antivirusEnabled": av,
         "behaviorMonitor": parsed.get("behaviorMonitor").and_then(|v| v.as_bool()).unwrap_or(true),
+        "ioavEnabled": parsed.get("ioavEnabled").and_then(|v| v.as_bool()).unwrap_or(true),
         "signatureVersion": parsed.get("signatureVersion").and_then(|v| v.as_str()).unwrap_or(""),
         "quickScanAge": parsed.get("quickScanAge").and_then(|v| v.as_i64()).unwrap_or(0),
         "fullScanAge": parsed.get("fullScanAge").and_then(|v| v.as_i64()).unwrap_or(0),
         "isTamperProtected": parsed.get("isTamperProtected").and_then(|v| v.as_bool()).unwrap_or(false),
-        "threatsCount": 0,
+        "threatsCount": threats_count,
         "scanning": SCAN_RUNNING.load(Ordering::SeqCst),
         "engine": "Microsoft Defender"
     });
@@ -59,11 +67,15 @@ if ($s) {
     res
 }
 
-pub fn start_scan(scan_type: &str) -> Value {
+pub fn start_scan_with_emit(scan_type: &str, emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
     if SCAN_RUNNING.swap(true, Ordering::SeqCst) {
         return json!({ "success": false, "error": "Une analyse est déjà en cours." });
     }
     let st = if scan_type.eq_ignore_ascii_case("full") { "FullScan" } else { "QuickScan" };
+    emit(
+        "security:scan-progress",
+        json!({ "status": "running", "percent": 20, "type": if st == "FullScan" { "full" } else { "quick" }, "message": "Analyse Microsoft Defender en cours…" }),
+    );
     let started = chrono::Utc::now().timestamp_millis();
     let res = win_util::run_ps(&format!("Start-MpScan -ScanType {st} -ErrorAction Stop"));
     let elapsed = (chrono::Utc::now().timestamp_millis() - started) / 1000;
@@ -74,12 +86,7 @@ pub fn start_scan(scan_type: &str) -> Value {
         Err(e) => (false, Some(e)),
     };
 
-    let mut hist = profile::load_profile()
-        .get("scanHistory")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    hist.insert(0, json!({
+    let entry = json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "type": if st == "FullScan" { "full" } else { "quick" },
         "timestamp": started,
@@ -87,9 +94,13 @@ pub fn start_scan(scan_type: &str) -> Value {
         "status": if ok { "clean" } else { "error" },
         "threatsFound": 0,
         "error": err_msg
-    }));
+    });
+
+    let mut hist = load_scan_history_file();
+    hist.insert(0, entry.clone());
     hist.truncate(50);
-    profile::save_profile_patch(&json!({ "scanHistory": hist }));
+    save_scan_history_file(&hist);
+    emit("security:scan-complete", entry.clone());
 
     if ok {
         json!({ "success": true, "type": scan_type, "durationSec": elapsed, "threats": [] })
@@ -105,15 +116,44 @@ pub fn cancel_scan() -> Value {
 }
 
 pub fn toggle_realtime(enabled: bool) -> Value {
-    let val = if enabled { "$false" } else { "$true" };
-    let res = win_util::run_ps(&format!("Set-MpPreference -DisableRealtimeMonitoring {val} -ErrorAction Stop"));
+    set_defender_option("realTime", enabled)
+}
+
+pub fn set_defender_option(option: &str, value: bool) -> Value {
+    let flag = if value { "$false" } else { "$true" };
+    let script = match option.to_lowercase().as_str() {
+        "realtime" | "realtimeprotection" => format!("Set-MpPreference -DisableRealtimeMonitoring {flag} -ErrorAction Stop"),
+        "behavior" | "behaviormonitor" => format!("Set-MpPreference -DisableBehaviorMonitoring {flag} -ErrorAction Stop"),
+        "ioav" => format!("Set-MpPreference -DisableIOAVProtection {flag} -ErrorAction Stop"),
+        "script" => format!("Set-MpPreference -DisableScriptScanning {flag} -ErrorAction Stop"),
+        "pua" => {
+            let mode = if value { "Enabled" } else { "Disabled" };
+            format!("Set-MpPreference -PUAProtection {mode} -ErrorAction Stop")
+        }
+        other => return json!({ "success": false, "error": format!("Option Defender inconnue : {other}") }),
+    };
+    let res = win_util::run_ps(&script);
     if let Ok(mut g) = STATUS_CACHE.lock() {
         *g = None;
     }
     match res {
-        Ok(_) => json!({ "success": true, "enabled": enabled }),
-        Err(e) => json!({ "success": false, "error": e }),
+        Ok(_) => json!({ "success": true, "option": option, "value": value }),
+        Err(e) => json!({ "success": false, "error": format!("Droits administrateur requis : {e}") }),
     }
+}
+
+pub fn get_threats() -> Value {
+    let ps = "@(Get-MpThreatDetection -ErrorAction SilentlyContinue | Select-Object -First 30 ThreatID, InitialDetectionTime, Resources, ProcessName, ActionSuccess) | ConvertTo-Json -Compress";
+    let items: Vec<Value> = win_util::run_ps(ps)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| match v {
+            Value::Array(a) => a,
+            o if o.is_object() => vec![o],
+            _ => vec![],
+        })
+        .unwrap_or_default();
+    json!({ "success": true, "threats": items })
 }
 
 pub fn get_exclusions() -> Value {
@@ -161,11 +201,186 @@ pub fn update_signatures() -> Value {
     }
 }
 
-pub fn get_scan_history() -> Value {
-    let hist = profile::load_profile()
+pub fn apply_remediation() -> Value {
+    let _ = toggle_realtime(true);
+    let sig = update_signatures();
+    let scan = win_util::run_ps("Start-MpScan -ScanType QuickScan -ErrorAction Stop");
+    json!({
+        "success": scan.is_ok(),
+        "signaturesUpdated": sig["success"].as_bool().unwrap_or(false),
+        "message": if scan.is_ok() {
+            "Remédiation terminée : signatures actualisées et analyse rapide effectuée."
+        } else {
+            "Remédiation partielle : exécutez en administrateur pour activer tous les correctifs."
+        }
+    })
+}
+
+fn scan_history_path() -> PathBuf {
+    win_util::app_data_dir().join("scan-history.json")
+}
+
+fn scheduled_scans_path() -> PathBuf {
+    win_util::app_data_dir().join("scheduled-scans.json")
+}
+
+fn load_scan_history_file() -> Vec<Value> {
+    if let Ok(raw) = std::fs::read_to_string(scan_history_path()) {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+            return arr;
+        }
+    }
+    profile::load_profile()
         .get("scanHistory")
         .and_then(|v| v.as_array())
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn save_scan_history_file(items: &[Value]) {
+    if let Ok(s) = serde_json::to_string_pretty(items) {
+        let _ = std::fs::write(scan_history_path(), s);
+    }
+}
+
+fn load_scheduled_scans_file() -> Vec<Value> {
+    if let Ok(raw) = std::fs::read_to_string(scheduled_scans_path()) {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+            return arr;
+        }
+    }
+    profile::load_profile()
+        .get("scheduledScans")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn save_scheduled_scans_file(items: &[Value]) {
+    if let Ok(s) = serde_json::to_string_pretty(items) {
+        let _ = std::fs::write(scheduled_scans_path(), s);
+    }
+}
+
+pub fn get_scheduled_scans() -> Value {
+    let arr = load_scheduled_scans_file();
+    json!({ "success": true, "scans": arr })
+}
+
+pub fn save_scheduled_scan(scan: Value) -> Value {
+    let mut arr = load_scheduled_scans_file();
+    let id = scan
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut item = scan;
+    if let Some(o) = item.as_object_mut() {
+        o.insert("id".into(), json!(id));
+    }
+    if let Some(pos) = arr.iter().position(|x| x.get("id").and_then(|v| v.as_str()) == Some(&id)) {
+        arr[pos] = item;
+    } else {
+        arr.push(item);
+    }
+    save_scheduled_scans_file(&arr);
+    json!({ "success": true, "scans": arr })
+}
+
+pub fn delete_scheduled_scan(id: &str) -> Value {
+    let mut arr = load_scheduled_scans_file();
+    arr.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(id));
+    save_scheduled_scans_file(&arr);
+    json!({ "success": true, "scans": arr })
+}
+
+pub fn toggle_scheduled_scan(id: &str, enabled: bool) -> Value {
+    let mut arr = load_scheduled_scans_file();
+    for x in &mut arr {
+        if x.get("id").and_then(|v| v.as_str()) == Some(id) {
+            if let Some(o) = x.as_object_mut() {
+                o.insert("enabled".into(), json!(enabled));
+            }
+        }
+    }
+    save_scheduled_scans_file(&arr);
+    json!({ "success": true, "scans": arr })
+}
+
+pub fn find_clamscan() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\ClamAV\clamscan.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\ClamAV\clamscan.exe"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn get_clamav_status() -> Value {
+    let path = find_clamscan();
+    json!({
+        "success": true,
+        "available": path.is_some(),
+        "installed": path.is_some(),
+        "path": path.map(|p| p.to_string_lossy().to_string())
+    })
+}
+
+pub fn scan_clamav(target: &str) -> Value {
+    let Some(exe) = find_clamscan() else {
+        return json!({ "success": false, "installed": false, "error": "ClamAV n'est pas installé sur ce PC." });
+    };
+    if target.trim().is_empty() {
+        return json!({ "success": false, "error": "Cible d'analyse manquante." });
+    }
+    match win_util::cmd_hidden(&exe.to_string_lossy())
+        .args(["--no-summary", target])
+        .output()
+    {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+            let infected = o.status.code() == Some(1);
+            json!({
+                "success": true,
+                "infected": infected,
+                "output": stdout,
+                "exitCode": o.status.code().unwrap_or(-1)
+            })
+        }
+        Err(e) => json!({ "success": false, "error": e.to_string() }),
+    }
+}
+
+pub fn analyze_threats(threats: &[Value]) -> Value {
+    if threats.is_empty() {
+        return json!({
+            "success": true,
+            "riskLevel": "low",
+            "analysis": "Aucune menace active signalée. La protection temps réel Microsoft Defender et la Sentinelle assurent le contrôle continu."
+        });
+    }
+    let count = threats.len();
+    let names: Vec<String> = threats
+        .iter()
+        .take(5)
+        .filter_map(|t| {
+            t.get("name")
+                .or_else(|| t.get("fileName"))
+                .or_else(|| t.get("ThreatID"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+        })
+        .collect();
+    json!({
+        "success": true,
+        "riskLevel": if count >= 3 { "high" } else { "medium" },
+        "analysis": format!(
+            "{count} élément(s) à examiner ({}). Action recommandée : vérifier dans la quarantaine, restaurer uniquement les fichiers de confiance, sinon supprimer définitivement.",
+            names.join(", ")
+        )
+    })
+}
+
+pub fn get_scan_history() -> Value {
+    let hist = load_scan_history_file();
     json!({ "success": true, "history": hist })
 }

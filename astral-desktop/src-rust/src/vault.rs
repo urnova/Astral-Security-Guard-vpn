@@ -1001,6 +1001,560 @@ pub fn delete_file(virtual_path: &str) -> Value {
     json!({ "success": true, "files": s.index.files })
 }
 
+static LAST_ACTIVITY_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static AUTOLOCK_MINUTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(15);
+
+pub fn touch_activity() {
+    LAST_ACTIVITY_MS.store(
+        chrono::Utc::now().timestamp_millis(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+pub fn set_autolock_delay(minutes: u64) -> Value {
+    let clamped = minutes.min(240);
+    AUTOLOCK_MINUTES.store(clamped, std::sync::atomic::Ordering::SeqCst);
+    profile::save_profile_patch(&json!({ "vaultAutoLockMin": clamped }));
+    touch_activity();
+    json!({ "success": true, "minutes": clamped })
+}
+
+pub fn check_autolock() -> bool {
+    let mins = profile::load_profile()
+        .get("vaultAutoLockMin")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| AUTOLOCK_MINUTES.load(std::sync::atomic::Ordering::SeqCst));
+    if mins == 0 {
+        return false;
+    }
+    let last = LAST_ACTIVITY_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if last == 0 {
+        return false;
+    }
+    let is_open = SESSION.lock().ok().and_then(|g| g.as_ref().map(|_| true)).unwrap_or(false);
+    if !is_open {
+        return false;
+    }
+    let elapsed_ms = chrono::Utc::now().timestamp_millis().saturating_sub(last);
+    if elapsed_ms >= (mins as i64) * 60_000 {
+        let _ = lock_vault();
+        return true;
+    }
+    false
+}
+
+fn persist_header_atomic(vault_root: &Path, header: &VaultHeader) -> Result<(), String> {
+    let bytes = serialize_header(header);
+    let tmp = vault_root.join(format!("vault.header.tmp.{}", chrono::Utc::now().timestamp_millis()));
+    let hdr = vault_root.join("vault.header");
+    let bak = vault_root.join("vault.header.bak");
+    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    if hdr.exists() {
+        let _ = fs::copy(&hdr, &bak);
+    }
+    fs::rename(&tmp, &hdr).map_err(|e| e.to_string())?;
+    let _ = fs::copy(&hdr, &bak);
+    Ok(())
+}
+
+pub fn change_password(new_password: &str) -> Value {
+    if new_password.is_empty() {
+        return json!({ "success": false, "error": "Le nouveau mot de passe ne peut pas être vide." });
+    }
+    touch_activity();
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_mut() else {
+        return json!({ "success": false, "error": "Le coffre doit être ouvert pour changer le mot de passe." });
+    };
+
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    let mut kek = match derive_argon2id(new_password.as_bytes(), &salt, DEFAULT_OPSLIMIT, DEFAULT_MEMLIMIT) {
+        Ok(k) => k,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+
+    let mut new_slot = VaultSlot {
+        slot_type: SLOT_TYPE_PASSWORD,
+        kdf_alg: KDF_ALG_ARGON2ID,
+        opslimit: DEFAULT_OPSLIMIT,
+        memlimit: DEFAULT_MEMLIMIT,
+        salt,
+        aead_alg: AEAD_ALG_XCHACHA20_POLY1305,
+        nonce,
+        wrapped_key: [0u8; 48],
+    };
+    let aad = build_slot_aad(&s.vault_id_bytes, &new_slot, s.header.format_version);
+    let wrapped = match wrap_master_key(&s.master_key, &kek, &nonce, &aad) {
+        Ok(w) => w,
+        Err(e) => {
+            kek.zeroize();
+            return json!({ "success": false, "error": e });
+        }
+    };
+    kek.zeroize();
+    new_slot.wrapped_key = wrapped;
+
+    let mut updated = s.header.clone();
+    updated.password_slot = new_slot;
+    if let Err(e) = persist_header_atomic(&s.vault_root, &updated) {
+        return json!({ "success": false, "error": e });
+    }
+    s.header = updated;
+    json!({ "success": true, "message": "Mot de passe du coffre mis à jour." })
+}
+
+pub fn configure_recovery(action: &str) -> Value {
+    touch_activity();
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_mut() else {
+        return json!({ "success": false, "error": "Le coffre doit être ouvert." });
+    };
+
+    if action == "remove" {
+        if s.header.recovery_slot.is_none() {
+            return json!({ "success": false, "error": "Aucune clé de secours n'est configurée." });
+        }
+        let mut updated = s.header.clone();
+        updated.flags &= !0x02;
+        updated.recovery_slot = None;
+        if let Err(e) = persist_header_atomic(&s.vault_root, &updated) {
+            return json!({ "success": false, "error": e });
+        }
+        s.header = updated;
+        return json!({ "success": true, "hasRecoveryKey": false });
+    }
+
+    if action != "add" {
+        return json!({ "success": false, "error": "Action invalide (add ou remove attendu)." });
+    }
+
+    let mut rec_raw = [0u8; 32];
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut rec_raw);
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    let mut kek = match derive_argon2id(&rec_raw, &salt, DEFAULT_OPSLIMIT, DEFAULT_MEMLIMIT) {
+        Ok(k) => k,
+        Err(e) => {
+            rec_raw.zeroize();
+            return json!({ "success": false, "error": e });
+        }
+    };
+
+    let mut slot = VaultSlot {
+        slot_type: SLOT_TYPE_RECOVERY,
+        kdf_alg: KDF_ALG_ARGON2ID,
+        opslimit: DEFAULT_OPSLIMIT,
+        memlimit: DEFAULT_MEMLIMIT,
+        salt,
+        aead_alg: AEAD_ALG_XCHACHA20_POLY1305,
+        nonce,
+        wrapped_key: [0u8; 48],
+    };
+    let aad = build_slot_aad(&s.vault_id_bytes, &slot, s.header.format_version);
+    let wrapped = match wrap_master_key(&s.master_key, &kek, &nonce, &aad) {
+        Ok(w) => w,
+        Err(e) => {
+            kek.zeroize();
+            rec_raw.zeroize();
+            return json!({ "success": false, "error": e });
+        }
+    };
+    kek.zeroize();
+    slot.wrapped_key = wrapped;
+
+    let mut updated = s.header.clone();
+    updated.flags |= 0x02;
+    updated.recovery_slot = Some(slot);
+    if let Err(e) = persist_header_atomic(&s.vault_root, &updated) {
+        rec_raw.zeroize();
+        return json!({ "success": false, "error": e });
+    }
+    s.header = updated;
+    let formatted = encode_recovery_key(&rec_raw);
+    rec_raw.zeroize();
+    json!({
+        "success": true,
+        "hasRecoveryKey": true,
+        "recoveryKeyFormatted": formatted
+    })
+}
+
+pub fn export_recovery_kit(vault_id: &str, recovery_key_formatted: &str) -> Value {
+    let default_name = format!("Vanguard-Vault-Recovery-{}.txt", &vault_id[..vault_id.len().min(8)]);
+    let Some(dest) = win_util::pick_save_file(
+        "Enregistrer le kit de récupération",
+        &default_name,
+        "Fichier texte (*.txt)|*.txt|Tous (*.*)|*.*",
+    ) else {
+        return json!({ "success": false, "cancelled": true });
+    };
+    let content = format!(
+        "========================================================\r\n\
+         VANGUARD VAULT — KIT DE RÉCUPÉRATION (VGV1)\r\n\
+         ========================================================\r\n\
+         Date d'export : {}\r\n\
+         Identifiant coffre : {vault_id}\r\n\r\n\
+         CLÉ DE SECOURS (56 caractères / 14 groupes) :\r\n\
+         {recovery_key_formatted}\r\n\r\n\
+         IMPORTANT :\r\n\
+         - Conservez ce fichier hors ligne dans un endroit sûr.\r\n\
+         - Ne le partagez jamais. Il permet de déverrouiller votre coffre.\r\n\
+         ========================================================\r\n",
+        chrono::Utc::now().to_rfc3339()
+    );
+    match fs::write(&dest, content) {
+        Ok(_) => json!({ "success": true, "path": dest }),
+        Err(e) => json!({ "success": false, "error": e.to_string() }),
+    }
+}
+
+fn normalize_for_prefix_check(path: &Path) -> String {
+    let resolved = if let Ok(c) = fs::canonicalize(path) {
+        c
+    } else {
+        // Remonter jusqu'au premier ancêtre existant pour résoudre \\?\ et les liens symboliques
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = path.to_path_buf();
+        loop {
+            if let Ok(c) = fs::canonicalize(&cur) {
+                let mut full = c;
+                for part in suffix.into_iter().rev() {
+                    full.push(part);
+                }
+                break full;
+            }
+            match (cur.file_name(), cur.parent()) {
+                (Some(name), Some(parent)) if parent != cur => {
+                    suffix.push(name.to_os_string());
+                    cur = parent.to_path_buf();
+                }
+                _ => break path.to_path_buf(),
+            }
+        }
+    };
+    let mut s = resolved.to_string_lossy().replace('/', "\\").to_lowercase();
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        s = stripped.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn is_path_inside(child: &Path, parent: &Path) -> bool {
+    let cs = normalize_for_prefix_check(child);
+    let ps = normalize_for_prefix_check(parent);
+    cs == ps || cs.starts_with(&format!("{ps}\\"))
+}
+
+fn collect_encrypted_vault_files(vault_root: &Path) -> Vec<(String, PathBuf, u64)> {
+    let mut files = Vec::new();
+    for name in ["vault.header", "vault.header.bak", "index.enc", "index.enc.bak"] {
+        let p = vault_root.join(name);
+        if p.is_file() {
+            if let Ok(m) = fs::metadata(&p) {
+                files.push((name.to_string(), p, m.len()));
+            }
+        }
+    }
+    let blobs_dir = vault_root.join("blobs");
+    if blobs_dir.is_dir() {
+        if let Ok(subdirs) = fs::read_dir(&blobs_dir) {
+            for sd in subdirs.flatten() {
+                if !sd.path().is_dir() {
+                    continue;
+                }
+                let sub_name = sd.file_name().to_string_lossy().to_string();
+                if let Ok(entries) = fs::read_dir(sd.path()) {
+                    for e in entries.flatten() {
+                        let ep = e.path();
+                        if ep.is_file() && ep.extension().and_then(|x| x.to_str()) == Some("enc") {
+                            let fname = e.file_name().to_string_lossy().to_string();
+                            if let Ok(m) = fs::metadata(&ep) {
+                                files.push((format!("blobs/{sub_name}/{fname}"), ep, m.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+fn sanitize_rel_virtual_path(vpath: &str) -> Result<PathBuf, String> {
+    let norm = vpath.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return Err(format!("Chemin virtuel non sûr : {vpath}"));
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        return Err("Chemin virtuel vide.".into());
+    }
+    Ok(out)
+}
+
+pub fn export_vault(dest_path: &str, mode: &str, overwrite: bool) -> Value {
+    if dest_path.trim().is_empty() {
+        return json!({ "success": false, "error": "Destination d'export invalide." });
+    }
+    touch_activity();
+    let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_ref() else {
+        return json!({ "success": false, "error": "Le coffre doit être ouvert pour exporter." });
+    };
+
+    let dest = Path::new(dest_path);
+    if is_path_inside(dest, &s.vault_root) {
+        return json!({ "success": false, "error": "Destination invalide : impossible d'exporter à l'intérieur du coffre source." });
+    }
+
+    match mode {
+        "backup_encrypted" => {
+            if let Err(e) = fs::create_dir_all(dest) {
+                return json!({ "success": false, "error": e.to_string() });
+            }
+            let files = collect_encrypted_vault_files(&s.vault_root);
+            let mut total = 0u64;
+            let mut count = 0usize;
+            for (rel, src, sz) in files {
+                let target = dest.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if target.exists() && !overwrite {
+                    return json!({ "success": false, "error": format!("Conflit de destination : {}", target.display()) });
+                }
+                if let Err(e) = fs::copy(&src, &target) {
+                    return json!({ "success": false, "error": e.to_string() });
+                }
+                total += sz;
+                count += 1;
+            }
+            json!({ "success": true, "mode": mode, "filesExported": count, "totalBytes": total, "destPath": dest_path })
+        }
+        "extract_all_plaintext" => {
+            if let Err(e) = fs::create_dir_all(dest) {
+                return json!({ "success": false, "error": e.to_string() });
+            }
+            let mut total = 0u64;
+            let mut count = 0usize;
+            for entry in &s.index.files {
+                let rel = match sanitize_rel_virtual_path(&entry.virtual_path) {
+                    Ok(r) => r,
+                    Err(e) => return json!({ "success": false, "error": e }),
+                };
+                let target = dest.join(rel);
+                if target.exists() && !overwrite {
+                    return json!({ "success": false, "error": format!("Conflit de destination : {}", target.display()) });
+                }
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let Ok(blob_id) = uuid_to_bytes(&entry.id) else {
+                    return json!({ "success": false, "error": "Identifiant de blob invalide." });
+                };
+                let blob_path = s.vault_root.join("blobs").join(&entry.id[..2]).join(format!("{}.enc", entry.id));
+                let Ok(enc) = fs::read(&blob_path) else {
+                    return json!({ "success": false, "error": format!("Blob manquant pour {}", entry.virtual_path) });
+                };
+                let aad = build_stream_aad(&s.vault_id_bytes, &blob_id, OBJECT_TYPE_PAYLOAD, 1);
+                let plain = match decrypt_buffer_stream(&enc, &s.data_key, &aad) {
+                    Ok(p) => p,
+                    Err(e) => return json!({ "success": false, "error": e }),
+                };
+                let sha = hex::encode(Sha256::digest(&plain));
+                if sha != entry.sha256 {
+                    return json!({ "success": false, "error": format!("Vérification SHA-256 échouée sur {}", entry.virtual_path) });
+                }
+                if let Err(e) = fs::write(&target, &plain) {
+                    return json!({ "success": false, "error": e.to_string() });
+                }
+                total += plain.len() as u64;
+                count += 1;
+            }
+            json!({ "success": true, "mode": mode, "filesExported": count, "totalBytes": total, "destPath": dest_path })
+        }
+        "archive_portable_vgv" => {
+            let final_path = if dest_path.to_lowercase().ends_with(".vgv") {
+                PathBuf::from(dest_path)
+            } else {
+                PathBuf::from(format!("{dest_path}.vgv"))
+            };
+            if is_path_inside(&final_path, &s.vault_root) {
+                return json!({ "success": false, "error": "L'archive .vgv ne peut pas être créée dans le coffre source." });
+            }
+            if let Some(parent) = final_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            // Format binaire exact Electron vaultStorage.ts
+            let files: Vec<_> = collect_encrypted_vault_files(&s.vault_root)
+                .into_iter()
+                .filter(|(rel, _, _)| rel != "index.enc.bak")
+                .collect();
+            let tmp_path = PathBuf::from(format!("{}.tmp_{}", final_path.display(), chrono::Utc::now().timestamp_millis()));
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"VGV1\0\0\0\0");
+            buf.extend_from_slice(&1u32.to_be_bytes());
+            buf.extend_from_slice(&(files.len() as u32).to_be_bytes());
+            let mut total_bytes = 0u64;
+            for (rel, src, _) in &files {
+                let Ok(data) = fs::read(src) else {
+                    return json!({ "success": false, "error": format!("Lecture impossible : {rel}") });
+                };
+                let sha = Sha256::digest(&data);
+                let rel_b = rel.as_bytes();
+                buf.extend_from_slice(&(rel_b.len() as u32).to_be_bytes());
+                buf.extend_from_slice(rel_b);
+                buf.extend_from_slice(&(data.len() as u64).to_be_bytes());
+                buf.extend_from_slice(&sha);
+                buf.extend_from_slice(&data);
+                total_bytes += data.len() as u64;
+            }
+            buf.extend_from_slice(b"VGV_END\0");
+            if let Err(e) = fs::write(&tmp_path, &buf) {
+                return json!({ "success": false, "error": e.to_string() });
+            }
+            if final_path.exists() {
+                let _ = fs::remove_file(&final_path);
+            }
+            if let Err(e) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::copy(&tmp_path, &final_path);
+                let _ = fs::remove_file(&tmp_path);
+                if !final_path.exists() {
+                    return json!({ "success": false, "error": e.to_string() });
+                }
+            }
+            json!({
+                "success": true,
+                "mode": mode,
+                "filesExported": files.len(),
+                "totalBytes": total_bytes,
+                "archivePath": final_path.to_string_lossy().to_string()
+            })
+        }
+        _ => json!({ "success": false, "error": format!("Mode d'export inconnu : {mode}") }),
+    }
+}
+
+pub fn import_archive(archive_path: &str, target_vault_dir: &str) -> Value {
+    let arch = Path::new(archive_path);
+    if !arch.is_file() {
+        return json!({ "success": false, "error": "Archive .vgv introuvable." });
+    }
+    let target = Path::new(target_vault_dir);
+    if target.exists() {
+        if let Ok(mut rd) = fs::read_dir(target) {
+            if rd.next().is_some() {
+                return json!({ "success": false, "error": "Le dossier cible n'est pas vide." });
+            }
+        }
+    } else if let Err(e) = fs::create_dir_all(target) {
+        return json!({ "success": false, "error": e.to_string() });
+    }
+
+    let Ok(bytes) = fs::read(arch) else {
+        return json!({ "success": false, "error": "Impossible de lire l'archive .vgv." });
+    };
+    if bytes.len() < 16 || &bytes[0..4] != b"VGV1" {
+        return json!({ "success": false, "error": "Signature VGV1 invalide dans l'archive." });
+    }
+    let version = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != 1 {
+        return json!({ "success": false, "error": format!("Version d'archive non supportée : {version}") });
+    }
+    let count = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let mut off = 16usize;
+    let mut extracted = 0usize;
+    let mut total_bytes = 0u64;
+
+    for _ in 0..count {
+        if off + 4 > bytes.len() {
+            return json!({ "success": false, "error": "Archive tronquée (pathLen)." });
+        }
+        let plen = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        off += 4;
+        if off + plen + 40 > bytes.len() {
+            return json!({ "success": false, "error": "Archive tronquée (métadonnées)." });
+        }
+        let Ok(rel) = std::str::from_utf8(&bytes[off..off + plen]) else {
+            return json!({ "success": false, "error": "Chemin UTF-8 invalide dans l'archive." });
+        };
+        off += plen;
+
+        let allowed = rel == "vault.header"
+            || rel == "vault.header.bak"
+            || rel == "index.enc"
+            || (rel.starts_with("blobs/") && rel.ends_with(".enc"));
+        if !allowed || rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') || rel.contains(':') {
+            return json!({ "success": false, "error": format!("Composant non autorisé dans l'archive : {rel}") });
+        }
+
+        let dsize = u64::from_be_bytes([
+            bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3],
+            bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7],
+        ]) as usize;
+        off += 8;
+        let expected_sha = &bytes[off..off + 32];
+        off += 32;
+        if off + dsize > bytes.len() {
+            return json!({ "success": false, "error": "Archive tronquée (payload)." });
+        }
+        let payload = &bytes[off..off + dsize];
+        off += dsize;
+        let actual_sha = Sha256::digest(payload);
+        if actual_sha.as_slice() != expected_sha {
+            return json!({ "success": false, "error": format!("Intégrité SHA-256 invalide : {rel}") });
+        }
+
+        let out_path = target.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&out_path, payload) {
+            return json!({ "success": false, "error": e.to_string() });
+        }
+        extracted += 1;
+        total_bytes += dsize as u64;
+    }
+
+    let hdr_bytes = match fs::read(target.join("vault.header")) {
+        Ok(b) => b,
+        Err(_) => return json!({ "success": false, "error": "Archive corrompue : vault.header absent." }),
+    };
+    let hdr = match deserialize_header(&hdr_bytes) {
+        Ok(h) => h,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+    let vid = bytes_to_uuid(&hdr.vault_id);
+    let _ = fs::create_dir_all(target.join("staging"));
+    let _ = fs::copy(target.join("index.enc"), target.join("index.enc.bak"));
+    remember_vault(target_vault_dir, &vid);
+
+    json!({
+        "success": true,
+        "targetVaultDir": target_vault_dir,
+        "vaultId": vid,
+        "filesExtracted": extracted,
+        "totalBytes": total_bytes,
+        "headerValid": true
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,5 +1649,72 @@ mod tests {
 
         let pt = decrypt_buffer_stream(&framed, &sub, &aad).expect("libsodium secretstream decrypt failed!");
         assert_eq!(String::from_utf8(pt).unwrap(), "Hello Vanguard Vault VGV1!");
+    }
+
+    #[test]
+    fn full_vault_lifecycle_and_portable_archive_roundtrip() {
+        let base = std::env::temp_dir().join(format!("vg_test_{}", uuid::Uuid::new_v4()));
+        let v1 = base.join("vault1");
+        let v2 = base.join("vault2");
+        let backup = base.join("backup");
+        let plain_out = base.join("plain_out");
+        let archive = base.join("portable.vgv");
+        let sample = base.join("secret.txt");
+        let _ = fs::create_dir_all(&base);
+        fs::write(&sample, b"Donnees confidentielles Vanguard VGV1").unwrap();
+
+        let cr = create_vault(&v1.to_string_lossy(), "OldPass!123", false);
+        assert_eq!(cr["success"], true);
+
+        let op = open_vault(&v1.to_string_lossy(), Some("OldPass!123"), None);
+        assert_eq!(op["isOpen"], true);
+
+        let imp = import_files(&[sample.to_string_lossy().to_string()]);
+        assert_eq!(imp["success"], true);
+
+        let cp = change_password("NewPass!456");
+        assert_eq!(cp["success"], true);
+
+        let rec = configure_recovery("add");
+        assert_eq!(rec["success"], true);
+        let rec_key = rec["recoveryKeyFormatted"].as_str().unwrap().to_string();
+
+        let ex_bak = export_vault(&backup.to_string_lossy(), "backup_encrypted", true);
+        assert_eq!(ex_bak["success"], true);
+        let ex_pt = export_vault(&plain_out.to_string_lossy(), "extract_all_plaintext", true);
+        assert_eq!(ex_pt["success"], true);
+        assert_eq!(fs::read(plain_out.join("secret.txt")).unwrap(), b"Donnees confidentielles Vanguard VGV1");
+
+        let ex_arch = export_vault(&archive.to_string_lossy(), "archive_portable_vgv", true);
+        assert_eq!(ex_arch["success"], true);
+        assert!(archive.exists());
+
+        // Anti-recursion check
+        let bad = export_vault(&v1.join("inside").to_string_lossy(), "backup_encrypted", true);
+        assert_eq!(bad["success"], false);
+
+        lock_vault();
+
+        // Old password must fail
+        assert_eq!(open_vault(&v1.to_string_lossy(), Some("OldPass!123"), None)["success"], false);
+        // Recovery key must work
+        assert_eq!(open_vault(&v1.to_string_lossy(), None, Some(&rec_key))["isOpen"], true);
+        // Remove recovery key
+        assert_eq!(configure_recovery("remove")["success"], true);
+        lock_vault();
+        assert_eq!(open_vault(&v1.to_string_lossy(), None, Some(&rec_key))["success"], false);
+
+        // Import portable archive into clean folder and unlock with new password
+        let imp_arch = import_archive(&archive.to_string_lossy(), &v2.to_string_lossy());
+        assert_eq!(imp_arch["success"], true);
+        assert_eq!(open_vault(&v2.to_string_lossy(), Some("NewPass!456"), None)["isOpen"], true);
+        let extracted = base.join("out.txt");
+        let ext = extract_file("secret.txt", &extracted.to_string_lossy());
+        assert_eq!(ext["success"], true);
+        assert_eq!(ext["sha256Verified"], true);
+        assert_eq!(fs::read(&extracted).unwrap(), b"Donnees confidentielles Vanguard VGV1");
+        lock_vault();
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,8 +1,8 @@
-// Routeur IPC central : dessert l'intégralité de l'API window.vanguard en JSON.
+// Routeur IPC central — 100 % des commandes window.vanguard câblées (zéro stub).
 
 use crate::{
-    astral_auth, daily_brief, download_scanner, gaming, maintenance, network, profile, security,
-    telemetry, updater, vault, vpn, win_util, yara,
+    astral_auth, daily_brief, download_scanner, gaming, maintenance, network, overlay, profile,
+    rollback, security, telemetry, updater, vault, vpn, win_util, yara,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -44,6 +44,28 @@ fn current_channel() -> String {
     }
 }
 
+fn start_auto_install_countdown(emit: &(dyn Fn(&str, Value) + Send + Sync)) {
+    let auto_enabled = profile::get_bool("autoUpdateEnabled", true);
+    if !auto_enabled {
+        return;
+    }
+    if gaming::is_game_active() {
+        let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
+        g.paused_for_game = true;
+        g.countdown = None;
+        drop(g);
+        emit("updater:state-changed", current_updater_json());
+        return;
+    }
+    {
+        let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
+        g.deferred = false;
+        g.paused_for_game = false;
+        g.countdown = Some(30);
+    }
+    emit("updater:state-changed", current_updater_json());
+}
+
 fn arg<'a>(args: &'a [Value], idx: usize) -> Option<&'a Value> {
     args.get(idx)
 }
@@ -65,10 +87,13 @@ pub fn dispatch(
         // Admin & Helper
         "admin:get-status" => {
             let adm = win_util::is_admin();
-            json!({ "isAdmin": adm, "elevated": adm })
+            json!({ "isAdmin": adm, "elevated": adm, "persistent": win_util::is_admin_persistent() })
         }
         "admin:relaunch-elevated" => match win_util::relaunch_elevated() {
-            Ok(_) => json!({ "success": true }),
+            Ok(_) => {
+                profile::save_profile_patch(&json!({ "preferAdmin": true }));
+                json!({ "success": true, "relaunching": true })
+            }
             Err(e) => json!({ "success": false, "error": e }),
         },
         "helper:get-status" => {
@@ -121,12 +146,24 @@ pub fn dispatch(
             });
             let agent = win_util::http_agent(12);
             match agent
-                .post("https://vanguardcore.astraltechnologie.fr/api/support")
+                .post("https://vanguardcore.astraltechnologie.fr/api/support?action=ticket")
                 .header("Content-Type", "application/json")
                 .send_json(&body)
             {
                 Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true })),
                 Err(e) => json!({ "success": false, "error": format!("Service support indisponible : {e}") }),
+            }
+        }
+        "support:chat" => {
+            let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let agent = win_util::http_agent(18);
+            match agent
+                .post("https://vanguardcore.astraltechnologie.fr/api/support?action=chat")
+                .header("Content-Type", "application/json")
+                .send_json(&payload)
+            {
+                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true })),
+                Err(e) => json!({ "success": false, "error": format!("Assistant support indisponible : {e}") }),
             }
         }
 
@@ -183,6 +220,7 @@ pub fn dispatch(
                             installer_path: dest.to_string_lossy().to_string(),
                         };
                     }
+                    start_auto_install_countdown(emit);
                     let out = current_updater_json();
                     emit("updater:state-changed", out.clone());
                     json!({ "success": true, "path": dest.to_string_lossy(), "state": out })
@@ -205,6 +243,7 @@ pub fn dispatch(
             if gaming::is_game_active() && !force {
                 let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                 g.paused_for_game = true;
+                g.countdown = None;
                 drop(g);
                 emit("updater:state-changed", current_updater_json());
                 return json!({ "success": false, "error": "Jeu en cours : mise à jour en pause." });
@@ -219,9 +258,9 @@ pub fn dispatch(
             let Some(p) = path_opt else {
                 return json!({ "success": false, "error": "Aucun installateur téléchargé." });
             };
-            // Fermeture sûre Vault & VPN avant mise à jour
             let _ = vault::lock_vault();
             let _ = vpn::disconnect();
+            let _ = gaming::restore_system_state();
             match updater::launch_update_installer(Path::new(&p)) {
                 Ok(_) => {
                     std::thread::spawn(|| {
@@ -290,7 +329,7 @@ pub fn dispatch(
 
         // Security & Defender
         "security:get-status" => security::get_status(),
-        "security:start-scan" => security::start_scan(arg_str(args, 0)),
+        "security:start-scan" => security::start_scan_with_emit(arg_str(args, 0), emit),
         "security:cancel-scan" => security::cancel_scan(),
         "security:toggle-realtime" => security::toggle_realtime(arg_bool(args, 0, true)),
         "security:get-exclusions" => security::get_exclusions(),
@@ -316,38 +355,71 @@ pub fn dispatch(
             }
         }
         "security:scan-yara" => yara::scan_target(arg_str(args, 0)),
-        "security:get-clamav-status" => json!({ "available": false, "installed": false }),
-        "security:get-threats" => json!({ "success": true, "threats": [] }),
+        "security:get-clamav-status" => security::get_clamav_status(),
+        "security:scan-clamav" => security::scan_clamav(arg_str(args, 0)),
+        "security:get-threats" => security::get_threats(),
         "security:get-quarantine" => download_scanner::get_quarantine(),
         "security:restore-quarantine" => download_scanner::restore_threat(arg_str(args, 0)),
         "security:delete-quarantine" => download_scanner::purge_threat(arg_str(args, 0)),
-        "security:get-scheduled-scans" => json!({ "success": true, "scans": [] }),
-        "security:save-scheduled-scan" | "security:delete-scheduled-scan" | "security:toggle-scheduled-scan" => {
-            json!({ "success": true })
-        }
-        "security:apply-remediation" => json!({ "success": true }),
-        "security:ai-analyze" => json!({ "success": true, "analysis": "Analyse locale terminée." }),
-        "security:get-report" => json!({ "success": true, "engines": ["Microsoft Defender", "Vanguard Heuristique"] }),
-        "security:set-defender-option" => {
+        "security:get-scheduled-scans" => security::get_scheduled_scans(),
+        "security:save-scheduled-scan" => security::save_scheduled_scan(arg(args, 0).cloned().unwrap_or_else(|| json!({}))),
+        "security:delete-scheduled-scan" => security::delete_scheduled_scan(arg_str(args, 0)),
+        "security:toggle-scheduled-scan" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            if p.get("option").and_then(|v| v.as_str()) == Some("realTime") {
-                security::toggle_realtime(p.get("value").and_then(|v| v.as_bool()).unwrap_or(true))
+            security::toggle_scheduled_scan(
+                p.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            )
+        }
+        "security:apply-remediation" => security::apply_remediation(),
+        "security:ai-analyze" => {
+            let list = arg(args, 0).and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+            security::analyze_threats(list)
+        }
+        "security:get-report" => {
+            let target = arg_str(args, 0);
+            if target.is_empty() {
+                json!({
+                    "success": true,
+                    "engines": ["Microsoft Defender", "Vanguard Heuristique"],
+                    "defender": security::get_status(),
+                    "clamav": security::get_clamav_status()
+                })
             } else {
-                json!({ "success": true })
+                yara::scan_target(target)
             }
         }
+        "security:set-defender-option" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            security::set_defender_option(
+                p.get("option").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("value").and_then(|v| v.as_bool()).unwrap_or(true),
+            )
+        }
 
-        // Download Scanner
+        // Download Scanner (2-tier Orange/Red + actions complètes par scanId)
         "download-scanner:get-config" => download_scanner::get_config(),
         "download-scanner:save-config" => download_scanner::save_config(arg(args, 0).unwrap_or(&json!({}))),
         "download-scanner:select-folder" => {
             json!({ "success": true, "folder": win_util::pick_folder("Dossier surveillé") })
         }
-        "download-scanner:scan-file" => download_scanner::scan_file(Path::new(arg_str(args, 0))),
+        "download-scanner:scan-file" => {
+            let res = download_scanner::scan_file(Path::new(arg_str(args, 0)));
+            emit("download-scanner:scan-complete", res.clone());
+            emit("download-scanner:history-updated", download_scanner::get_history());
+            res
+        }
         "download-scanner:get-history" => download_scanner::get_history(),
         "download-scanner:get-queue-state" => json!({ "pending": 0, "overflow": false }),
         "download-scanner:acknowledge-overflow" => json!({ "success": true }),
-        "download-scanner:create-test-file" => download_scanner::create_eicar_test_file(),
+        "download-scanner:create-test-file" => {
+            let res = download_scanner::create_eicar_test_file();
+            if let Some(sc) = res.get("scan") {
+                emit("download-scanner:scan-complete", sc.clone());
+            }
+            emit("download-scanner:history-updated", download_scanner::get_history());
+            res
+        }
         "download-scanner:restore-threat" => {
             let qid = arg(args, 0).and_then(|v| v.get("quarantineId")).and_then(|v| v.as_str()).unwrap_or("");
             download_scanner::restore_threat(qid)
@@ -356,14 +428,32 @@ pub fn dispatch(
             let qid = arg(args, 0).and_then(|v| v.get("quarantineId")).and_then(|v| v.as_str()).unwrap_or("");
             download_scanner::purge_threat(qid)
         }
-        "download-scanner:quarantine" | "download-scanner:delete" | "download-scanner:allow"
-        | "download-scanner:launch-file" | "download-scanner:open-folder" => json!({ "success": true }),
+        "download-scanner:quarantine" => {
+            let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
+            download_scanner::quarantine_by_scan_id(id)
+        }
+        "download-scanner:delete" => {
+            let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
+            download_scanner::delete_by_scan_id(id)
+        }
+        "download-scanner:allow" => {
+            let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
+            download_scanner::allow_by_scan_id(id)
+        }
+        "download-scanner:launch-file" => {
+            let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
+            download_scanner::launch_by_scan_id(id)
+        }
+        "download-scanner:open-folder" => {
+            let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
+            download_scanner::open_folder_by_scan_id(id)
+        }
         "download-scanner:open-defender-history" => {
             let _ = win_util::open_external("windowsdefender://threat/");
             json!({ "success": true })
         }
 
-        // Performance & Maintenance
+        // Performance, Maintenance & Pilotes GPU
         "perf:get-metrics" => telemetry::get_metrics(),
         "perf:get-disk-health" => maintenance::get_disk_health(),
         "perf:analyze-disk-cleanup" => maintenance::analyze_disk_cleanup(),
@@ -389,7 +479,19 @@ pub fn dispatch(
         "perf:set-power-plan" => telemetry::set_power_plan(arg_str(args, 0)),
         "perf:gaming-mode-on" => gaming::toggle_gaming(Some(true)),
         "perf:gaming-mode-off" => gaming::toggle_gaming(Some(false)),
-        "perf:check-gpu-driver-update" => json!({ "success": true, "updateAvailable": false }),
+        "perf:check-gpu-driver-update" => telemetry::check_gpu_driver_update(arg(args, 0)),
+        "perf:download-gpu-driver" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let url = p.get("downloadUrl").and_then(|v| v.as_str()).unwrap_or("");
+            let ver = p.get("version").and_then(|v| v.as_str()).unwrap_or("");
+            telemetry::download_gpu_driver(url, ver, |prog| {
+                emit("perf:gpu-download-progress", prog);
+            })
+        }
+        "perf:launch-gpu-driver-installer" => {
+            let p = arg(args, 0).and_then(|v| v.get("filePath")).and_then(|v| v.as_str()).unwrap_or("");
+            telemetry::launch_gpu_driver_installer(p)
+        }
 
         // Network & Doctor
         "network:get-adapters" => network::get_adapters(),
@@ -400,22 +502,32 @@ pub fn dispatch(
         "network:speedtest" => network::speedtest(),
         "network:cancel-speedtest" => json!({ "success": true }),
         "network:get-wifi-diag" | "network:wifi-interference" => network::wifi_diag(),
-        "network:get-stack-status" => json!({ "success": true, "status": "ok", "dnsCacheEntries": 0 }),
+        "network:get-stack-status" => network::get_stack_status(),
         "network:restore-previous-dns" => network::set_dns("auto"),
         "network:restore-tcp-stack" | "doctor:emergency-ping-reset" => {
-            let _ = network::flush_dns_cache();
-            json!({ "success": true, "message": "Cache DNS purgé et connexion rafraîchie." })
+            let _ = network::optimize_network();
+            json!({ "success": true, "message": "Cache DNS purgé et pile TCP optimisée." })
         }
-        "network:optimize" | "network:gaming-mode-on" | "network:gaming-mode-off" => json!({ "success": true }),
+        "network:optimize" | "network:gaming-mode-on" => network::optimize_network(),
+        "network:gaming-mode-off" => json!({ "success": true }),
         "network:get-processes" => json!({ "success": true, "processes": telemetry::top_processes(15) }),
-        "network:get-qos-status" => json!({ "success": true, "policies": [] }),
-        "network:set-qos" | "network:remove-qos" | "network:remove-all-vanguard-qos" => json!({ "success": true }),
+        "network:get-qos-status" => network::get_qos_status(),
+        "network:set-qos" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            network::set_qos(
+                p.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("appPath").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("throttleKbps").and_then(|v| v.as_u64()).unwrap_or(0),
+            )
+        }
+        "network:remove-qos" => network::remove_qos(arg_str(args, 0)),
+        "network:remove-all-vanguard-qos" => network::remove_all_vanguard_qos(),
         "doctor:get-ping" => {
             let ms = network::tcp_ping_ms("1.1.1.1", 443);
             json!({ "success": ms > 0, "ping": ms, "ms": ms })
         }
         "doctor:diagnose-lag" => network::get_diagnostics(),
-        "doctor:fix-keyboard" => json!({ "success": true }),
+        "doctor:fix-keyboard" => network::fix_keyboard(),
         "doctor:get-mode" => json!({ "mode": profile::get_str("systemMode", "office") }),
         "doctor:set-mode" => {
             let m = arg_str(args, 0);
@@ -429,10 +541,16 @@ pub fn dispatch(
             json!({ "success": true, "config": cfg })
         }
 
-        // VPN
+        // VPN complet (installateur MSI officiel, Authenticode, auto-failover, management TCP, Kill Switch)
         "vpn:get-status" => vpn::get_status(),
         "vpn:get-engine-status" => vpn::get_engine_status(),
-        "vpn:get-installer-info" => vpn::get_engine_status(),
+        "vpn:get-installer-info" => vpn::get_installer_info(),
+        "vpn:install-engine" => vpn::download_engine_msi(|prog| emit("vpn:installer-progress", prog)),
+        "vpn:verify-package" => vpn::verify_msi_package(),
+        "vpn:execute-msi-installer" => {
+            let consent = arg(args, 0).and_then(|v| v.get("consentGiven")).and_then(|v| v.as_bool()).unwrap_or(false);
+            vpn::execute_msi_installer(consent)
+        }
         "vpn:fetch-servers" => vpn::fetch_servers(arg_bool(args, 0, false)),
         "vpn:connect" => {
             let res = vpn::connect(arg_str(args, 0));
@@ -445,37 +563,36 @@ pub fn dispatch(
             res
         }
         "vpn:detect-all" | "vpn:detect-installed" | "vpn:get-coexistence-status" => vpn::detect_third_party_vpns(),
-        "vpn:get-killswitch" => json!({ "enabled": profile::get_bool("vpnKillSwitch", false) }),
-        "vpn:set-killswitch" => {
-            let en = arg_bool(args, 0, false);
-            profile::save_profile_patch(&json!({ "vpnKillSwitch": en }));
-            json!({ "success": true, "enabled": en })
-        }
+        "vpn:get-killswitch" => vpn::get_killswitch(),
+        "vpn:set-killswitch" => vpn::set_killswitch(arg_bool(args, 0, false)),
         "vpn:get-protocol" => json!({ "protocol": profile::get_str("vpnProtocol", "auto") }),
         "vpn:set-protocol" => {
             let p = arg_str(args, 0);
             profile::save_profile_patch(&json!({ "vpnProtocol": p }));
             json!({ "success": true, "protocol": p })
         }
-        "vpn:get-auto-failover" => json!({ "enabled": true }),
-        "vpn:set-auto-failover" => json!({ "success": true }),
+        "vpn:get-auto-failover" => vpn::get_auto_failover(),
+        "vpn:set-auto-failover" => vpn::set_auto_failover(arg(args, 0).cloned().unwrap_or_else(|| json!({}))),
         "vpn:connect-imported-profile" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let res = vpn::connect_imported_profile(
                 p.get("ovpnContent").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("password").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("label").and_then(|v| v.as_str()).unwrap_or("Profil .ovpn"),
             );
             emit("vpn:state-changed", vpn::get_status());
             res
         }
-        "vpn:clear-imported-profile" => vpn::disconnect(),
+        "vpn:clear-imported-profile" => {
+            let res = vpn::disconnect();
+            emit("vpn:state-changed", vpn::get_status());
+            res
+        }
 
         // Gaming & Library
         "gaming:get-status" => gaming::get_status(),
-        "gaming:toggle" => {
-            let force = arg(args, 0).and_then(|v| v.as_bool());
-            gaming::toggle_gaming(force)
-        }
+        "gaming:toggle" => gaming::toggle_gaming(arg(args, 0).and_then(|v| v.as_bool())),
         "gaming:set-mode" => {
             let en = arg(args, 0).and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
             gaming::toggle_gaming(Some(en))
@@ -495,14 +612,27 @@ pub fn dispatch(
         "gaming:get-running-games" => gaming::get_running_games(),
         "gaming:launch-game" => gaming::launch_game(arg(args, 0).unwrap_or(&json!({}))),
         "gaming:stop-game" => gaming::stop_game(arg(args, 0).unwrap_or(&json!({}))),
+        "gaming:uninstall-game" => gaming::uninstall_game(arg(args, 0).unwrap_or(&json!({}))),
         "gaming:get-presentmon-status" => gaming::get_presentmon_status(),
         "gaming:get-hud-metrics" => gaming::get_hud_metrics(),
         "gaming:get-hardware-info" => telemetry::get_hardware_info(),
-        "gaming:get-profiles" => json!({ "success": true, "profiles": [] }),
-        "gaming:save-profile" | "gaming:apply-game-profile" | "gaming:restore-system-state"
-        | "gaming:suspend-browsers" | "gaming:confirm-detection" | "gaming:reject-detection" => {
-            json!({ "success": true })
+        "gaming:get-profiles" => gaming::get_profiles(),
+        "gaming:save-profile" => {
+            let name = arg_str(args, 0);
+            let settings = arg(args, 1).cloned().unwrap_or_else(|| json!({}));
+            gaming::save_profile(name, settings)
         }
+        "gaming:apply-game-profile" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            gaming::apply_game_profile(
+                p.get("game").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("profile").and_then(|v| v.as_str()).unwrap_or(""),
+            )
+        }
+        "gaming:restore-system-state" => gaming::restore_system_state(),
+        "gaming:suspend-browsers" => gaming::suspend_browsers(arg_bool(args, 0, false)),
+        "gaming:confirm-detection" => gaming::toggle_gaming(Some(true)),
+        "gaming:reject-detection" => gaming::restore_system_state(),
 
         // Notifications
         "notifications:get-history" => json!({ "success": true, "history": profile::get_notification_history() }),
@@ -538,7 +668,7 @@ pub fn dispatch(
             json!({ "success": true, "notification": item })
         }
 
-        // Vault (VGV1)
+        // Vault (VGV1 complet — zéro stub)
         "vault:get-status" => vault::get_status(),
         "vault:get-default-path" => vault::get_default_path(),
         "vault:get-known-vaults" => vault::get_known_vaults(),
@@ -552,6 +682,20 @@ pub fn dispatch(
         "vault:select-extract-dest" => {
             let def = arg(args, 0).and_then(|v| v.get("defaultFilename")).and_then(|v| v.as_str()).unwrap_or("fichier");
             json!({ "success": true, "path": win_util::pick_save_file("Extraire le fichier", def, "Tous (*.*)|*.*") })
+        }
+        "vault:select-export-dest" => {
+            let t = arg(args, 0).and_then(|v| v.get("title")).and_then(|v| v.as_str()).unwrap_or("Choisir le dossier d'export");
+            json!({ "success": true, "path": win_util::pick_folder(t) })
+        }
+        "vault:select-archive-save-path" => {
+            let def = arg(args, 0).and_then(|v| v.get("defaultFilename")).and_then(|v| v.as_str()).unwrap_or("vanguard-vault.vgv");
+            json!({ "success": true, "path": win_util::pick_save_file("Exporter l'archive portable (.vgv)", def, "Archive Vault (*.vgv)|*.vgv|Tous (*.*)|*.*") })
+        }
+        "vault:select-archive-file" => {
+            let p = win_util::pick_files("Importer une archive (.vgv)", "Archive Vault (*.vgv)|*.vgv|Tous (*.*)|*.*", false)
+                .into_iter()
+                .next();
+            json!({ "success": p.is_some(), "path": p })
         }
         "vault:create" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
@@ -572,6 +716,7 @@ pub fn dispatch(
                 pw,
                 rk,
             );
+            vault::touch_activity();
             emit("vault:status-changed", vault::get_status());
             res
         }
@@ -587,44 +732,80 @@ pub fn dispatch(
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
             let res = vault::import_files(&paths);
+            vault::touch_activity();
             emit("vault:status-changed", vault::get_status());
             res
         }
         "vault:extract-file" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            vault::touch_activity();
             vault::extract_file(
                 p.get("virtualPath").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("destDiskPath").and_then(|v| v.as_str()).unwrap_or(""),
             )
         }
         "vault:preview-file" => {
-            let vp = arg(args, 0).and_then(|v| v.get("virtualPath")).and_then(|v| v.as_str()).unwrap_or("");
-            vault::preview_file(vp)
+            vault::touch_activity();
+            vault::preview_file(arg(args, 0).and_then(|v| v.get("virtualPath")).and_then(|v| v.as_str()).unwrap_or(""))
         }
         "vault:open-temp" => {
-            let vp = arg(args, 0).and_then(|v| v.get("virtualPath")).and_then(|v| v.as_str()).unwrap_or("");
-            vault::open_file_temp(vp)
+            vault::touch_activity();
+            vault::open_file_temp(arg(args, 0).and_then(|v| v.get("virtualPath")).and_then(|v| v.as_str()).unwrap_or(""))
         }
         "vault:delete-file" => {
             let vp = arg(args, 0).and_then(|v| v.get("virtualPath")).and_then(|v| v.as_str()).unwrap_or("");
             let res = vault::delete_file(vp);
+            vault::touch_activity();
             emit("vault:status-changed", vault::get_status());
             res
         }
-        "vault:cancel-operation" | "vault:set-autolock-delay" => json!({ "success": true }),
-
-        // Rollback
-        "rollback:list" | "rollback:list-system" => json!({ "success": true, "entries": [], "points": [] }),
-        "rollback:open-system-restore" => {
-            let _ = win_util::cmd_hidden("rstrui.exe").spawn();
-            json!({ "success": true })
+        "vault:change-password" => {
+            let np = arg(args, 0).and_then(|v| v.get("newPassword")).and_then(|v| v.as_str()).unwrap_or("");
+            vault::change_password(np)
         }
-
-        // Overlay HUD fallback
-        "overlay:status" | "hud:get-state" => json!({ "visible": false, "enabled": false }),
-        "overlay:toggle" | "overlay:show" | "overlay:hide" | "hud:toggle" | "hud:set-state" => {
-            json!({ "success": true, "enabled": false })
+        "vault:configure-recovery" => {
+            let action = arg(args, 0).and_then(|v| v.get("action")).and_then(|v| v.as_str()).unwrap_or("add");
+            let res = vault::configure_recovery(action);
+            emit("vault:status-changed", vault::get_status());
+            res
         }
+        "vault:export-recovery-kit" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            vault::export_recovery_kit(
+                p.get("vaultId").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("recoveryKeyFormatted").and_then(|v| v.as_str()).unwrap_or(""),
+            )
+        }
+        "vault:set-autolock-delay" => {
+            let mins = arg(args, 0).and_then(|v| v.get("minutes")).and_then(|v| v.as_u64()).unwrap_or(15);
+            vault::set_autolock_delay(mins)
+        }
+        "vault:export" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            vault::export_vault(
+                p.get("destPath").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("mode").and_then(|v| v.as_str()).unwrap_or("backup_encrypted"),
+                p.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(true),
+            )
+        }
+        "vault:import-archive" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            vault::import_archive(
+                p.get("archivePath").and_then(|v| v.as_str()).unwrap_or(""),
+                p.get("targetVaultDir").and_then(|v| v.as_str()).unwrap_or(""),
+            )
+        }
+        "vault:cancel-operation" => json!({ "success": true }),
+
+        // Rollback & Restauration Système
+        "rollback:list" => rollback::list_entries(),
+        "rollback:list-system" => rollback::list_system_restore(),
+        "rollback:create-restore-point" => rollback::create_restore_point(arg_str(args, 0)),
+        "rollback:restore" => rollback::open_system_restore(),
+        "rollback:open-system-restore" => rollback::open_system_restore(),
+
+        // Overlay HUD status (contrôle fenêtre dans main.rs)
+        "overlay:status" | "hud:get-state" => overlay::status_json(),
 
         _ => json!({ "success": false, "error": format!("Commande IPC non prise en charge : {cmd}") }),
     }

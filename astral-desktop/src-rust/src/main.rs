@@ -7,9 +7,12 @@ mod gaming;
 mod ipc;
 mod maintenance;
 mod network;
+mod overlay;
 mod profile;
+mod rollback;
 mod security;
 mod telemetry;
+mod tray;
 mod updater;
 mod vault;
 mod vpn;
@@ -17,13 +20,13 @@ mod win_util;
 mod yara;
 
 use include_dir::{Dir, include_dir};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
-use wry::{WebContext, WebViewBuilder};
+use tao::window::{Window, WindowBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 
 static DIST_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../dist");
 
@@ -33,17 +36,36 @@ const AUMID: &str = "Astral.VanguardCore.App";
 enum AppEvent {
     Ipc(String),
     Eval(String),
+    EvalOverlay(String),
+    OverlaySetVisible(bool),
+    OverlaySetClickThrough(bool),
+    ShowMain,
     Quit,
 }
 
-fn ensure_single_instance() -> bool {
+fn ensure_single_instance(wait_for_takeover: bool) -> bool {
     unsafe {
-        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows::Win32::System::Threading::CreateMutexW;
         use windows_core::HSTRING;
         let name = HSTRING::from("Local\\AstralVanguardCoreSingleInstance");
-        let _h = CreateMutexW(None, false, &name);
-        GetLastError() != ERROR_ALREADY_EXISTS
+        let max_attempts = if wait_for_takeover { 28 } else { 1 };
+        for i in 0..max_attempts {
+            let h = CreateMutexW(None, false, &name);
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            if !exists {
+                // Conserver volontairement le handle ouvert pour la durée du processus
+                std::mem::forget(h);
+                return true;
+            }
+            if let Ok(handle) = h {
+                let _ = CloseHandle(handle);
+            }
+            if i + 1 < max_attempts {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        false
     }
 }
 
@@ -74,6 +96,11 @@ fn serve_embedded(path_raw: &str) -> wry::http::Response<std::borrow::Cow<'stati
 
 fn main() {
     win_util::set_process_aumid(AUMID);
+    let args: Vec<String> = std::env::args().collect();
+    let elevated_takeover = args.iter().any(|a| a == "--elevated-takeover");
+
+    // 0. Migration transparente des données héritées Electron (idempotente, zéro écrasement)
+    profile::migrate_legacy_data_once();
 
     // 1. Auto-updater Astral : nettoyage cache + lancement silencieux si plus récent déjà téléchargé
     let udir = updater::updates_dir(&win_util::app_data_dir());
@@ -90,16 +117,14 @@ fn main() {
         }
     }
 
-    if !ensure_single_instance() {
+    if !ensure_single_instance(elevated_takeover) {
         return;
     }
-
-    let _ = download_scanner::start_watcher();
 
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let start_hidden = std::env::args().any(|a| a == "--hidden" || a == "--minimized");
+    let start_hidden = args.iter().any(|a| a == "--hidden" || a == "--minimized" || a == "--background");
     let window = WindowBuilder::new()
         .with_title("Vanguard Core")
         .with_decorations(false)
@@ -133,7 +158,7 @@ fn main() {
         .build(&window)
         .expect("Failed to create WebView2");
 
-    // Emetteur d'événements thread-safe vers le WebView
+    // Emetteur d'événements thread-safe vers le WebView principal
     let emit_proxy = proxy.clone();
     let emitter: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(move |channel: &str, payload: Value| {
         let ch_js = serde_json::to_string(channel).unwrap_or_else(|_| "\"\"".into());
@@ -143,41 +168,229 @@ fn main() {
         )));
     });
 
-    // Thread de télémétrie périodique légère (2.5s)
+    // Sentinelle téléchargements temps réel reliée directement au WebView
+    let _ = download_scanner::start_watcher_with_emit(emitter.clone());
+
+    // Icône System Tray Windows native (Shell_NotifyIconW)
     {
-        let em = emitter.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(2500));
-            let m = telemetry::get_metrics();
-            em("perf:metrics-update", m["data"].clone());
+        let p_tray = proxy.clone();
+        let em_tray = emitter.clone();
+        tray::spawn_tray(move |action| match action {
+            tray::TrayAction::Show => { let _ = p_tray.send_event(AppEvent::ShowMain); }
+            tray::TrayAction::Navigate(tab) => {
+                let _ = p_tray.send_event(AppEvent::ShowMain);
+                em_tray("navigation:go-to", json!(tab));
+            }
+            tray::TrayAction::QuickScan => {
+                let _ = p_tray.send_event(AppEvent::ShowMain);
+                em_tray("action:trigger-scan", json!("quick"));
+            }
+            tray::TrayAction::ToggleGaming => {
+                em_tray("gaming:toggle-manual", json!({}));
+            }
+            tray::TrayAction::CheckUpdate => {
+                let _ = p_tray.send_event(AppEvent::ShowMain);
+                let em2 = em_tray.clone();
+                std::thread::spawn(move || {
+                    let _ = ipc::dispatch("updater:check", &[], em2.as_ref());
+                });
+            }
+            tray::TrayAction::Quit => {
+                let _ = p_tray.send_event(AppEvent::Quit);
+            }
         });
     }
 
-    // Vérification silencieuse de mise à jour au démarrage (après 5s)
+    // Thread de télémétrie périodique (2s) + métriques Overlay HUD si visible
+    {
+        let em = emitter.clone();
+        let p_ov = proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let m = telemetry::get_metrics();
+            em("perf:metrics-update", m["data"].clone());
+            if overlay::is_visible() {
+                let hud = gaming::get_hud_metrics();
+                let data_js = serde_json::to_string(&hud).unwrap_or_else(|_| "null".into());
+                let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
+                    "window.__vgEmit && window.__vgEmit('overlay:metrics', {data_js});"
+                )));
+            }
+            // Auto-verrouillage du coffre-fort sur inactivité
+            if vault::check_autolock() {
+                em("vault:status-changed", vault::get_status());
+            }
+        });
+    }
+
+    // Thread de surveillance jeux (4s) + pause/reprise auto-updater 45s après fermeture
     {
         let em = emitter.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            let mut post_game_resume_at: Option<i64> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if let Some(started) = gaming::poll_game_watcher(&|ch, v| em(ch, v)) {
+                    if started {
+                        post_game_resume_at = None;
+                        let mut g = ipc::updater_store().lock().unwrap_or_else(|e| e.into_inner());
+                        if g.countdown.is_some() {
+                            g.countdown = None;
+                            g.paused_for_game = true;
+                            drop(g);
+                            em("updater:state-changed", ipc::current_updater_json());
+                        }
+                    } else {
+                        post_game_resume_at = Some(chrono::Utc::now().timestamp() + 45);
+                    }
+                }
+                if let Some(at) = post_game_resume_at {
+                    if chrono::Utc::now().timestamp() >= at && !gaming::is_game_active() {
+                        post_game_resume_at = None;
+                        let resume_needed = {
+                            let mut g = ipc::updater_store().lock().unwrap_or_else(|e| e.into_inner());
+                            let ready = matches!(g.state, updater::UpdaterState::Ready { .. });
+                            if g.paused_for_game && ready && !g.deferred {
+                                g.paused_for_game = false;
+                                g.countdown = Some(30);
+                                true
+                            } else {
+                                g.paused_for_game = false;
+                                false
+                            }
+                        };
+                        if resume_needed {
+                            em("updater:state-changed", ipc::current_updater_json());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Thread de compte à rebours auto-installation (1s)
+    {
+        let em = emitter.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let action = {
+                let mut g = ipc::updater_store().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(n) = g.countdown {
+                    if g.deferred || gaming::is_game_active() {
+                        g.countdown = None;
+                        None
+                    } else if n <= 1 {
+                        g.countdown = None;
+                        Some("install")
+                    } else {
+                        g.countdown = Some(n - 1);
+                        Some("tick")
+                    }
+                } else {
+                    None
+                }
+            };
+            match action {
+                Some("tick") => em("updater:state-changed", ipc::current_updater_json()),
+                Some("install") => {
+                    let _ = ipc::dispatch("updater:install", &[json!({ "forceDuringGame": false })], em.as_ref());
+                }
+                _ => {}
+            }
+        });
+    }
+
+    // Vérification silencieuse de mise à jour au démarrage (après 6s)
+    {
+        let em = emitter.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(6));
             let _ = ipc::dispatch("updater:check", &[], em.as_ref());
         });
     }
 
-    event_loop.run(move |event, _, control_flow| {
+    let mut overlay_win: Option<(Window, WebView)> = None;
+    let overlay_dir = win_util::install_dir().join("WebView2-Overlay");
+    let _ = std::fs::create_dir_all(&overlay_dir);
+
+    event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {}
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                let _ = vault::lock_vault();
-                let _ = vpn::disconnect();
-                *control_flow = ControlFlow::Exit;
+                if profile::get_bool("minimizeToTray", true) {
+                    window.set_visible(false);
+                } else {
+                    let _ = vault::lock_vault();
+                    let _ = vpn::disconnect();
+                    let _ = gaming::restore_system_state();
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::UserEvent(ev) => match ev {
+                AppEvent::ShowMain => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                }
                 AppEvent::Eval(js) => {
                     let _ = webview.evaluate_script(&js);
+                }
+                AppEvent::EvalOverlay(js) => {
+                    if let Some((_, ref ov)) = overlay_win {
+                        let _ = ov.evaluate_script(&js);
+                    }
+                }
+                AppEvent::OverlaySetVisible(show) => {
+                    overlay::set_visible(show);
+                    if show && overlay_win.is_none() {
+                        if let Ok(ow) = WindowBuilder::new()
+                            .with_title("Vanguard Overlay")
+                            .with_decorations(false)
+                            .with_transparent(true)
+                            .with_always_on_top(true)
+                            .with_resizable(false)
+                            .with_inner_size(LogicalSize::new(260.0, 110.0))
+                            .build(elwt)
+                        {
+                            #[cfg(target_os = "windows")]
+                            {
+                                use tao::platform::windows::WindowExtWindows;
+                                overlay::apply_overlay_exstyle(
+                                    ow.hwnd() as *mut std::ffi::c_void,
+                                    overlay::is_ignore_mouse(),
+                                );
+                            }
+                            let mut ow_ctx = WebContext::new(Some(overlay_dir.clone()));
+                            if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut ow_ctx)
+                                .with_custom_protocol("vanguard".into(), move |_id, req| {
+                                    let p = req.uri().path().to_string();
+                                    serve_embedded(&p)
+                                })
+                                .with_transparent(true)
+                                .with_url("http://vanguard.localhost/index.html#overlay")
+                                .build(&ow)
+                            {
+                                overlay_win = Some((ow, owv));
+                            }
+                        }
+                    } else if let Some((ref ow, _)) = overlay_win {
+                        ow.set_visible(show);
+                    }
+                    emitter("overlay:state-changed", overlay::status_json());
+                }
+                AppEvent::OverlaySetClickThrough(ignore) => {
+                    overlay::set_ignore_mouse(ignore);
+                    #[cfg(target_os = "windows")]
+                    if let Some((ref ow, _)) = overlay_win {
+                        use tao::platform::windows::WindowExtWindows;
+                        overlay::apply_overlay_exstyle(ow.hwnd() as *mut std::ffi::c_void, ignore);
+                    }
                 }
                 AppEvent::Quit => {
                     let _ = vault::lock_vault();
                     let _ = vpn::disconnect();
+                    let _ = gaming::restore_system_state();
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::Ipc(raw) => {
@@ -190,7 +403,6 @@ fn main() {
                         .cloned()
                         .unwrap_or_default();
 
-                    // Commandes fenêtre natives traitées sur le thread UI
                     match cmd {
                         "app:drag" => {
                             let _ = window.drag_window();
@@ -214,24 +426,80 @@ fn main() {
                             }
                             return;
                         }
-                        "app:close" | "app:quit" => {
+                        "app:close" => {
+                            if profile::get_bool("minimizeToTray", true) {
+                                window.set_visible(false);
+                            } else {
+                                let _ = proxy.send_event(AppEvent::Quit);
+                            }
+                            return;
+                        }
+                        "app:quit" => {
                             let _ = proxy.send_event(AppEvent::Quit);
+                            return;
+                        }
+                        "overlay:show" => {
+                            let _ = proxy.send_event(AppEvent::OverlaySetVisible(true));
+                            if id > 0 {
+                                let _ = webview.evaluate_script(&format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":true}});"
+                                ));
+                            }
+                            return;
+                        }
+                        "overlay:hide" => {
+                            let _ = proxy.send_event(AppEvent::OverlaySetVisible(false));
+                            if id > 0 {
+                                let _ = webview.evaluate_script(&format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":false}});"
+                                ));
+                            }
+                            return;
+                        }
+                        "overlay:toggle" | "hud:toggle" => {
+                            let next = args.first().and_then(|v| v.as_bool()).unwrap_or(!overlay::is_visible());
+                            let _ = proxy.send_event(AppEvent::OverlaySetVisible(next));
+                            if id > 0 {
+                                let _ = webview.evaluate_script(&format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":{next},\"enabled\":{next}}});"
+                                ));
+                            }
+                            return;
+                        }
+                        "hud:set-state" => {
+                            let next = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+                            let _ = proxy.send_event(AppEvent::OverlaySetVisible(next));
+                            if id > 0 {
+                                let _ = webview.evaluate_script(&format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"enabled\":{next}}});"
+                                ));
+                            }
+                            return;
+                        }
+                        "overlay:set-ignore-mouse-events" => {
+                            let ignore = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
+                            let _ = proxy.send_event(AppEvent::OverlaySetClickThrough(ignore));
                             return;
                         }
                         _ => {}
                     }
 
-                    // Autres commandes exécutées dans un thread worker pour ne jamais figer l'UI
                     let cmd_own = cmd.to_string();
                     let em = emitter.clone();
                     let p_eval = proxy.clone();
                     std::thread::spawn(move || {
                         let res = ipc::dispatch(&cmd_own, &args, em.as_ref());
+                        let should_quit_for_elev = cmd_own == "admin:relaunch-elevated"
+                            && res.get("relaunching").and_then(|v| v.as_bool()).unwrap_or(false);
                         if id > 0 {
                             let res_js = serde_json::to_string(&res).unwrap_or_else(|_| "null".into());
                             let _ = p_eval.send_event(AppEvent::Eval(format!(
                                 "window.__vgResolve && window.__vgResolve({id}, true, {res_js});"
                             )));
+                        }
+                        if should_quit_for_elev {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            let _ = p_eval.send_event(AppEvent::Quit);
                         }
                     });
                 }

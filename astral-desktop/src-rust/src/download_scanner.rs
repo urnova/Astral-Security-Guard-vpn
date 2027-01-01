@@ -1,11 +1,12 @@
-// Sentinelle de téléchargements temps réel (notify + heuristique/YARA + quarantaine 2 niveaux)
+// Sentinelle de téléchargements temps réel (notify + politique 2 niveaux Orange/Rouge + index scanId complet)
 
 use crate::{profile, win_util, yara};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const EICAR_STR: &str =
@@ -13,6 +14,109 @@ const EICAR_STR: &str =
 
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
+static SCAN_INDEX: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+static ALLOWLIST: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn scan_index() -> &'static Mutex<HashMap<String, Value>> {
+    SCAN_INDEX.get_or_init(|| {
+        let mut map = HashMap::new();
+        if let Ok(raw) = fs::read_to_string(history_path()) {
+            if let Ok(items) = serde_json::from_str::<Vec<Value>>(&raw) {
+                for it in items {
+                    if let Some(id) = it.get("scanId").and_then(|v| v.as_str()) {
+                        map.insert(id.to_string(), it);
+                    }
+                }
+            }
+        }
+        Mutex::new(map)
+    })
+}
+
+fn allowed_downloads_path() -> PathBuf {
+    win_util::app_data_dir().join("allowed_downloads.json")
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Some(hex::encode(h.finalize()))
+}
+
+fn load_allowlist_entries() -> Vec<Value> {
+    let mut entries: Vec<Value> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let roaming = win_util::app_data_dir()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(win_util::app_data_dir);
+    let candidates = [
+        allowed_downloads_path(),
+        roaming.join("AstralVanguard").join("allowed_downloads.json"),
+    ];
+
+    for fp in candidates {
+        if let Ok(raw) = fs::read_to_string(&fp) {
+            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw) {
+                for item in arr {
+                    let cp = item["canonicalPath"].as_str().unwrap_or("").to_lowercase();
+                    let sh = item["sha256"].as_str().unwrap_or("").to_lowercase();
+                    let key = format!("{cp}|{sh}");
+                    if (!cp.is_empty() || !sh.is_empty()) && seen_keys.insert(key) {
+                        entries.push(item);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fusionner les éventuels chemins hérités de profile.json -> scannerAllowlist
+    if let Some(arr) = profile::load_profile()
+        .get("scannerAllowlist")
+        .and_then(|v| v.as_array())
+    {
+        for x in arr {
+            if let Some(s) = x.as_str() {
+                let lc = s.to_lowercase();
+                let key = format!("{lc}|");
+                if !lc.is_empty() && seen_keys.insert(key) {
+                    entries.push(json!({
+                        "sha256": "",
+                        "canonicalPath": s,
+                        "fileName": Path::new(s).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                        "allowedAtUtc": chrono::Utc::now().to_rfc3339()
+                    }));
+                }
+            }
+        }
+    }
+
+    entries
+}
+
+fn save_allowlist_entries(entries: &[Value]) {
+    if let Ok(s) = serde_json::to_string_pretty(entries) {
+        let _ = fs::write(allowed_downloads_path(), s);
+    }
+}
+
+fn allowlist() -> &'static Mutex<HashSet<String>> {
+    ALLOWLIST.get_or_init(|| {
+        let mut set = HashSet::new();
+        for item in load_allowlist_entries() {
+            if let Some(cp) = item["canonicalPath"].as_str().filter(|s| !s.is_empty()) {
+                set.insert(cp.to_lowercase());
+            }
+            if let Some(sh) = item["sha256"].as_str().filter(|s| !s.is_empty()) {
+                set.insert(format!("sha256:{}", sh.to_lowercase()));
+            }
+        }
+        Mutex::new(set)
+    })
+}
 
 fn quarantine_dir() -> PathBuf {
     let d = win_util::app_data_dir().join("quarantine");
@@ -59,11 +163,19 @@ pub fn get_history() -> Value {
 }
 
 fn append_history(entry: Value) {
+    if let Some(id) = entry.get("scanId").and_then(|v| v.as_str()) {
+        if let Ok(mut idx) = scan_index().lock() {
+            idx.insert(id.to_string(), entry.clone());
+        }
+    }
     let _g = HISTORY_LOCK.lock().ok();
     let mut items: Vec<Value> = fs::read_to_string(history_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    if let Some(id) = entry.get("scanId").and_then(|v| v.as_str()) {
+        items.retain(|x| x.get("scanId").and_then(|v| v.as_str()) != Some(id));
+    }
     items.insert(0, entry);
     items.truncate(100);
     if let Ok(s) = serde_json::to_string_pretty(&items) {
@@ -71,10 +183,39 @@ fn append_history(entry: Value) {
     }
 }
 
+fn update_scan_status(scan_id: &str, status: &str, quarantine_id: Option<String>) -> Option<Value> {
+    let updated = {
+        let mut idx = scan_index().lock().ok()?;
+        let entry = idx.get_mut(scan_id)?;
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("status".into(), json!(status));
+            if let Some(qid) = quarantine_id {
+                obj.insert("quarantineId".into(), json!(qid));
+            }
+        }
+        entry.clone()
+    };
+    append_history(updated.clone());
+    Some(updated)
+}
+
+fn lock_suspicious_exec(path: &Path) {
+    let _ = win_util::cmd_hidden("icacls")
+        .args([&path.to_string_lossy().to_string(), "/deny", "*S-1-1-0:(X)"])
+        .output();
+}
+
+fn unlock_suspicious_exec(path: &Path) {
+    let _ = win_util::cmd_hidden("icacls")
+        .args([&path.to_string_lossy().to_string(), "/remove:d", "*S-1-1-0"])
+        .output();
+}
+
 pub fn quarantine_file(path: &Path, reason: &str) -> Result<String, String> {
     if !path.exists() {
         return Err("Fichier introuvable.".into());
     }
+    unlock_suspicious_exec(path);
     let id = uuid::Uuid::new_v4().to_string();
     let q_file = quarantine_dir().join(format!("{id}.vanguard_quarantine"));
     let meta_file = quarantine_dir().join(format!("{id}.meta.json"));
@@ -83,9 +224,9 @@ pub fn quarantine_file(path: &Path, reason: &str) -> Result<String, String> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    fs::rename(path, &q_file).or_else(|_| {
-        fs::copy(path, &q_file).and_then(|_| fs::remove_file(path))
-    }).map_err(|e| e.to_string())?;
+    fs::rename(path, &q_file)
+        .or_else(|_| fs::copy(path, &q_file).and_then(|_| fs::remove_file(path)))
+        .map_err(|e| e.to_string())?;
 
     let meta = json!({
         "id": id,
@@ -112,6 +253,7 @@ pub fn get_quarantine() -> Value {
             }
         }
     }
+    items.sort_by(|a, b| b["quarantinedAt"].as_i64().cmp(&a["quarantinedAt"].as_i64()));
     json!({ "success": true, "items": items, "quarantine": items })
 }
 
@@ -128,11 +270,11 @@ pub fn restore_threat(quarantine_id: &str) -> Value {
     if orig.is_empty() {
         return json!({ "success": false, "error": "Chemin d'origine manquant." });
     }
-    let res = fs::rename(&q_file, orig).or_else(|_| {
-        fs::copy(&q_file, orig).and_then(|_| fs::remove_file(&q_file))
-    });
+    let res = fs::rename(&q_file, orig)
+        .or_else(|_| fs::copy(&q_file, orig).and_then(|_| fs::remove_file(&q_file)));
     match res {
         Ok(_) => {
+            unlock_suspicious_exec(Path::new(orig));
             let _ = fs::remove_file(&meta_file);
             json!({ "success": true, "restoredPath": orig })
         }
@@ -148,10 +290,128 @@ pub fn purge_threat(quarantine_id: &str) -> Value {
     json!({ "success": true })
 }
 
+pub fn quarantine_by_scan_id(scan_id: &str) -> Value {
+    let entry = scan_index().lock().ok().and_then(|m| m.get(scan_id).cloned());
+    let Some(e) = entry else {
+        return json!({ "success": false, "error": "Analyse introuvable." });
+    };
+    let fp = e["filePath"].as_str().unwrap_or("");
+    let reason = e["reason"].as_str().unwrap_or("Mis en quarantaine par l'utilisateur");
+    match quarantine_file(Path::new(fp), reason) {
+        Ok(qid) => {
+            let _ = update_scan_status(scan_id, "quarantined", Some(qid.clone()));
+            json!({ "success": true, "scanId": scan_id, "quarantineId": qid })
+        }
+        Err(err) => json!({ "success": false, "error": err }),
+    }
+}
+
+pub fn delete_by_scan_id(scan_id: &str) -> Value {
+    let entry = scan_index().lock().ok().and_then(|m| m.get(scan_id).cloned());
+    let Some(e) = entry else {
+        return json!({ "success": false, "error": "Analyse introuvable." });
+    };
+    let fp = PathBuf::from(e["filePath"].as_str().unwrap_or(""));
+    if fp.exists() {
+        unlock_suspicious_exec(&fp);
+        if let Err(err) = fs::remove_file(&fp) {
+            return json!({ "success": false, "error": err.to_string() });
+        }
+    }
+    let _ = update_scan_status(scan_id, "deleted", None);
+    json!({ "success": true, "scanId": scan_id })
+}
+
+pub fn allow_by_scan_id(scan_id: &str) -> Value {
+    let entry = scan_index().lock().ok().and_then(|m| m.get(scan_id).cloned());
+    let Some(e) = entry else {
+        return json!({ "success": false, "error": "Analyse introuvable." });
+    };
+    let fp = e["filePath"].as_str().unwrap_or("");
+    let path_obj = Path::new(fp);
+    unlock_suspicious_exec(path_obj);
+    let sha = sha256_file_hex(path_obj).unwrap_or_default();
+    if let Ok(mut al) = allowlist().lock() {
+        al.insert(fp.to_lowercase());
+        if !sha.is_empty() {
+            al.insert(format!("sha256:{}", sha.to_lowercase()));
+        }
+    }
+    // Persister au format rétrocompatible Electron allowed_downloads.json
+    let mut entries = load_allowlist_entries();
+    let fp_lc = fp.to_lowercase();
+    entries.retain(|x| x["canonicalPath"].as_str().unwrap_or("").to_lowercase() != fp_lc);
+    entries.push(json!({
+        "sha256": sha,
+        "canonicalPath": fp,
+        "fileName": path_obj.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        "allowedAtUtc": chrono::Utc::now().to_rfc3339()
+    }));
+    save_allowlist_entries(&entries);
+    let saved_paths: Vec<String> = entries
+        .iter()
+        .filter_map(|x| x["canonicalPath"].as_str().map(|s| s.to_lowercase()))
+        .collect();
+    profile::save_profile_patch(&json!({ "scannerAllowlist": saved_paths }));
+    let _ = update_scan_status(scan_id, "allowed", None);
+    json!({ "success": true, "scanId": scan_id })
+}
+
+pub fn launch_by_scan_id(scan_id: &str) -> Value {
+    let entry = scan_index().lock().ok().and_then(|m| m.get(scan_id).cloned());
+    let Some(e) = entry else {
+        return json!({ "success": false, "error": "Analyse introuvable." });
+    };
+    let fp = e["filePath"].as_str().unwrap_or("");
+    let p = Path::new(fp);
+    if !p.exists() {
+        return json!({ "success": false, "error": "Fichier introuvable." });
+    }
+    unlock_suspicious_exec(p);
+    match win_util::cmd_hidden("explorer.exe").arg(fp).spawn() {
+        Ok(_) => json!({ "success": true }),
+        Err(err) => json!({ "success": false, "error": err.to_string() }),
+    }
+}
+
+pub fn open_folder_by_scan_id(scan_id: &str) -> Value {
+    let entry = scan_index().lock().ok().and_then(|m| m.get(scan_id).cloned());
+    let Some(e) = entry else {
+        return json!({ "success": false, "error": "Analyse introuvable." });
+    };
+    let fp = Path::new(e["filePath"].as_str().unwrap_or(""));
+    let arg = if fp.exists() {
+        format!("/select,\"{}\"", fp.to_string_lossy())
+    } else {
+        fp.parent().unwrap_or_else(|| Path::new(".")).to_string_lossy().to_string()
+    };
+    match win_util::cmd_hidden("explorer.exe").raw_arg(&arg).spawn() {
+        Ok(_) => json!({ "success": true }),
+        Err(err) => json!({ "success": false, "error": err.to_string() }),
+    }
+}
+
 pub fn scan_file(path: &Path) -> Value {
     if !path.exists() {
         return json!({ "success": false, "error": "Fichier introuvable." });
     }
+    let path_lc = path.to_string_lossy().to_lowercase();
+    let file_sha = sha256_file_hex(path).map(|s| format!("sha256:{}", s.to_lowercase()));
+    let is_allowed = allowlist()
+        .lock()
+        .ok()
+        .map(|a| a.contains(&path_lc) || file_sha.as_ref().map(|h| a.contains(h)).unwrap_or(false))
+        .unwrap_or(false);
+    if is_allowed {
+        return json!({
+            "success": true,
+            "status": "allowed",
+            "verdict": "clean",
+            "filePath": path.to_string_lossy().to_string(),
+            "fileName": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        });
+    }
+
     let mut res = yara::scan_file_heuristics(path);
     let scan_id = uuid::Uuid::new_v4().to_string();
     let is_threat = res["isThreat"].as_bool().unwrap_or(false);
@@ -163,6 +423,9 @@ pub fn scan_file(path: &Path) -> Value {
         if let Ok(qid) = quarantine_file(path, &reason) {
             quarantine_id = Some(qid);
         }
+    } else if is_suspicious {
+        // Politique Orange : verrou temporaire d'exécution réversible
+        lock_suspicious_exec(path);
     }
 
     if let Some(obj) = res.as_object_mut() {
@@ -196,7 +459,7 @@ pub fn create_eicar_test_file() -> Value {
     }
 }
 
-pub fn start_watcher() -> Result<(), String> {
+pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> Result<(), String> {
     if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -230,12 +493,18 @@ pub fn start_watcher() -> Result<(), String> {
             if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
                 for p in ev.paths {
                     let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    if name.ends_with(".crdownload") || name.ends_with(".part") || name.ends_with(".tmp") {
+                    if name.ends_with(".crdownload") || name.ends_with(".part") || name.ends_with(".tmp") || name.ends_with(".opdownload") {
                         continue;
                     }
                     if p.is_file() {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        let _ = scan_file(&p);
+                        std::thread::sleep(std::time::Duration::from_millis(280));
+                        let res = scan_file(&p);
+                        let notify_clean = get_config()["notifyOnClean"].as_bool().unwrap_or(false);
+                        let verdict = res["verdict"].as_str().unwrap_or("clean");
+                        if verdict != "clean" || notify_clean {
+                            emit("download-scanner:scan-complete", res);
+                        }
+                        emit("download-scanner:history-updated", get_history());
                     }
                 }
             }
@@ -243,3 +512,6 @@ pub fn start_watcher() -> Result<(), String> {
     });
     Ok(())
 }
+
+// Import trait CommandExt pour raw_arg sur explorer /select
+use std::os::windows::process::CommandExt;

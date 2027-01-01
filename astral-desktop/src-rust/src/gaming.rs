@@ -1,14 +1,37 @@
-// Bibliothèque multi-lanceurs (Steam, Epic, EA, Ubisoft, GOG, Battle.net, Riot, Rockstar, Xbox, Minecraft, Roblox),
-// détection des jeux lancés (sysinfo) et Boost de session réversible.
+// Bibliothèque multi-lanceurs complète (Steam, Epic, EA, Ubisoft, GOG, Battle.net, Riot, Rockstar, Xbox, Minecraft, Roblox),
+// extraction d'icônes natives en cache, détection jeux actifs avec anti-rebond, suspension/reprise navigateurs réelle
+// (NtSuspendProcess / NtResumeProcess), profils par jeu, désinstallation, et lecture FPS PresentMon.
 
 use crate::{profile, telemetry, win_util};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Child;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use sysinfo::System;
 
 static GAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CURRENT_GAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static SUSPENDED_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static PRESENTMON_PROC: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static LAST_FPS: AtomicU32 = AtomicU32::new(0);
+static GAMES_CACHE: OnceLock<Mutex<Option<Vec<Value>>>> = OnceLock::new();
+static MISS_STREAK: AtomicU32 = AtomicU32::new(0);
+
+fn current_game_cell() -> &'static Mutex<Option<String>> {
+    CURRENT_GAME.get_or_init(|| Mutex::new(None))
+}
+fn suspended_pids() -> &'static Mutex<Vec<u32>> {
+    SUSPENDED_PIDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+fn presentmon_cell() -> &'static Mutex<Option<Child>> {
+    PRESENTMON_PROC.get_or_init(|| Mutex::new(None))
+}
+fn games_cache() -> &'static Mutex<Option<Vec<Value>>> {
+    GAMES_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 pub fn is_game_active() -> bool {
     GAMING_ACTIVE.load(Ordering::SeqCst)
@@ -62,26 +85,180 @@ pub fn set_auto_detect(enabled: bool) -> Value {
 
 pub fn get_status() -> Value {
     let active = is_game_active();
+    let cur = current_game_cell().lock().ok().and_then(|g| g.clone());
     json!({
         "active": active,
         "gamingActive": active,
-        "currentGame": Value::Null,
-        "settings": get_settings()
+        "currentGame": cur,
+        "fps": LAST_FPS.load(Ordering::Relaxed),
+        "settings": get_settings(),
+        "suspendedBrowsersCount": suspended_pids().lock().ok().map(|v| v.len()).unwrap_or(0)
     })
+}
+
+pub fn get_profiles() -> Value {
+    let map = profile::load_profile()
+        .get("gameProfiles")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    json!({ "success": true, "profiles": map })
+}
+
+pub fn save_profile(name: &str, settings: Value) -> Value {
+    let mut list = get_profiles()["profiles"].as_array().cloned().unwrap_or_default();
+    let entry = json!({ "name": name, "settings": settings, "updatedAt": chrono::Utc::now().to_rfc3339() });
+    if let Some(pos) = list.iter().position(|x| x["name"].as_str() == Some(name)) {
+        list[pos] = entry;
+    } else {
+        list.push(entry);
+    }
+    profile::save_profile_patch(&json!({ "gameProfiles": list }));
+    json!({ "success": true, "profiles": list })
+}
+
+pub fn apply_game_profile(game: &str, profile_name: &str) -> Value {
+    let mut map = profile::load_profile()
+        .get("appliedGameProfiles")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(game.to_string(), json!(profile_name));
+    profile::save_profile_patch(&json!({ "appliedGameProfiles": map }));
+    json!({ "success": true, "game": game, "profile": profile_name })
+}
+
+// Suspension / reprise réelle des processus via ntdll NtSuspendProcess / NtResumeProcess
+fn nt_suspend_or_resume(pid: u32, suspend: bool) -> bool {
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+        use windows_core::s;
+
+        let Ok(ntdll) = GetModuleHandleA(s!("ntdll.dll")) else { return false };
+        let proc_name = if suspend { s!("NtSuspendProcess") } else { s!("NtResumeProcess") };
+        let Some(addr) = GetProcAddress(ntdll, proc_name) else { return false };
+        type NtFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
+        let func: NtFn = std::mem::transmute(addr);
+
+        let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else { return false };
+        let status = func(handle);
+        let _ = CloseHandle(handle);
+        status == 0
+    }
+}
+
+pub fn suspend_browsers(suspend: bool) -> Value {
+    let browser_names = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe"];
+    if suspend {
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let mut newly = Vec::new();
+        let mut guard = suspended_pids().lock().unwrap_or_else(|e| e.into_inner());
+        for (pid, p) in sys.processes() {
+            let n = p.name().to_string_lossy().to_lowercase();
+            let pid_u = pid.as_u32();
+            if browser_names.contains(&n.as_str()) && !guard.contains(&pid_u) {
+                if nt_suspend_or_resume(pid_u, true) {
+                    guard.push(pid_u);
+                    newly.push(pid_u);
+                }
+            }
+        }
+        return json!({ "success": true, "suspended": true, "count": newly.len(), "totalSuspended": guard.len() });
+    } else {
+        let pids: Vec<u32> = {
+            let mut guard = suspended_pids().lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        let mut resumed = 0u32;
+        for pid in pids {
+            if nt_suspend_or_resume(pid, false) {
+                resumed += 1;
+            }
+        }
+        return json!({ "success": true, "suspended": false, "resumed": resumed });
+    }
+}
+
+pub fn stop_presentmon() {
+    if let Some(mut child) = presentmon_cell().lock().ok().and_then(|mut g| g.take()) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    LAST_FPS.store(0, Ordering::Relaxed);
+}
+
+pub fn start_presentmon_for_pid(pid: u32) {
+    stop_presentmon();
+    let exe = win_util::bin_dir().join("PresentMon-x64.exe");
+    if !exe.exists() {
+        return;
+    }
+    let child = win_util::cmd_hidden(&exe.to_string_lossy())
+        .args(["--process_id", &pid.to_string(), "--output_stdout", "--stop_existing_session"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut ch) = child {
+        if let Some(stdout) = ch.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().flatten() {
+                    // Colonne msBetweenPresents (CSV PresentMon)
+                    let cols: Vec<&str> = line.split(',').collect();
+                    if cols.len() > 7 {
+                        if let Ok(ms) = cols[7].trim().parse::<f64>() {
+                            if ms > 0.5 && ms < 1000.0 {
+                                let fps = (1000.0 / ms).round().clamp(1.0, 999.0) as u32;
+                                LAST_FPS.store(fps, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if let Ok(mut g) = presentmon_cell().lock() {
+            *g = Some(ch);
+        }
+    }
+}
+
+pub fn restore_system_state() -> Value {
+    let _ = suspend_browsers(false);
+    stop_presentmon();
+    GAMING_ACTIVE.store(false, Ordering::SeqCst);
+    if let Ok(mut g) = current_game_cell().lock() {
+        *g = None;
+    }
+    json!({ "success": true, "restored": true, "gamingActive": false })
 }
 
 pub fn toggle_gaming(force: Option<bool>) -> Value {
     let next = force.unwrap_or(!is_game_active());
     GAMING_ACTIVE.store(next, Ordering::SeqCst);
     if next {
-        let _ = telemetry::empty_working_sets();
+        if get_settings()["autoRamClean"].as_bool().unwrap_or(true) {
+            let _ = telemetry::empty_working_sets();
+        }
+        if get_settings()["suspendBrowsers"].as_bool().unwrap_or(false) {
+            let _ = suspend_browsers(true);
+        }
+    } else {
+        let _ = restore_system_state();
     }
     json!({ "success": true, "active": next, "gamingActive": next })
 }
 
 pub fn get_presentmon_status() -> Value {
     let p = win_util::bin_dir().join("PresentMon-x64.exe");
-    json!({ "success": true, "available": p.exists(), "installed": p.exists(), "path": p.to_string_lossy() })
+    json!({
+        "success": true,
+        "available": p.exists(),
+        "installed": p.exists(),
+        "path": p.to_string_lossy(),
+        "fps": LAST_FPS.load(Ordering::Relaxed)
+    })
 }
 
 pub fn get_hud_metrics() -> Value {
@@ -90,19 +267,243 @@ pub fn get_hud_metrics() -> Value {
         "success": true,
         "cpu": m["data"]["cpuPercent"],
         "ram": m["data"]["ramPercent"],
-        "fps": 0,
+        "fps": LAST_FPS.load(Ordering::Relaxed),
         "gamingActive": is_game_active()
     })
 }
 
-fn scan_steam_games(out: &mut Vec<Value>) {
+fn icon_cache_dir() -> PathBuf {
+    let d = win_util::app_data_dir().join("icon-cache");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
+fn extract_icon_data_url(id: &str, exe_path: &str) -> Option<String> {
+    if exe_path.is_empty() || !Path::new(exe_path).exists() {
+        return None;
+    }
+    let safe_id: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let png_path = icon_cache_dir().join(format!("{safe_id}.png"));
+    if !png_path.exists() {
+        let esc_exe = exe_path.replace('\'', "''");
+        let esc_png = png_path.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Drawing; $i=[System.Drawing.Icon]::ExtractAssociatedIcon('{esc_exe}'); if($i){{$b=$i.ToBitmap(); $b.Save('{esc_png}', [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); $i.Dispose()}}"
+        );
+        let _ = win_util::run_ps(&ps);
+    }
+    if let Ok(bytes) = fs::read(&png_path) {
+        if !bytes.is_empty() {
+            use base64::Engine;
+            return Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)));
+        }
+    }
+    None
+}
+
+const NON_GAME_STEAM_APPIDS: &[&str] = &[
+    "431960",  // Wallpaper Engine
+    "993090",  // Lossless Scaling
+    "629520",  // Soundpad
+    "1905180", // OBS Studio
+    "365670",  // Blender
+    "431730",  // Aseprite
+    "223850",  // 3DMark
+    "231350",  // PCMark 8
+    "966610",  // FPS Monitor
+    "1068820", // OVR Toolkit
+    "1009850", // OVR Advanced Settings
+    "1829350", // OVR Advanced Settings (alt)
+    "1366800", // Crosshair X
+    "388080",  // Borderless Gaming
+    "367670",  // Controller Companion
+    "250820",  // SteamVR
+    "400040",  // ShareX
+    "227260",  // DisplayFusion
+    "382110",  // Virtual Desktop
+    "243870",  // Source SDK
+    "228980",  // Steamworks Common Redistributables
+    "1070560", // Steam Linux Runtime
+    "1391110", // Steam Linux Runtime 2
+    "1628350", // Steam Linux Runtime 3
+    "1325860", // VTube Studio
+    "1174370", // LIV
+    "449960",  // VoiceMod
+    "1162520", // TranslucentTB
+];
+
+const NON_GAME_KEYWORDS: &[&str] = &[
+    "wallpaper engine",
+    "wallpaper_engine",
+    "lossless scaling",
+    "soundpad",
+    "obs studio",
+    "blender",
+    "aseprite",
+    "3dmark",
+    "pcmark",
+    "fps monitor",
+    "ovr toolkit",
+    "ovr advanced",
+    "crosshair x",
+    "borderless gaming",
+    "controller companion",
+    "steamvr",
+    "steamworks",
+    "proton",
+    "redistributable",
+    "directx",
+    "vcredist",
+    "sharex",
+    "displayfusion",
+    "virtual desktop",
+    "vtube studio",
+    "voicemod",
+    "translucenttb",
+    "lively wallpaper",
+    "rainmeter",
+    "fancontrol",
+    "msi afterburner",
+    "rivatuner",
+    "dedicated server",
+    "mod tools",
+    "creation kit",
+    "authoring tools",
+    "soundtrack",
+    "artbook",
+    "sdk",
+    "devkit",
+    "benchmark",
+];
+
+const NON_GAME_PROCESS_MARKERS: &[&str] = &[
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "ui32.exe",
+    "webwallpaper32.exe",
+    "losslessscaling.exe",
+    "soundpad.exe",
+    "obs64.exe",
+    "blender.exe",
+    "aseprite.exe",
+    "crosshairx.exe",
+    "vrmonitor.exe",
+    "vrserver.exe",
+    "vrcompositor.exe",
+    "steamwebhelper.exe",
+    "epicwebhelper.exe",
+    "upc.exe",
+    "ubisoftconnect.exe",
+    "eadesktop.exe",
+    "riotclientservices.exe",
+    "battle.net.exe",
+    "rockstarservice.exe",
+    "socialclubhelper.exe",
+    "launcher",
+    "helper",
+    "crash",
+    "unins",
+    "setup",
+    "updater",
+    "easyanticheat",
+    "beservice",
+    "vgc.exe",
+    "vgtray.exe",
+    "redist",
+];
+
+fn is_non_game_app(app_id: Option<&str>, name: &str, install_dir: &str) -> bool {
+    if let Some(id) = app_id {
+        if NON_GAME_STEAM_APPIDS.contains(&id.trim()) {
+            return true;
+        }
+    }
+    let nl = name.to_lowercase();
+    let dl = install_dir.to_lowercase();
+    NON_GAME_KEYWORDS.iter().any(|kw| nl.contains(kw) || dl.contains(kw))
+}
+
+fn is_non_game_process(proc_name: &str, exe_path: &str) -> bool {
+    let pn = proc_name.to_lowercase();
+    let ep = exe_path.to_lowercase();
+    if NON_GAME_PROCESS_MARKERS.iter().any(|m| pn.contains(m)) {
+        return true;
+    }
+    NON_GAME_KEYWORDS.iter().any(|kw| ep.contains(kw))
+}
+
+fn find_steam_local_icon(steam_root: &Path, appid: &str) -> Option<String> {
+    use base64::Engine;
+    let lc = steam_root.join("appcache").join("librarycache");
+    let mut candidates = vec![
+        lc.join(format!("{appid}_icon.jpg")),
+        lc.join(appid).join("icon.jpg"),
+        lc.join(format!("{appid}_header.jpg")),
+        lc.join(appid).join("header.jpg"),
+    ];
+    let sub = lc.join(appid);
+    if sub.is_dir() {
+        if let Ok(entries) = fs::read_dir(&sub) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if name.contains("icon") && (name.ends_with(".jpg") || name.ends_with(".png")) {
+                    candidates.insert(0, e.path());
+                }
+            }
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            if let Ok(bytes) = fs::read(&cand) {
+                if !bytes.is_empty() && bytes.len() <= 512 * 1024 {
+                    let mime = if cand.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("png")).unwrap_or(false) {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    };
+                    return Some(format!(
+                        "data:{mime};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_largest_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    let Ok(entries) = fs::read_dir(dir) else { return None };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_file() && p.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("exe")).unwrap_or(false) {
+            let nl = e.file_name().to_string_lossy().to_lowercase();
+            if is_non_game_process(&nl, &p.to_string_lossy()) {
+                continue;
+            }
+            if let Ok(m) = fs::metadata(&p) {
+                if best.as_ref().map(|(sz, _)| m.len() > *sz).unwrap_or(true) {
+                    best = Some((m.len(), p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn scan_steam_games(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
     let roots = [
         PathBuf::from(r"C:\Program Files (x86)\Steam"),
         PathBuf::from(r"C:\Program Files\Steam"),
     ];
+    let mut steam_root: Option<PathBuf> = None;
     let mut libraries = Vec::new();
     for r in roots {
         if r.exists() {
+            if steam_root.is_none() {
+                steam_root = Some(r.clone());
+            }
             libraries.push(r.join("steamapps"));
             let vdf = r.join("steamapps").join("libraryfolders.vdf");
             if let Ok(txt) = fs::read_to_string(&vdf) {
@@ -144,26 +545,38 @@ fn scan_steam_games(out: &mut Vec<Value>) {
                 }
             }
             if !appid.is_empty() && !title.is_empty() {
-                let lc = title.to_lowercase();
-                if lc.contains("steamworks") || lc.contains("proton") || lc.contains("redistributable") {
+                let dir = lib.join("common").join(&installdir);
+                let dir_str = dir.to_string_lossy().to_string();
+                if is_non_game_app(Some(&appid), &title, &dir_str) {
                     continue;
                 }
-                let dir = lib.join("common").join(&installdir);
+                let id = format!("steam:{appid}");
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let icon = steam_root
+                    .as_deref()
+                    .and_then(|sr| find_steam_local_icon(sr, &appid))
+                    .or_else(|| {
+                        find_largest_exe_in_dir(&dir)
+                            .and_then(|exe| extract_icon_data_url(&id, &exe.to_string_lossy()))
+                    });
                 out.push(json!({
-                    "id": format!("steam:{appid}"),
+                    "id": id,
                     "name": title,
                     "launcher": "Steam",
                     "appId": appid,
-                    "installDir": dir.to_string_lossy().to_string(),
+                    "installDir": dir_str,
                     "launchUrl": format!("steam://rungameid/{appid}"),
-                    "iconUrl": Value::Null
+                    "uninstallUrl": format!("steam://uninstall/{appid}"),
+                    "iconUrl": icon
                 }));
             }
         }
     }
 }
 
-fn scan_epic_games(out: &mut Vec<Value>) {
+fn scan_epic_games(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
     let manifest_dir = PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
     if let Ok(entries) = fs::read_dir(&manifest_dir) {
         for e in entries.flatten() {
@@ -178,20 +591,32 @@ fn scan_epic_games(out: &mut Vec<Value>) {
             let loc = v.get("InstallLocation").and_then(|x| x.as_str()).unwrap_or("");
             let exe = v.get("LaunchExecutable").and_then(|x| x.as_str()).unwrap_or("");
             if !title.is_empty() && !app_name.is_empty() {
+                if is_non_game_app(Some(app_name), title, loc) {
+                    continue;
+                }
+                let id = format!("epic:{app_name}");
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let exe_path = if !loc.is_empty() && !exe.is_empty() {
+                    Path::new(loc).join(exe).to_string_lossy().to_string()
+                } else {
+                    String::new()
+                };
+                let icon = extract_icon_data_url(&id, &exe_path);
                 out.push(json!({
-                    "id": format!("epic:{app_name}"),
+                    "id": id,
                     "name": title,
                     "launcher": "Epic Games",
                     "appId": app_name,
                     "installDir": loc,
-                    "exePath": if !loc.is_empty() && !exe.is_empty() { Path::new(loc).join(exe).to_string_lossy().to_string() } else { "".into() },
+                    "exePath": exe_path,
                     "launchUrl": format!("com.epicgames.launcher://apps/{app_name}?action=launch&silent=true"),
-                    "iconUrl": Value::Null
+                    "iconUrl": icon
                 }));
             }
         }
     }
-    // Fallback EGLv2 LauncherInstalled.dat
     let dat = PathBuf::from(r"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat");
     if let Ok(raw) = fs::read_to_string(&dat) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -203,13 +628,20 @@ fn scan_epic_games(out: &mut Vec<Value>) {
                         continue;
                     }
                     let id = format!("epic:{app_name}");
-                    if out.iter().any(|g| g["id"].as_str() == Some(&id)) {
+                    if !seen.insert(id.clone()) {
                         continue;
                     }
-                    let display = Path::new(loc)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| app_name.to_string());
+                    let display = if app_name.eq_ignore_ascii_case("Fortnite") {
+                        "Fortnite".to_string()
+                    } else {
+                        Path::new(loc)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| app_name.to_string())
+                    };
+                    if is_non_game_app(Some(app_name), &display, loc) {
+                        continue;
+                    }
                     out.push(json!({
                         "id": id,
                         "name": display,
@@ -225,7 +657,7 @@ fn scan_epic_games(out: &mut Vec<Value>) {
     }
 }
 
-fn scan_registry_launchers(out: &mut Vec<Value>) {
+fn scan_registry_launchers(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
     use winreg::RegKey;
     use winreg::enums::HKEY_LOCAL_MACHINE;
 
@@ -235,13 +667,14 @@ fn scan_registry_launchers(out: &mut Vec<Value>) {
         for gid in ub.enum_keys().flatten() {
             if let Ok(sub) = ub.open_subkey(&gid) {
                 let dir: String = sub.get_value("InstallDir").unwrap_or_default();
-                if !dir.is_empty() && Path::new(&dir).exists() {
+                let id = format!("ubisoft:{gid}");
+                if !dir.is_empty() && Path::new(&dir).exists() && seen.insert(id.clone()) {
                     let title = Path::new(&dir)
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| format!("Ubisoft Game {gid}"));
                     out.push(json!({
-                        "id": format!("ubisoft:{gid}"),
+                        "id": id,
                         "name": title,
                         "launcher": "Ubisoft",
                         "appId": gid,
@@ -260,15 +693,70 @@ fn scan_registry_launchers(out: &mut Vec<Value>) {
                 let title: String = sub.get_value("gameName").unwrap_or_default();
                 let dir: String = sub.get_value("path").unwrap_or_default();
                 let exe: String = sub.get_value("exe").unwrap_or_default();
-                if !title.is_empty() {
+                let id = format!("gog:{gid}");
+                if !title.is_empty() && seen.insert(id.clone()) {
+                    let icon = extract_icon_data_url(&id, &exe);
                     out.push(json!({
-                        "id": format!("gog:{gid}"),
+                        "id": id,
                         "name": title,
                         "launcher": "GOG",
                         "appId": gid,
                         "installDir": dir,
                         "exePath": exe,
-                        "iconUrl": Value::Null
+                        "iconUrl": icon
+                    }));
+                }
+            }
+        }
+    }
+    // EA App / Riot / Battle.net / Rockstar / Minecraft / Roblox via Uninstall registry
+    for root_path in [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ] {
+        let Ok(un) = hklm.open_subkey(root_path) else { continue };
+        for sub_name in un.enum_keys().flatten() {
+            let Ok(sub) = un.open_subkey(&sub_name) else { continue };
+            let name: String = sub.get_value("DisplayName").unwrap_or_default();
+            let pub_: String = sub.get_value("Publisher").unwrap_or_default();
+            let loc: String = sub.get_value("InstallLocation").unwrap_or_default();
+            let uninst: String = sub.get_value("UninstallString").unwrap_or_default();
+            let nl = name.to_lowercase();
+            let pl = pub_.to_lowercase();
+            let launcher = if pl.contains("electronic arts") || nl.contains("ea sports") {
+                Some("EA App")
+            } else if pl.contains("riot games") || nl == "valorant" || nl.contains("league of legends") {
+                Some("Riot Games")
+            } else if pl.contains("blizzard") {
+                Some("Battle.net")
+            } else if pl.contains("rockstar") {
+                Some("Rockstar")
+            } else if nl.contains("minecraft launcher") {
+                Some("Minecraft")
+            } else if nl.contains("roblox player") {
+                Some("Roblox")
+            } else {
+                None
+            };
+            if let Some(l) = launcher {
+                if is_non_game_app(None, &name, &loc) {
+                    continue;
+                }
+                let id = format!("{}:{nl}", l.to_lowercase());
+                if seen.insert(id.clone()) {
+                    let icon = if !loc.is_empty() {
+                        find_largest_exe_in_dir(Path::new(&loc))
+                            .and_then(|exe| extract_icon_data_url(&id, &exe.to_string_lossy()))
+                    } else {
+                        None
+                    };
+                    out.push(json!({
+                        "id": id,
+                        "name": name,
+                        "launcher": l,
+                        "installDir": loc,
+                        "uninstallString": uninst,
+                        "iconUrl": icon
                     }));
                 }
             }
@@ -276,16 +764,54 @@ fn scan_registry_launchers(out: &mut Vec<Value>) {
     }
 }
 
+fn scan_xbox_games(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
+    for drive in ["C", "D", "E", "F"] {
+        let root = PathBuf::from(format!(r"{drive}:\XboxGames"));
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else { continue };
+        for e in entries.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let title = e.file_name().to_string_lossy().to_string();
+            let dir_str = dir.to_string_lossy().to_string();
+            if is_non_game_app(None, &title, &dir_str) {
+                continue;
+            }
+            let id = format!("xbox:{}", title.to_lowercase());
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let content_dir = dir.join("Content");
+            let search_dir = if content_dir.is_dir() { content_dir } else { dir.clone() };
+            let exe = find_largest_exe_in_dir(&search_dir);
+            let icon = exe.as_ref().and_then(|p| extract_icon_data_url(&id, &p.to_string_lossy()));
+            out.push(json!({
+                "id": id,
+                "name": title,
+                "launcher": "Xbox",
+                "installDir": dir_str,
+                "exePath": exe.map(|p| p.to_string_lossy().to_string()),
+                "iconUrl": icon
+            }));
+        }
+    }
+}
+
 pub fn scan_installed_games() -> Value {
     let mut games = Vec::new();
-    scan_steam_games(&mut games);
-    scan_epic_games(&mut games);
-    scan_registry_launchers(&mut games);
+    let mut seen = HashSet::new();
+    scan_steam_games(&mut games, &mut seen);
+    scan_epic_games(&mut games, &mut seen);
+    scan_registry_launchers(&mut games, &mut seen);
+    scan_xbox_games(&mut games, &mut seen);
 
-    // Minecraft Launcher / Roblox connus
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
     let roblox = local.join("Roblox").join("Versions");
-    if roblox.exists() {
+    if roblox.exists() && seen.insert("standalone:roblox".into()) {
         games.push(json!({
             "id": "standalone:roblox",
             "name": "Roblox",
@@ -301,31 +827,92 @@ pub fn scan_installed_games() -> Value {
             .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
     });
 
+    if let Ok(mut c) = games_cache().lock() {
+        *c = Some(games.clone());
+    }
     json!({ "success": true, "games": games, "count": games.len() })
 }
 
 pub fn get_running_games() -> Value {
-    let games = scan_installed_games()["games"].as_array().cloned().unwrap_or_default();
+    let games = games_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| scan_installed_games()["games"].as_array().cloned().unwrap_or_default());
+
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let running_exes: Vec<String> = sys
-        .processes()
-        .values()
-        .filter_map(|p| p.exe().map(|e| e.to_string_lossy().to_lowercase()))
-        .collect();
 
     let mut matched = Vec::new();
-    for g in games {
-        let dir = g["installDir"].as_str().unwrap_or("").to_lowercase();
-        if dir.len() < 8 {
+    for (pid, p) in sys.processes() {
+        let p_name = p.name().to_string_lossy().to_lowercase();
+        let Some(p_exe) = p.exe().map(|e| e.to_string_lossy().to_lowercase()) else {
+            continue;
+        };
+        if is_non_game_process(&p_name, &p_exe) {
             continue;
         }
-        if running_exes.iter().any(|e| e.starts_with(&dir)) {
-            matched.push(g);
+        for g in &games {
+            let dir = g["installDir"].as_str().unwrap_or("").to_lowercase();
+            let gname = g["name"].as_str().unwrap_or("");
+            if is_non_game_app(g["appId"].as_str(), gname, &dir) {
+                continue;
+            }
+            let exe = g["exePath"].as_str().unwrap_or("").to_lowercase();
+            let hit = (!exe.is_empty() && p_exe == exe)
+                || (dir.len() >= 8 && p_exe.starts_with(&dir));
+            if hit {
+                let mut item = g.clone();
+                if let Some(o) = item.as_object_mut() {
+                    o.insert("pid".into(), json!(pid.as_u32()));
+                }
+                matched.push(item);
+                break;
+            }
         }
     }
-    GAMING_ACTIVE.store(!matched.is_empty(), Ordering::SeqCst);
     json!({ "success": true, "games": matched, "running": matched })
+}
+
+/// Surveillance périodique anti-rebond (appelée par le thread de fond dans `main.rs`).
+pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
+    if !get_settings()["autoDetect"].as_bool().unwrap_or(true) {
+        return None;
+    }
+    let running = get_running_games()["games"].as_array().cloned().unwrap_or_default();
+    let was_active = is_game_active();
+
+    if let Some(first) = running.first() {
+        MISS_STREAK.store(0, Ordering::SeqCst);
+        if !was_active {
+            let gname = first["name"].as_str().unwrap_or("Jeu").to_string();
+            let pid = first["pid"].as_u64().unwrap_or(0) as u32;
+            GAMING_ACTIVE.store(true, Ordering::SeqCst);
+            if let Ok(mut c) = current_game_cell().lock() {
+                *c = Some(gname.clone());
+            }
+            if get_settings()["autoBoost"].as_bool().unwrap_or(true) {
+                let _ = telemetry::empty_working_sets();
+            }
+            if get_settings()["suspendBrowsers"].as_bool().unwrap_or(false) {
+                let _ = suspend_browsers(true);
+            }
+            if pid > 0 {
+                start_presentmon_for_pid(pid);
+            }
+            emit("gaming:game-started", json!({ "gameName": gname, "pid": pid }));
+            return Some(true);
+        }
+    } else if was_active {
+        let misses = MISS_STREAK.fetch_add(1, Ordering::SeqCst) + 1;
+        if misses >= 2 {
+            MISS_STREAK.store(0, Ordering::SeqCst);
+            let _ = restore_system_state();
+            emit("gaming:game-stopped", json!({}));
+            return Some(false);
+        }
+    }
+    None
 }
 
 pub fn launch_game(game: &Value) -> Value {
@@ -358,4 +945,42 @@ pub fn stop_game(game: &Value) -> Value {
         }
     }
     json!({ "success": stopped > 0, "stopped": stopped })
+}
+
+pub fn uninstall_game(game: &Value) -> Value {
+    if let Some(url) = game.get("uninstallUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let _ = win_util::cmd_hidden("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+        return json!({ "success": true, "method": "launcher_uri" });
+    }
+    if let Some(cmd) = game.get("uninstallString").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let _ = win_util::cmd_hidden("cmd.exe").args(["/C", cmd]).spawn();
+        return json!({ "success": true, "method": "uninstall_string" });
+    }
+    let _ = win_util::cmd_hidden("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", "ms-settings:appsfeatures"])
+        .spawn();
+    json!({ "success": true, "method": "windows_settings" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_non_games_like_wallpaper_engine() {
+        assert!(is_non_game_app(Some("431960"), "Wallpaper Engine", r"D:\SteamLibrary\steamapps\common\wallpaper_engine"));
+        assert!(is_non_game_app(None, "Wallpaper Engine", ""));
+        assert!(is_non_game_app(Some("993090"), "Lossless Scaling", ""));
+        assert!(is_non_game_app(Some("629520"), "Soundpad", ""));
+        assert!(is_non_game_app(Some("1905180"), "OBS Studio", ""));
+        assert!(is_non_game_app(Some("250820"), "SteamVR", ""));
+        assert!(is_non_game_process("wallpaper64.exe", r"D:\SteamLibrary\steamapps\common\wallpaper_engine\wallpaper64.exe"));
+        assert!(is_non_game_process("wallpaper32.exe", r"C:\Steam\wallpaper32.exe"));
+        assert!(is_non_game_process("obs64.exe", r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"));
+
+        assert!(!is_non_game_app(Some("1091500"), "Cyberpunk 2077", r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077"));
+        assert!(!is_non_game_app(Some("Fortnite"), "Fortnite", r"C:\Program Files\Epic Games\Fortnite"));
+        assert!(!is_non_game_app(Some("1245620"), "ELDEN RING", r"D:\SteamLibrary\steamapps\common\ELDEN RING"));
+        assert!(!is_non_game_process("Cyberpunk2077.exe", r"D:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe"));
+    }
 }
