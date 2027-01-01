@@ -605,53 +605,157 @@ fn bytes_to_uuid(b: &[u8; 16]) -> String {
 }
 
 fn default_vault_dir() -> PathBuf {
-    let docs = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Documents")
-        .join("VanguardVault");
-    docs
+    win_util::app_data_dir().join("VanguardVault")
+}
+
+fn dir_has_vault(dir: &Path) -> bool {
+    dir.join("vault.header").is_file()
+}
+
+fn dir_has_content(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    fs::read_dir(dir).ok().and_then(|mut rd| rd.next()).is_some()
+}
+
+fn load_cleaned_known_vaults() -> Vec<Value> {
+    let p = profile::load_profile();
+    let orig = p.get("knownVaults").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut cleaned: Vec<Value> = orig
+        .iter()
+        .filter(|v| {
+            v.get("path")
+                .and_then(|x| x.as_str())
+                .map(|s| {
+                    let lc = s.to_lowercase();
+                    !lc.contains("vg_test_") && Path::new(s).is_dir() && dir_has_vault(Path::new(s))
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    let def = default_vault_dir();
+    let def_str = def.to_string_lossy().to_string();
+    let def_lc = def_str.to_lowercase();
+    if dir_has_vault(&def)
+        && !cleaned
+            .iter()
+            .any(|v| v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_lowercase() == def_lc)
+    {
+        cleaned.insert(
+            0,
+            json!({
+                "path": def_str,
+                "vaultId": "",
+                "lastOpened": chrono::Utc::now().to_rfc3339(),
+                "isPrimary": true
+            }),
+        );
+    }
+
+    for (i, item) in cleaned.iter_mut().enumerate() {
+        if let Some(o) = item.as_object_mut() {
+            let is_def = o.get("path").and_then(|v| v.as_str()).unwrap_or("").to_lowercase() == def_lc;
+            o.insert("isPrimary".into(), json!(is_def || i == 0));
+        }
+    }
+
+    if cleaned.len() != orig.len() {
+        #[cfg(not(test))]
+        profile::save_profile_patch(&json!({ "knownVaults": cleaned }));
+    }
+    cleaned
 }
 
 pub fn get_default_path() -> Value {
-    json!({ "success": true, "path": default_vault_dir().to_string_lossy().to_string() })
+    let def = default_vault_dir();
+    let exists = def.exists();
+    let has_vault = dir_has_vault(&def);
+    let has_content = dir_has_content(&def);
+    let known = load_cleaned_known_vaults();
+    let (primary_path, primary_has) = if has_vault {
+        (def.to_string_lossy().to_string(), true)
+    } else if let Some(first) = known.first().and_then(|v| v.get("path")).and_then(|v| v.as_str()) {
+        (first.to_string(), dir_has_vault(Path::new(first)))
+    } else {
+        (def.to_string_lossy().to_string(), false)
+    };
+    json!({
+        "success": true,
+        "path": def.to_string_lossy().to_string(),
+        "exists": exists,
+        "hasVault": has_vault,
+        "hasContent": has_content,
+        "primaryVaultPath": primary_path,
+        "primaryHasVault": primary_has
+    })
 }
 
 pub fn get_known_vaults() -> Value {
-    let p = profile::load_profile();
-    let list = p.get("knownVaults").cloned().unwrap_or_else(|| json!([]));
-    json!({ "success": true, "vaults": list })
+    Value::Array(load_cleaned_known_vaults())
 }
 
+#[cfg(not(test))]
 fn remember_vault(path: &str, vault_id: &str) {
-    let p = profile::load_profile();
-    let mut arr = p.get("knownVaults").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    arr.retain(|v| v["path"].as_str() != Some(path));
-    arr.insert(0, json!({ "path": path, "vaultId": vault_id, "lastOpened": chrono::Utc::now().to_rfc3339() }));
+    let mut arr = load_cleaned_known_vaults();
+    let p_lc = path.to_lowercase();
+    arr.retain(|v| v["path"].as_str().unwrap_or("").to_lowercase() != p_lc);
+    arr.insert(
+        0,
+        json!({
+            "path": path,
+            "vaultId": vault_id,
+            "lastOpened": chrono::Utc::now().to_rfc3339(),
+            "isPrimary": true
+        }),
+    );
     arr.truncate(10);
     profile::save_profile_patch(&json!({ "knownVaults": arr }));
 }
 
+#[cfg(test)]
+fn remember_vault(_path: &str, _vault_id: &str) {}
+
 pub fn get_status() -> Value {
     let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_ref() {
-        Some(s) => json!({
-            "success": true,
-            "isOpen": true,
-            "unlocked": true,
-            "vaultRoot": s.vault_root.to_string_lossy().to_string(),
-            "vaultId": s.vault_id,
-            "hasRecoveryKey": s.header.recovery_slot.is_some(),
-            "files": s.index.files,
-            "fileCount": s.index.files.len()
-        }),
+        Some(s) => {
+            let total_bytes: u64 = s.index.files.iter().map(|f| f.size).sum();
+            let has_rec = s.header.recovery_slot.is_some();
+            json!({
+                "success": true,
+                "isOpen": true,
+                "unlocked": true,
+                "vaultRoot": s.vault_root.to_string_lossy().to_string(),
+                "vaultId": s.vault_id,
+                "hasRecoveryKey": has_rec,
+                "hasRecoverySlot": has_rec,
+                "recoveryStatus": "PRIMARY_OK",
+                "unreconciledBlobs": [],
+                "files": s.index.files,
+                "fileCount": s.index.files.len(),
+                "filesCount": s.index.files.len(),
+                "totalSizeBytes": total_bytes,
+                "isBusy": false
+            })
+        }
         None => json!({
             "success": true,
             "isOpen": false,
             "unlocked": false,
             "vaultRoot": Value::Null,
+            "vaultId": Value::Null,
+            "hasRecoveryKey": false,
+            "hasRecoverySlot": false,
+            "recoveryStatus": "CLOSED",
+            "unreconciledBlobs": [],
             "files": [],
-            "fileCount": 0
+            "fileCount": 0,
+            "filesCount": 0,
+            "totalSizeBytes": 0,
+            "isBusy": false
         }),
     }
 }
@@ -964,22 +1068,65 @@ pub fn preview_file(virtual_path: &str) -> Value {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&plain);
     let mime = mime_guess::from_path(&entry.virtual_path).first_or_octet_stream().to_string();
+    let file_name = Path::new(&entry.virtual_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| entry.virtual_path.clone());
+    let ext = Path::new(&file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    let (category, inline_supported, text_content) = if mime.starts_with("image/") {
+        ("image", true, Value::Null)
+    } else if mime.starts_with("audio/") {
+        ("audio", true, Value::Null)
+    } else if mime.starts_with("video/") {
+        ("video", true, Value::Null)
+    } else if ext == "pdf" {
+        ("pdf", true, Value::Null)
+    } else if mime.starts_with("text/")
+        || ["json", "md", "csv", "log", "xml", "yaml", "yml", "ini", "toml", "js", "ts", "rs"].contains(&ext.as_str())
+    {
+        let txt = if plain.len() <= 512 * 1024 {
+            Value::String(String::from_utf8_lossy(&plain).to_string())
+        } else {
+            Value::Null
+        };
+        ("text", true, txt)
+    } else {
+        ("other", false, Value::Null)
+    };
     json!({
         "success": true,
+        "inlineSupported": inline_supported,
+        "category": category,
+        "virtualPath": entry.virtual_path,
+        "fileName": file_name,
+        "name": entry.virtual_path,
         "mimeType": mime,
-        "dataUrl": format!("data:{mime};base64,{b64}"),
         "size": plain.len(),
-        "name": entry.virtual_path
+        "dataUrl": if inline_supported { Value::String(format!("data:{mime};base64,{b64}")) } else { Value::Null },
+        "textContent": text_content
     })
 }
 
 pub fn open_file_temp(virtual_path: &str) -> Value {
     let temp_dir = std::env::temp_dir().join("vanguard-vault-preview");
     let _ = fs::create_dir_all(&temp_dir);
-    let dest = temp_dir.join(Path::new(virtual_path).file_name().unwrap_or_default());
-    let res = extract_file(virtual_path, &dest.to_string_lossy());
+    let file_name = Path::new(virtual_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "fichier".into());
+    let dest = temp_dir.join(&file_name);
+    let mut res = extract_file(virtual_path, &dest.to_string_lossy());
     if res["success"].as_bool().unwrap_or(false) {
-        let _ = win_util::cmd_hidden("explorer.exe").arg(&dest).spawn();
+        let opened = win_util::cmd_hidden("explorer.exe").arg(&dest).spawn().is_ok();
+        if let Some(o) = res.as_object_mut() {
+            o.insert("opened".into(), json!(opened));
+            o.insert("fileName".into(), json!(file_name));
+            o.insert("tempPath".into(), json!(dest.to_string_lossy().to_string()));
+        }
     }
     res
 }
@@ -1210,7 +1357,7 @@ pub fn export_recovery_kit(vault_id: &str, recovery_key_formatted: &str) -> Valu
         chrono::Utc::now().to_rfc3339()
     );
     match fs::write(&dest, content) {
-        Ok(_) => json!({ "success": true, "path": dest }),
+        Ok(_) => json!({ "success": true, "path": dest, "exportedPath": dest }),
         Err(e) => json!({ "success": false, "error": e.to_string() }),
     }
 }
@@ -1716,5 +1863,28 @@ mod tests {
         lock_vault();
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vault_default_path_and_status_shape() {
+        let def = get_default_path();
+        let p = def["path"].as_str().unwrap_or("");
+        assert!(p.to_lowercase().ends_with(r"vanguard-core\vanguardvault"), "Unexpected default path: {p}");
+        assert!(def.get("hasVault").is_some());
+        assert!(def.get("primaryVaultPath").is_some());
+        assert!(def.get("primaryHasVault").is_some());
+
+        let known = get_known_vaults();
+        assert!(known.is_array(), "knownVaults must be a raw JSON array");
+        for item in known.as_array().unwrap() {
+            let ip = item["path"].as_str().unwrap_or("").to_lowercase();
+            assert!(!ip.contains("vg_test_"), "test vault leaked into knownVaults: {ip}");
+        }
+
+        let st = get_status();
+        assert!(st.get("hasRecoverySlot").is_some());
+        assert!(st.get("filesCount").is_some());
+        assert!(st.get("totalSizeBytes").is_some());
+        assert!(st.get("recoveryStatus").is_some());
     }
 }

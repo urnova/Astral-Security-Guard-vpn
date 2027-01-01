@@ -21,6 +21,8 @@ pub fn get_status() -> Value {
 
     let ps = r#"
 $s = Get-MpComputerStatus -ErrorAction SilentlyContinue
+$p = Get-MpPreference -ErrorAction SilentlyContinue
+$fw = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.Enabled }).Count -gt 0
 if ($s) {
   @{
     realTimeEnabled = [bool]$s.RealTimeProtectionEnabled
@@ -28,9 +30,14 @@ if ($s) {
     behaviorMonitor = [bool]$s.BehaviorMonitorEnabled
     ioavEnabled = [bool]$s.IoavProtectionEnabled
     signatureVersion = "$($s.AntivirusSignatureVersion)"
+    signatureLastUpdate = if($s.AntivirusSignatureLastUpdated){$s.AntivirusSignatureLastUpdated.ToString('o')}else{''}
     quickScanAge = [int]$s.QuickScanAge
     fullScanAge = [int]$s.FullScanAge
     isTamperProtected = [bool]$s.IsTamperProtected
+    firewallEnabled = [bool]$fw
+    puaEnabled = if($p){$p.PUAProtection -eq 1}else{$false}
+    cfaEnabled = if($p){$p.EnableControlledFolderAccess -eq 1}else{$false}
+    netProtEnabled = if($p){$p.EnableNetworkProtection -eq 1}else{$false}
   } | ConvertTo-Json -Compress
 }
 "#;
@@ -46,17 +53,41 @@ if ($s) {
 
     let rt = parsed.get("realTimeEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let av = parsed.get("antivirusEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let sig_ver = parsed.get("signatureVersion").and_then(|v| v.as_str()).unwrap_or("");
+    let sig_date = parsed.get("signatureLastUpdate").and_then(|v| v.as_str()).unwrap_or("");
+    let fw = parsed.get("firewallEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let pua = parsed.get("puaEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cfa = parsed.get("cfaEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let net_p = parsed.get("netProtEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let data_obj = json!({
+        "AntivirusEnabled": av,
+        "RealTimeProtectionEnabled": rt,
+        "AntivirusSignatureVersion": sig_ver,
+        "AntivirusSignatureLastUpdate": sig_date,
+        "FirewallEnabled": fw,
+        "ControlledFolderAccessEnabled": cfa,
+        "PUAProtectionEnabled": pua,
+        "NetworkProtectionEnabled": net_p,
+        "IsTamperProtected": parsed.get("isTamperProtected").and_then(|v| v.as_bool()).unwrap_or(false)
+    });
+
     let res = json!({
         "success": true,
+        "data": data_obj,
         "realTimeEnabled": rt,
         "realTimeProtection": rt,
         "antivirusEnabled": av,
         "behaviorMonitor": parsed.get("behaviorMonitor").and_then(|v| v.as_bool()).unwrap_or(true),
         "ioavEnabled": parsed.get("ioavEnabled").and_then(|v| v.as_bool()).unwrap_or(true),
-        "signatureVersion": parsed.get("signatureVersion").and_then(|v| v.as_str()).unwrap_or(""),
+        "signatureVersion": sig_ver,
         "quickScanAge": parsed.get("quickScanAge").and_then(|v| v.as_i64()).unwrap_or(0),
         "fullScanAge": parsed.get("fullScanAge").and_then(|v| v.as_i64()).unwrap_or(0),
         "isTamperProtected": parsed.get("isTamperProtected").and_then(|v| v.as_bool()).unwrap_or(false),
+        "firewallEnabled": fw,
+        "puaEnabled": pua,
+        "controlledFolderAccessEnabled": cfa,
+        "networkProtectionEnabled": net_p,
         "threatsCount": threats_count,
         "scanning": SCAN_RUNNING.load(Ordering::SeqCst),
         "engine": "Microsoft Defender"
@@ -67,17 +98,29 @@ if ($s) {
     res
 }
 
-pub fn start_scan_with_emit(scan_type: &str, emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
+pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
     if SCAN_RUNNING.swap(true, Ordering::SeqCst) {
         return json!({ "success": false, "error": "Une analyse est déjà en cours." });
     }
-    let st = if scan_type.eq_ignore_ascii_case("full") { "FullScan" } else { "QuickScan" };
-    emit(
-        "security:scan-progress",
-        json!({ "status": "running", "percent": 20, "type": if st == "FullScan" { "full" } else { "quick" }, "message": "Analyse Microsoft Defender en cours…" }),
-    );
+    let mode_lc = scan_type.to_lowercase();
+    let (_st, label, ps_cmd) = if mode_lc == "full" {
+        ("FullScan", "Analyse complète", "Start-MpScan -ScanType FullScan -ErrorAction Stop".to_string())
+    } else if mode_lc == "custom" {
+        if let Some(cp) = custom_path.filter(|s| !s.trim().is_empty()) {
+            let esc = cp.replace('\'', "''");
+            ("CustomScan", "Analyse personnalisée", format!("Start-MpScan -ScanType CustomScan -ScanPath '{esc}' -ErrorAction Stop"))
+        } else {
+            SCAN_RUNNING.store(false, Ordering::SeqCst);
+            return json!({ "success": false, "error": "Chemin d'analyse personnalisée manquant." });
+        }
+    } else {
+        ("QuickScan", "Analyse rapide", "Start-MpScan -ScanType QuickScan -ErrorAction Stop".to_string())
+    };
+    let prog = json!({ "type": "progress", "status": "running", "percent": 20, "mode": mode_lc, "message": format!("{label} Microsoft Defender en cours…") });
+    emit("security:scan-progress", prog.clone());
+    emit("security:scan-event", prog);
     let started = chrono::Utc::now().timestamp_millis();
-    let res = win_util::run_ps(&format!("Start-MpScan -ScanType {st} -ErrorAction Stop"));
+    let res = win_util::run_ps(&ps_cmd);
     let elapsed = (chrono::Utc::now().timestamp_millis() - started) / 1000;
     SCAN_RUNNING.store(false, Ordering::SeqCst);
 
@@ -86,12 +129,18 @@ pub fn start_scan_with_emit(scan_type: &str, emit: &(dyn Fn(&str, Value) + Send 
         Err(e) => (false, Some(e)),
     };
 
+    let when = chrono::Local::now().format("%d/%m/%Y %H:%M").to_string();
     let entry = json!({
         "id": uuid::Uuid::new_v4().to_string(),
-        "type": if st == "FullScan" { "full" } else { "quick" },
+        "label": label,
+        "when": when,
+        "type": mode_lc,
         "timestamp": started,
         "durationSec": elapsed,
+        "duration": format!("{elapsed} s"),
+        "result": if ok { "Propre" } else { "Erreur" },
         "status": if ok { "clean" } else { "error" },
+        "threats": 0,
         "threatsFound": 0,
         "error": err_msg
     });
@@ -101,11 +150,12 @@ pub fn start_scan_with_emit(scan_type: &str, emit: &(dyn Fn(&str, Value) + Send 
     hist.truncate(50);
     save_scan_history_file(&hist);
     emit("security:scan-complete", entry.clone());
+    emit("security:scan-event", json!({ "type": "complete", "ok": ok, "threats": 0, "entry": entry }));
 
     if ok {
-        json!({ "success": true, "type": scan_type, "durationSec": elapsed, "threats": [] })
+        json!({ "success": true, "type": mode_lc, "durationSec": elapsed, "threats": 0, "threatList": [] })
     } else {
-        json!({ "success": false, "error": err_msg.unwrap_or_else(|| "Échec de l'analyse Defender.".into()) })
+        json!({ "success": false, "threats": 0, "error": err_msg.unwrap_or_else(|| "Échec de l'analyse Defender.".into()) })
     }
 }
 
@@ -122,7 +172,19 @@ pub fn toggle_realtime(enabled: bool) -> Value {
 pub fn set_defender_option(option: &str, value: bool) -> Value {
     let flag = if value { "$false" } else { "$true" };
     let script = match option.to_lowercase().as_str() {
-        "realtime" | "realtimeprotection" => format!("Set-MpPreference -DisableRealtimeMonitoring {flag} -ErrorAction Stop"),
+        "rt" | "realtime" | "realtimeprotection" => format!("Set-MpPreference -DisableRealtimeMonitoring {flag} -ErrorAction Stop"),
+        "fw" | "firewall" => {
+            let en = if value { "True" } else { "False" };
+            format!("Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled {en} -ErrorAction Stop")
+        }
+        "ds" | "cfa" | "controlledfolderaccess" => {
+            let mode = if value { "Enabled" } else { "Disabled" };
+            format!("Set-MpPreference -EnableControlledFolderAccess {mode} -ErrorAction Stop")
+        }
+        "net" | "networkprotection" => {
+            let mode = if value { "Enabled" } else { "Disabled" };
+            format!("Set-MpPreference -EnableNetworkProtection {mode} -ErrorAction Stop")
+        }
         "behavior" | "behaviormonitor" => format!("Set-MpPreference -DisableBehaviorMonitoring {flag} -ErrorAction Stop"),
         "ioav" => format!("Set-MpPreference -DisableIOAVProtection {flag} -ErrorAction Stop"),
         "script" => format!("Set-MpPreference -DisableScriptScanning {flag} -ErrorAction Stop"),
@@ -167,7 +229,7 @@ pub fn get_exclusions() -> Value {
             _ => vec![],
         })
         .unwrap_or_default();
-    json!({ "success": true, "exclusions": items })
+    json!({ "success": true, "paths": items, "exclusions": items })
 }
 
 pub fn add_exclusion(path: &str) -> Value {
@@ -264,7 +326,7 @@ fn save_scheduled_scans_file(items: &[Value]) {
 
 pub fn get_scheduled_scans() -> Value {
     let arr = load_scheduled_scans_file();
-    json!({ "success": true, "scans": arr })
+    json!({ "success": true, "schedules": arr, "scans": arr })
 }
 
 pub fn save_scheduled_scan(scan: Value) -> Value {
@@ -285,14 +347,14 @@ pub fn save_scheduled_scan(scan: Value) -> Value {
         arr.push(item);
     }
     save_scheduled_scans_file(&arr);
-    json!({ "success": true, "scans": arr })
+    json!({ "success": true, "schedules": arr, "scans": arr })
 }
 
 pub fn delete_scheduled_scan(id: &str) -> Value {
     let mut arr = load_scheduled_scans_file();
     arr.retain(|x| x.get("id").and_then(|v| v.as_str()) != Some(id));
     save_scheduled_scans_file(&arr);
-    json!({ "success": true, "scans": arr })
+    json!({ "success": true, "schedules": arr, "scans": arr })
 }
 
 pub fn toggle_scheduled_scan(id: &str, enabled: bool) -> Value {
@@ -305,7 +367,7 @@ pub fn toggle_scheduled_scan(id: &str, enabled: bool) -> Value {
         }
     }
     save_scheduled_scans_file(&arr);
-    json!({ "success": true, "scans": arr })
+    json!({ "success": true, "schedules": arr, "scans": arr })
 }
 
 pub fn find_clamscan() -> Option<PathBuf> {
@@ -381,6 +443,37 @@ pub fn analyze_threats(threats: &[Value]) -> Value {
 }
 
 pub fn get_scan_history() -> Value {
-    let hist = load_scan_history_file();
+    let raw = load_scan_history_file();
+    let hist: Vec<Value> = raw
+        .into_iter()
+        .map(|mut h| {
+            if let Some(o) = h.as_object_mut() {
+                if !o.contains_key("label") {
+                    let t = o.get("type").and_then(|v| v.as_str()).unwrap_or("quick");
+                    o.insert("label".into(), json!(if t == "full" { "Analyse complète" } else if t == "custom" { "Analyse personnalisée" } else { "Analyse rapide" }));
+                }
+                if !o.contains_key("result") {
+                    let st = o.get("status").and_then(|v| v.as_str()).unwrap_or("clean");
+                    o.insert("result".into(), json!(if st == "clean" { "Propre" } else { "Erreur" }));
+                }
+                if !o.contains_key("when") {
+                    let ts = o.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let formatted = chrono::DateTime::from_timestamp_millis(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
+                        .unwrap_or_default();
+                    o.insert("when".into(), json!(formatted));
+                }
+                if !o.contains_key("duration") {
+                    let sec = o.get("durationSec").and_then(|v| v.as_i64()).unwrap_or(0);
+                    o.insert("duration".into(), json!(format!("{sec} s")));
+                }
+                if !o.contains_key("threats") {
+                    let tc = o.get("threatsFound").and_then(|v| v.as_u64()).unwrap_or(0);
+                    o.insert("threats".into(), json!(tc));
+                }
+            }
+            h
+        })
+        .collect();
     json!({ "success": true, "history": hist })
 }

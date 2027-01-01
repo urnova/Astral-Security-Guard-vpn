@@ -35,6 +35,7 @@ const AUMID: &str = "Astral.VanguardCore.App";
 #[derive(Debug)]
 enum AppEvent {
     Ipc(String),
+    OverlayIpc(String),
     Eval(String),
     EvalOverlay(String),
     OverlaySetVisible(bool),
@@ -137,7 +138,18 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         use tao::platform::windows::WindowExtWindows;
-        win_util::apply_dwm_style(window.hwnd() as *mut std::ffi::c_void);
+        let hwnd_raw = window.hwnd() as *mut std::ffi::c_void;
+        win_util::apply_dwm_style(hwnd_raw);
+        let hicon = tray::load_app_icon();
+        if !hicon.is_invalid() {
+            unsafe {
+                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
+                let hwnd = HWND(hwnd_raw);
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(hicon.0 as isize)));
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(hicon.0 as isize)));
+            }
+        }
     }
 
     let webview_dir = win_util::install_dir().join("WebView2");
@@ -210,7 +222,11 @@ fn main() {
             let m = telemetry::get_metrics();
             em("perf:metrics-update", m["data"].clone());
             if overlay::is_visible() {
-                let hud = gaming::get_hud_metrics();
+                let mut hud = gaming::get_hud_metrics();
+                if let Some(o) = hud.as_object_mut() {
+                    let ram = o.get("ram").cloned().unwrap_or(json!(0));
+                    o.entry("ramPercent").or_insert(ram);
+                }
                 let data_js = serde_json::to_string(&hud).unwrap_or_else(|_| "null".into());
                 let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
                     "window.__vgEmit && window.__vgEmit('overlay:metrics', {data_js});"
@@ -362,6 +378,7 @@ fn main() {
                                 );
                             }
                             let mut ow_ctx = WebContext::new(Some(overlay_dir.clone()));
+                            let ov_ipc_proxy = proxy.clone();
                             if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut ow_ctx)
                                 .with_custom_protocol("vanguard".into(), move |_id, req| {
                                     let p = req.uri().path().to_string();
@@ -369,6 +386,9 @@ fn main() {
                                 })
                                 .with_transparent(true)
                                 .with_url("http://vanguard.localhost/index.html#overlay")
+                                .with_ipc_handler(move |req| {
+                                    let _ = ov_ipc_proxy.send_event(AppEvent::OverlayIpc(req.body().to_string()));
+                                })
                                 .build(&ow)
                             {
                                 overlay_win = Some((ow, owv));
@@ -377,7 +397,60 @@ fn main() {
                     } else if let Some((ref ow, _)) = overlay_win {
                         ow.set_visible(show);
                     }
-                    emitter("overlay:state-changed", overlay::status_json());
+                    let st = overlay::status_json();
+                    emitter("overlay:state-changed", st.clone());
+                    emitter("hud:state-changed", st);
+                }
+                AppEvent::OverlayIpc(raw) => {
+                    let Ok(val) = serde_json::from_str::<Value>(&raw) else { return };
+                    let id = val.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = val.get("args").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    match cmd {
+                        "app:drag" | "overlay:drag" => {
+                            if let Some((ref ow, _)) = overlay_win {
+                                let _ = ow.drag_window();
+                            }
+                            return;
+                        }
+                        "overlay:hide" => {
+                            let _ = proxy.send_event(AppEvent::OverlaySetVisible(false));
+                            if id > 0 {
+                                let _ = proxy.send_event(AppEvent::EvalOverlay(format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":false,\"active\":false}});"
+                                )));
+                            }
+                            return;
+                        }
+                        "overlay:toggle" | "hud:toggle" => {
+                            let next = args.first().and_then(|v| v.as_bool()).unwrap_or(!overlay::is_visible());
+                            let _ = proxy.send_event(AppEvent::OverlaySetVisible(next));
+                            if id > 0 {
+                                let _ = proxy.send_event(AppEvent::EvalOverlay(format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":{next},\"active\":{next},\"enabled\":{next}}});"
+                                )));
+                            }
+                            return;
+                        }
+                        "overlay:set-ignore-mouse-events" => {
+                            let ignore = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+                            let _ = proxy.send_event(AppEvent::OverlaySetClickThrough(ignore));
+                            return;
+                        }
+                        _ => {}
+                    }
+                    let cmd_own = cmd.to_string();
+                    let em = emitter.clone();
+                    let p_ov = proxy.clone();
+                    std::thread::spawn(move || {
+                        let res = ipc::dispatch(&cmd_own, &args, em.as_ref());
+                        if id > 0 {
+                            let res_js = serde_json::to_string(&res).unwrap_or_else(|_| "null".into());
+                            let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
+                                "window.__vgResolve && window.__vgResolve({id}, true, {res_js});"
+                            )));
+                        }
+                    });
                 }
                 AppEvent::OverlaySetClickThrough(ignore) => {
                     overlay::set_ignore_mouse(ignore);
@@ -427,6 +500,11 @@ fn main() {
                             return;
                         }
                         "app:close" => {
+                            if id > 0 {
+                                let _ = webview.evaluate_script(&format!(
+                                    "window.__vgResolve && window.__vgResolve({id}, true, true);"
+                                ));
+                            }
                             if profile::get_bool("minimizeToTray", true) {
                                 window.set_visible(false);
                             } else {
@@ -442,7 +520,7 @@ fn main() {
                             let _ = proxy.send_event(AppEvent::OverlaySetVisible(true));
                             if id > 0 {
                                 let _ = webview.evaluate_script(&format!(
-                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":true}});"
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":true,\"active\":true,\"enabled\":true}});"
                                 ));
                             }
                             return;
@@ -451,7 +529,7 @@ fn main() {
                             let _ = proxy.send_event(AppEvent::OverlaySetVisible(false));
                             if id > 0 {
                                 let _ = webview.evaluate_script(&format!(
-                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":false}});"
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":false,\"active\":false,\"enabled\":false}});"
                                 ));
                             }
                             return;
@@ -461,7 +539,7 @@ fn main() {
                             let _ = proxy.send_event(AppEvent::OverlaySetVisible(next));
                             if id > 0 {
                                 let _ = webview.evaluate_script(&format!(
-                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":{next},\"enabled\":{next}}});"
+                                    "window.__vgResolve && window.__vgResolve({id}, true, {{\"success\":true,\"visible\":{next},\"active\":{next},\"enabled\":{next}}});"
                                 ));
                             }
                             return;
@@ -489,12 +567,14 @@ fn main() {
                     let p_eval = proxy.clone();
                     std::thread::spawn(move || {
                         let res = ipc::dispatch(&cmd_own, &args, em.as_ref());
+                        let should_reject = res.get("__reject").and_then(|v| v.as_bool()) == Some(true);
                         let should_quit_for_elev = cmd_own == "admin:relaunch-elevated"
                             && res.get("relaunching").and_then(|v| v.as_bool()).unwrap_or(false);
                         if id > 0 {
                             let res_js = serde_json::to_string(&res).unwrap_or_else(|_| "null".into());
+                            let ok_flag = if should_reject { "false" } else { "true" };
                             let _ = p_eval.send_event(AppEvent::Eval(format!(
-                                "window.__vgResolve && window.__vgResolve({id}, true, {res_js});"
+                                "window.__vgResolve && window.__vgResolve({id}, {ok_flag}, {res_js});"
                             )));
                         }
                         if should_quit_for_elev {

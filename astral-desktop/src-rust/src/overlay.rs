@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static HUD_VISIBLE: AtomicBool = AtomicBool::new(false);
-static HUD_IGNORE_MOUSE: AtomicBool = AtomicBool::new(true);
+static HUD_IGNORE_MOUSE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_visible() -> bool {
     HUD_VISIBLE.load(Ordering::SeqCst)
@@ -26,6 +26,7 @@ pub fn status_json() -> Value {
     let vis = is_visible();
     json!({
         "success": true,
+        "active": vis,
         "visible": vis,
         "enabled": vis,
         "ignoreMouseEvents": is_ignore_mouse()

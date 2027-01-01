@@ -76,24 +76,35 @@ fn dx_cache_dir() -> PathBuf {
 
 pub fn analyze_disk_cleanup() -> Value {
     let targets = [
-        ("temp_user", "Fichiers temporaires utilisateur (%TEMP%)", "Fichiers temporaires de la session utilisateur.", user_temp_dir(), true),
-        ("temp_system", "Fichiers temporaires système (C:\\Windows\\Temp)", "Données temporaires du système et des installations.", windows_temp_dir(), true),
-        ("win_logs", "Journaux système (C:\\Windows\\Logs)", "Journaux de diagnostic Windows. Nettoyage facultatif.", windows_logs_dir(), false),
-        ("dx_cache", "Cache de shaders DirectX (D3DSCache)", "Cache régénéré automatiquement par les jeux.", dx_cache_dir(), false),
+        ("userTemp", "temp_user", "Fichiers temporaires utilisateur (%TEMP%)", "Fichiers temporaires de la session utilisateur.", user_temp_dir(), true),
+        ("winTemp", "temp_system", "Fichiers temporaires système (C:\\Windows\\Temp)", "Données temporaires du système et des installations.", windows_temp_dir(), true),
+        ("winLogs", "win_logs", "Journaux système (C:\\Windows\\Logs)", "Journaux de diagnostic Windows. Nettoyage facultatif.", windows_logs_dir(), false),
+        ("dxCache", "dx_cache", "Cache de shaders DirectX (D3DSCache)", "Cache régénéré automatiquement par les jeux.", dx_cache_dir(), false),
     ];
 
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
-    for (id, label, desc, dir, default_checked) in targets {
+    for (id, legacy_id, label, desc, dir, default_checked) in targets {
         let (bytes, files) = folder_size_bytes(&dir, 4);
         total_bytes = total_bytes.saturating_add(bytes);
+        let mb = (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+        let display = if bytes >= 1_073_741_824 {
+            format!("{:.2} Go", bytes as f64 / 1_073_741_824.0)
+        } else if bytes >= 1_048_576 {
+            format!("{:.1} Mo", bytes as f64 / 1_048_576.0)
+        } else {
+            format!("{:.0} Ko", bytes as f64 / 1024.0)
+        };
         items.push(json!({
             "id": id,
+            "legacyId": legacy_id,
             "name": label,
             "label": label,
             "description": desc,
+            "bytes": bytes,
             "sizeBytes": bytes,
-            "sizeMB": (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0,
+            "sizeMB": mb,
+            "sizeDisplay": display,
             "fileCount": files,
             "defaultChecked": default_checked,
             "path": dir.to_string_lossy().to_string()
@@ -129,10 +140,10 @@ pub fn run_disk_cleanup(params: Option<&Value>) -> Value {
 
     for id in &ids {
         let dir = match id.as_str() {
-            "temp_user" => Some(user_temp_dir()),
-            "temp_system" => Some(windows_temp_dir()),
-            "win_logs" => Some(windows_logs_dir()),
-            "dx_cache" => Some(dx_cache_dir()),
+            "temp_user" | "userTemp" => Some(user_temp_dir()),
+            "temp_system" | "winTemp" => Some(windows_temp_dir()),
+            "win_logs" | "winLogs" => Some(windows_logs_dir()),
+            "dx_cache" | "dxCache" => Some(dx_cache_dir()),
             _ => None,
         };
         if let Some(d) = dir {
@@ -142,17 +153,29 @@ pub fn run_disk_cleanup(params: Option<&Value>) -> Value {
         }
     }
 
-    if empty_recycle || ids.iter().any(|i| i == "recycle_bin") {
+    if empty_recycle || ids.iter().any(|i| i == "recycle_bin" || i == "recycleBin") {
         let _ = win_util::run_ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue");
     }
 
     let freed_mb = (freed_bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+    let freed_display = if freed_bytes >= 1_073_741_824 {
+        format!("{:.2} Go", freed_bytes as f64 / 1_073_741_824.0)
+    } else if freed_bytes >= 1_048_576 {
+        format!("{:.1} Mo", freed_bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.0} Ko", freed_bytes as f64 / 1024.0)
+    };
     json!({
         "success": true,
         "freedBytes": freed_bytes,
         "freedMB": freed_mb,
+        "freedDisplay": freed_display,
         "removedFiles": removed_files,
-        "message": format!("{freed_mb} Mo libérés ({removed_files} fichiers nettoyés).")
+        "deletedFilesCount": removed_files,
+        "deletedBytes": freed_bytes,
+        "skippedFilesCount": 0,
+        "errors": [],
+        "message": format!("{freed_display} libérés ({removed_files} fichiers nettoyés).")
     })
 }
 
@@ -281,17 +304,25 @@ Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
             .and_then(|p| p.get("busType"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let is_sys = letter.eq_ignore_ascii_case("C:");
+        let resolved_type = if bus.eq_ignore_ascii_case("NVMe") { "SSD NVMe".into() } else { media.to_string() };
+        let clean_letter = letter.trim_end_matches(':').to_uppercase();
         out_disks.push(json!({
             "letter": letter,
             "drive": letter,
+            "driveLetters": [clean_letter],
+            "volumes": [{ "driveLetter": clean_letter, "freeGB": free_gb, "totalGB": total_gb }],
             "model": model,
-            "type": if bus.eq_ignore_ascii_case("NVMe") { "SSD NVMe".into() } else { media.to_string() },
+            "type": resolved_type,
+            "mediaType": resolved_type,
             "health": if health.eq_ignore_ascii_case("Healthy") { "Sain".into() } else { health.to_string() },
             "totalGB": total_gb,
+            "sizeGB": total_gb,
             "usedGB": used_gb,
             "freeGB": free_gb,
             "usedPercent": if total_gb > 0.0 { ((used_gb / total_gb) * 100.0).round() as u32 } else { 0 },
-            "isSystem": letter.eq_ignore_ascii_case("C:")
+            "isSystem": is_sys,
+            "isSystemDisk": is_sys
         }));
     }
 
@@ -365,23 +396,63 @@ pub fn set_startup_app(name: &str, enabled: bool) -> Value {
     }
 }
 
+fn format_schedule_response(raw: Value) -> Value {
+    let enabled = raw.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let freq = raw.get("frequency").and_then(|v| v.as_str()).unwrap_or("weekly");
+    let hour = raw.get("hour").and_then(|v| v.as_u64()).unwrap_or(3);
+    let minute = raw.get("minute").and_then(|v| v.as_u64()).unwrap_or(0);
+    let time_str = raw
+        .get("time")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{hour:02}:{minute:02}"));
+    let day = raw.get("dayOfWeek").and_then(|v| v.as_u64()).unwrap_or(0);
+    let clean_recycle = raw.get("cleanRecycleBin").and_then(|v| v.as_bool()).unwrap_or(false);
+    let cats = raw.get("categories").cloned().unwrap_or_else(|| json!(["userTemp", "winTemp"]));
+    let next_text = if enabled {
+        match freq {
+            "daily" => format!("Quotidien à {time_str}"),
+            "monthly" => format!("Mensuel à {time_str}"),
+            _ => format!("Hebdomadaire à {time_str}"),
+        }
+    } else {
+        "Planification désactivée".into()
+    };
+    let sched = json!({
+        "enabled": enabled,
+        "frequency": freq,
+        "dayOfWeek": day,
+        "hour": hour,
+        "minute": minute,
+        "time": time_str,
+        "cleanRecycleBin": clean_recycle,
+        "categories": cats
+    });
+    json!({
+        "success": true,
+        "schedule": sched,
+        "nextRun": { "formattedText": next_text }
+    })
+}
+
 pub fn get_maintenance_schedule() -> Value {
     let p = profile::load_profile();
-    p.get("maintenanceSchedule")
-        .cloned()
-        .unwrap_or_else(|| {
-            json!({
-                "enabled": false,
-                "frequency": "weekly",
-                "dayOfWeek": 0,
-                "hour": 3,
-                "minute": 0,
-                "categories": ["temp_user", "temp_system"]
-            })
+    let raw = p.get("maintenanceSchedule").cloned().unwrap_or_else(|| {
+        json!({
+            "enabled": false,
+            "frequency": "weekly",
+            "dayOfWeek": 0,
+            "hour": 3,
+            "minute": 0,
+            "time": "03:00",
+            "cleanRecycleBin": false,
+            "categories": ["userTemp", "winTemp"]
         })
+    });
+    format_schedule_response(raw)
 }
 
 pub fn save_maintenance_schedule(schedule: Value) -> Value {
     profile::save_profile_patch(&json!({ "maintenanceSchedule": schedule }));
-    json!({ "success": true, "schedule": schedule })
+    format_schedule_response(schedule)
 }

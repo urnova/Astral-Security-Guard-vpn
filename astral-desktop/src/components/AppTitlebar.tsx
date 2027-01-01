@@ -51,7 +51,7 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
       <div className="tb-brand">
         <VanguardLogo size={22} glow={false} />
         <span className="tb-name">Vanguard Core</span>
-        <span className="tb-ver mono">v{appVersion || '2.0.1'}</span>
+        <span className="tb-ver mono">v{appVersion || '2.0.2'}</span>
         {Boolean(appVersion && appVersion.includes('-')) && (
           <span
             style={{

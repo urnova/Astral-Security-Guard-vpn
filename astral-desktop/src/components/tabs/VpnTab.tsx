@@ -223,14 +223,16 @@ export default function VpnTab() {
     try {
       const res = await api.vpnFetchServers(forceRefresh);
       if (res?.success && Array.isArray(res.servers) && res.servers.length > 0) {
-        const grouped = new Map<string, { cc: string; name: string; nodes: Array<{ ping: number; sessions: number; speedMbps: number }> }>();
+        const grouped = new Map<string, { cc: string; name: string; relayCount: number; nodes: Array<{ ping: number; sessions: number; speedMbps: number }> }>();
         for (const s of res.servers) {
           const cc = (s.countryCode || 'UN').toUpperCase();
           const name = s.country || cc;
           if (!grouped.has(cc)) {
-            grouped.set(cc, { cc, name, nodes: [] });
+            grouped.set(cc, { cc, name, relayCount: 0, nodes: [] });
           }
-          grouped.get(cc)!.nodes.push({
+          const g = grouped.get(cc)!;
+          g.relayCount += Math.max(1, Number(s.relayCount || 1));
+          g.nodes.push({
             ping: s.ping || 0,
             sessions: s.sessions || 0,
             speedMbps: s.speedMbps || 0,
@@ -245,7 +247,7 @@ export default function VpnTab() {
             name: g.name,
             latency: stats.bestPing,
             maxSpeedMbps: stats.maxSpeedMbps,
-            relayCount: g.nodes.length,
+            relayCount: Math.max(g.relayCount, g.nodes.length),
             activeSessionsTotal: stats.activeSessionsTotal,
           };
         });

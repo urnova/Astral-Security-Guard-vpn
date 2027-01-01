@@ -97,6 +97,7 @@ export default function App() {
     });
     const cleanupScanTrigger = api.on('action:trigger-scan', () => {
       setActiveTab('security');
+      api?.startScan?.({ mode: 'quick' }).catch(() => {});
     });
     const cleanupGamingToggle = api.on('gaming:toggle-manual', () => {
       setGaming((prev) => {
@@ -132,6 +133,27 @@ export default function App() {
       });
       await api.setAutostart?.(data.openAtLogin);
       await api.setMinimizeToTray?.(data.minimizeToTray);
+      if (typeof (data as any).downloadScannerEnabled === 'boolean') {
+        await api.saveScannerConfig?.({ enabled: (data as any).downloadScannerEnabled });
+      }
+      if ((data as any).aiBriefConsent) {
+        await api.setAiConsent?.((data as any).aiBriefConsent === true ? 'granted' : String((data as any).aiBriefConsent));
+      }
+      if (typeof (data as any).autoUpdateEnabled === 'boolean') {
+        await api.setAutoUpdate?.((data as any).autoUpdateEnabled);
+      }
+      if (typeof (data as any).gamingAutoDetect === 'boolean') {
+        await api.setAutoDetect?.((data as any).gamingAutoDetect);
+      }
+      if (typeof (data as any).hudEnabled === 'boolean') {
+        await api.hudSetState?.((data as any).hudEnabled);
+      }
+      if (typeof (data as any).notificationsEnabled === 'boolean' || typeof (data as any).soundEnabled === 'boolean') {
+        await api.notifications?.savePrefs?.({
+          notificationsEnabled: (data as any).notificationsEnabled ?? true,
+          soundEnabled: (data as any).soundEnabled ?? false,
+        });
+      }
     }
   };
 

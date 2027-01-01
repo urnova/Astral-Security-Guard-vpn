@@ -1,19 +1,21 @@
-// Icône de notification Windows native (Shell_NotifyIconW + menu contextuel complet, zéro crate externe).
+// Icône de notification Windows native (Shell_NotifyIconW + UIPI TaskbarCreated + vraie icône embarquée).
 
 use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, LoadIconW,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
-use windows_core::{HSTRING, PCWSTR};
+use windows_core::{HSTRING, PCWSTR, w};
 
 const WM_TRAYICON: u32 = WM_APP + 42;
 const ID_OPEN: u32 = 1001;
@@ -36,6 +38,8 @@ pub enum TrayAction {
 }
 
 static mut TRAY_TX: Option<Sender<TrayAction>> = None;
+static mut WM_TASKBAR_CREATED: u32 = 0;
+static mut TRAY_NID: Option<NOTIFYICONDATAW> = None;
 
 fn dispatch_action(action: TrayAction) {
     unsafe {
@@ -45,7 +49,56 @@ fn dispatch_action(action: TrayAction) {
     }
 }
 
+pub fn load_app_icon() -> HICON {
+    unsafe {
+        if let Ok(exe) = std::env::current_exe() {
+            let exe_h = HSTRING::from(exe.as_os_str());
+            let mut small_icon = HICON::default();
+            let count = ExtractIconExW(&exe_h, 0, None, Some(&mut small_icon), 1);
+            if count > 0 && !small_icon.is_invalid() {
+                return small_icon;
+            }
+            let mut large_icon = HICON::default();
+            let count_l = ExtractIconExW(&exe_h, 0, Some(&mut large_icon), None, 1);
+            if count_l > 0 && !large_icon.is_invalid() {
+                return large_icon;
+            }
+        }
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            if let Ok(ic) = LoadIconW(Some(hinst.into()), PCWSTR(1 as *const u16)) {
+                if !ic.is_invalid() {
+                    return ic;
+                }
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
+fn add_tray_icon_with_retry(nid: &NOTIFYICONDATAW) -> bool {
+    for attempt in 0..4 {
+        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, nid).as_bool() };
+        if ok {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    false
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let taskbar_msg = unsafe { *std::ptr::addr_of!(WM_TASKBAR_CREATED) };
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        unsafe {
+            if let Some(ref nid) = *std::ptr::addr_of!(TRAY_NID) {
+                let _ = Shell_NotifyIconW(NIM_ADD, nid);
+            }
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
@@ -116,21 +169,24 @@ pub fn spawn_tray<F: Fn(TrayAction) + Send + 'static>(on_action: F) {
 
     std::thread::spawn(move || unsafe {
         let Ok(hinstance) = GetModuleHandleW(None) else { return };
-        let class_name = HSTRING::from("VanguardCoreTrayClass");
+        let class_name = w!("VanguardCoreTrayClass");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
-            lpszClassName: PCWSTR(class_name.as_ptr()),
+            lpszClassName: class_name,
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
 
         let Ok(hwnd) = CreateWindowExW(
             Default::default(),
-            &class_name,
-            &HSTRING::from("Vanguard Core Tray"),
-            Default::default(),
-            0, 0, 0, 0,
+            class_name,
+            w!("Vanguard Core Tray"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            0,
+            0,
             None,
             None,
             Some(hinstance.into()),
@@ -139,20 +195,29 @@ pub fn spawn_tray<F: Fn(TrayAction) + Send + 'static>(on_action: F) {
             return;
         };
 
+        // Autoriser TaskbarCreated à travers UIPI quand Vanguard Core tourne élevé (~ RUNASADMIN)
+        let wm_tb = RegisterWindowMessageW(w!("TaskbarCreated"));
+        WM_TASKBAR_CREATED = wm_tb;
+        if wm_tb != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, wm_tb, MSGFLT_ALLOW, None);
+        }
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAYICON, MSGFLT_ALLOW, None);
+
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: WM_TRAYICON,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: load_app_icon(),
             ..Default::default()
         };
         let tip = "Vanguard Core — Protection & Performance";
         let utf16: Vec<u16> = tip.encode_utf16().collect();
         let len = utf16.len().min(nid.szTip.len() - 1);
         nid.szTip[..len].copy_from_slice(&utf16[..len]);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        TRAY_NID = Some(nid);
+        let _ = add_tray_icon_with_retry(&nid);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -161,4 +226,41 @@ pub fn spawn_tray<F: Fn(TrayAction) + Send + 'static>(on_action: F) {
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_or_loads_icon_and_creates_hidden_window() {
+        let ic = load_app_icon();
+        assert!(!ic.is_invalid());
+        unsafe {
+            let Ok(hinstance) = GetModuleHandleW(None) else { panic!("no hinstance") };
+            let class_name = w!("VanguardCoreTrayTestClass");
+            unsafe extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("Tray Test"),
+                WS_OVERLAPPEDWINDOW,
+                0, 0, 0, 0,
+                None, None, Some(hinstance.into()), None,
+            );
+            assert!(hwnd.is_ok());
+            if let Ok(h) = hwnd {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
+            }
+        }
+    }
 }

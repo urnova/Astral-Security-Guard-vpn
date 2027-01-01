@@ -124,8 +124,16 @@ pub fn get_installer_info() -> Value {
     let pkg = msi_path();
     let pkg_exists = pkg.is_file();
     let pkg_size = fs::metadata(&pkg).map(|m| m.len()).unwrap_or(0);
+    let eng = get_engine_status();
+    let is_inst = eng["installed"].as_bool().unwrap_or(false);
     json!({
         "success": true,
+        "installed": is_inst,
+        "components": {
+            "portableEngineInstalled": is_inst,
+            "serviceRunning": false,
+            "driverInstalled": eng["driverInstalled"].as_bool().unwrap_or(false)
+        },
         "package": {
             "version": OPENVPN_VERSION,
             "build": OPENVPN_BUILD,
@@ -138,7 +146,7 @@ pub fn get_installer_info() -> Value {
             "downloadedPath": if pkg_exists { Some(pkg.to_string_lossy().to_string()) } else { None },
             "sizeBytes": pkg_size
         },
-        "engine": get_engine_status()
+        "engine": eng
     })
 }
 
@@ -421,8 +429,28 @@ pub fn get_status() -> Value {
     if let Some(Some(st)) = g.as_deref() {
         let dur = (chrono::Utc::now().timestamp() - st.started_at).max(0);
         let (live_state, rx, tx) = query_mgmt_traffic(st.mgmt_port);
+        let status_obj = json!({
+            "state": live_state,
+            "connected": true,
+            "durationSeconds": dur,
+            "durationSec": dur,
+            "bytesReceived": rx,
+            "bytesSent": tx,
+            "bytesAvailable": true,
+            "publicIp": st.relay_ip,
+            "relayIp": st.relay_ip,
+            "killSwitchActive": st.killswitch_applied,
+            "activeServer": {
+                "id": format!("vg-{}-{}", st.country_code, st.relay_ip),
+                "name": st.server_name,
+                "country": st.country,
+                "countryCode": st.country_code,
+                "ip": st.relay_ip
+            }
+        });
         return json!({
             "success": true,
+            "status": status_obj,
             "connected": true,
             "state": live_state,
             "serverName": st.server_name,
@@ -435,8 +463,22 @@ pub fn get_status() -> Value {
             "killSwitchActive": st.killswitch_applied
         });
     }
+    let status_obj = json!({
+        "state": "disconnected",
+        "connected": false,
+        "durationSeconds": 0,
+        "durationSec": 0,
+        "bytesReceived": 0,
+        "bytesSent": 0,
+        "bytesAvailable": false,
+        "publicIp": Value::Null,
+        "relayIp": Value::Null,
+        "killSwitchActive": false,
+        "activeServer": Value::Null
+    });
     json!({
         "success": true,
+        "status": status_obj,
         "connected": false,
         "state": "disconnected",
         "serverName": Value::Null,
@@ -617,16 +659,24 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
     }
 }
 
-pub fn connect(server_id: &str) -> Value {
+pub fn connect(raw_server_id: &str) -> Value {
+    // Accepter "country:JP" (VpnTab), "JP", ou "vg-JP-1.2.3.4"
+    let server_id = raw_server_id
+        .trim()
+        .strip_prefix("country:")
+        .unwrap_or_else(|| raw_server_id.trim());
     let _ = fetch_servers(false);
     let candidates: Vec<Value> = {
         let g = server_cache().lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, ref summary, ref map)) = *g else {
-            return json!({ "success": false, "error": "Catalogue VPN vide. Actualisez les serveurs." });
+            return json!({ "success": false, "error": "Catalogue VPN vide. Actualisez les serveurs.", "message": "Catalogue VPN vide. Actualisez les serveurs." });
         };
         let target_code = summary
             .iter()
-            .find(|s| s["id"].as_str() == Some(server_id) || s["countryCode"].as_str() == Some(server_id))
+            .find(|s| {
+                s["id"].as_str() == Some(server_id)
+                    || s["countryCode"].as_str().map(|c| c.eq_ignore_ascii_case(server_id)).unwrap_or(false)
+            })
             .and_then(|s| s["countryCode"].as_str())
             .map(|s| s.to_string());
         if let Some(code) = target_code {
@@ -640,7 +690,7 @@ pub fn connect(server_id: &str) -> Value {
         }
     };
     if candidates.is_empty() {
-        return json!({ "success": false, "error": "Aucun relais trouvé pour cette sélection." });
+        return json!({ "success": false, "error": "Aucun relais trouvé pour cette sélection.", "message": "Aucun relais trouvé pour cette sélection." });
     }
 
     let failover = get_auto_failover()["enabled"].as_bool().unwrap_or(true);
@@ -710,7 +760,15 @@ pub fn connect_imported_profile(content: &str, username: &str, password: &str, l
     } else {
         None
     };
-    spawn_openvpn(&cfg_path, auth_file, label, label, "CUSTOM", "ovpn")
+    let mut res = spawn_openvpn(&cfg_path, auth_file, label, label, "CUSTOM", "ovpn");
+    if let Some(o) = res.as_object_mut() {
+        o.insert("serverId".into(), json!("custom:ovpn"));
+        o.insert("label".into(), json!(if label.is_empty() { "Profil .ovpn personnalisé" } else { label }));
+        if let Some(err) = o.get("error").cloned() {
+            o.entry("message").or_insert(err);
+        }
+    }
+    res
 }
 
 pub fn disconnect() -> Value {
@@ -757,7 +815,19 @@ pub fn detect_third_party_vpns() -> Value {
             detected.push(json!({ "name": name, "active": true }));
         }
     }
-    json!({ "success": true, "vpns": detected, "conflicts": detected })
+    let first_name = detected
+        .first()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let has_conflict = !detected.is_empty();
+    json!({
+        "success": true,
+        "status": if has_conflict { "conflict_confirmed" } else { "clear" },
+        "vpnName": first_name,
+        "vpns": detected,
+        "conflicts": detected
+    })
 }
 
 #[cfg(test)]

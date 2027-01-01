@@ -135,22 +135,75 @@ fn downloads_dir() -> PathBuf {
     user.join("Downloads")
 }
 
-pub fn get_config() -> Value {
-    let p = profile::load_profile();
-    p.get("scannerConfig").cloned().unwrap_or_else(|| {
-        json!({
-            "enabled": true,
-            "watchFolder": downloads_dir().to_string_lossy().to_string(),
-            "autoQuarantineThreats": true,
-            "notifyOnClean": false,
-            "watchUsb": true
-        })
+fn default_config_obj() -> Value {
+    let dl = downloads_dir().to_string_lossy().to_string();
+    json!({
+        "enabled": true,
+        "watchFolder": dl.clone(),
+        "watchDirs": [dl],
+        "autoQuarantineThreats": true,
+        "notifyOnClean": false,
+        "showModalEvenIfSafe": false,
+        "watchUsb": true,
+        "usbScanEnabled": true,
+        "soundEnabled": true,
+        "discreteMode": false
     })
 }
 
-pub fn save_config(cfg: &Value) -> Value {
+fn read_merged_config() -> Value {
+    let mut cfg = default_config_obj();
+    if let Some(saved) = profile::load_profile().get("scannerConfig").and_then(|v| v.as_object()) {
+        if let Some(dst) = cfg.as_object_mut() {
+            for (k, v) in saved {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    cfg
+}
+
+pub fn get_config() -> Value {
+    let cfg = read_merged_config();
+    let mut out = cfg.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.insert("success".into(), json!(true));
+        o.insert("config".into(), cfg);
+    }
+    out
+}
+
+pub fn save_config(patch: &Value) -> Value {
+    let mut cfg = read_merged_config();
+    if let (Some(dst), Some(src)) = (cfg.as_object_mut(), patch.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+            match k.as_str() {
+                "usbScanEnabled" => { dst.insert("watchUsb".into(), v.clone()); }
+                "watchUsb" => { dst.insert("usbScanEnabled".into(), v.clone()); }
+                "showModalEvenIfSafe" => { dst.insert("notifyOnClean".into(), v.clone()); }
+                "notifyOnClean" => { dst.insert("showModalEvenIfSafe".into(), v.clone()); }
+                "watchDirs" => {
+                    if let Some(first) = v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()) {
+                        dst.insert("watchFolder".into(), json!(first));
+                    }
+                }
+                "watchFolder" => {
+                    if let Some(s) = v.as_str() {
+                        dst.insert("watchDirs".into(), json!([s]));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     profile::save_profile_patch(&json!({ "scannerConfig": cfg }));
-    json!({ "success": true, "config": cfg })
+    let mut out = cfg.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.insert("success".into(), json!(true));
+        o.insert("config".into(), cfg);
+    }
+    out
 }
 
 pub fn get_history() -> Value {
@@ -246,7 +299,13 @@ pub fn get_quarantine() -> Value {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) == Some("json") {
                 if let Ok(raw) = fs::read_to_string(&p) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(o) = v.as_object_mut() {
+                            if !o.contains_key("threatName") {
+                                let r = o.get("reason").cloned().unwrap_or_else(|| json!("Menace détectée"));
+                                o.insert("threatName".into(), r);
+                            }
+                        }
                         items.push(v);
                     }
                 }
@@ -403,12 +462,20 @@ pub fn scan_file(path: &Path) -> Value {
         .map(|a| a.contains(&path_lc) || file_sha.as_ref().map(|h| a.contains(h)).unwrap_or(false))
         .unwrap_or(false);
     if is_allowed {
+        let fname = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let ext = path.extension().and_then(|e| e.to_str()).map(|s| format!(".{}", s.to_lowercase())).unwrap_or_default();
+        let sid = uuid::Uuid::new_v4().to_string();
         return json!({
             "success": true,
-            "status": "allowed",
+            "id": sid,
+            "scanId": sid,
+            "status": "safe",
             "verdict": "clean",
+            "actionTaken": "allowed",
             "filePath": path.to_string_lossy().to_string(),
-            "fileName": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            "fileName": fname,
+            "ext": ext,
+            "extension": ext
         });
     }
 
@@ -418,27 +485,46 @@ pub fn scan_file(path: &Path) -> Value {
     let is_suspicious = res["isSuspicious"].as_bool().unwrap_or(false);
     let reason = res["reason"].as_str().unwrap_or("").to_string();
     let mut quarantine_id: Option<String> = None;
+    let mut auto_quarantined = false;
 
     if is_threat && get_config()["autoQuarantineThreats"].as_bool().unwrap_or(true) {
         if let Ok(qid) = quarantine_file(path, &reason) {
             quarantine_id = Some(qid);
+            auto_quarantined = true;
         }
     } else if is_suspicious {
         // Politique Orange : verrou temporaire d'exécution réversible
         lock_suspicious_exec(path);
     }
 
+    let ext = path.extension().and_then(|e| e.to_str()).map(|s| format!(".{}", s.to_lowercase())).unwrap_or_default();
     if let Some(obj) = res.as_object_mut() {
         obj.insert("success".into(), json!(true));
+        obj.insert("id".into(), json!(scan_id));
         obj.insert("scanId".into(), json!(scan_id));
+        obj.insert("ext".into(), json!(ext));
+        obj.insert("extension".into(), json!(ext));
+        obj.insert("threatName".into(), json!(reason));
         obj.insert("timestamp".into(), json!(chrono::Utc::now().timestamp_millis()));
         obj.insert("quarantineId".into(), json!(quarantine_id));
+        obj.insert("autoQuarantined".into(), json!(auto_quarantined));
+        obj.insert(
+            "actionTaken".into(),
+            json!(if auto_quarantined {
+                "quarantined"
+            } else if is_suspicious {
+                "locked"
+            } else {
+                "none"
+            }),
+        );
+        // Statuts alignés sur DownloadScanModal & SecurityTab (jamais undefined)
         obj.insert(
             "status".into(),
             json!(if is_threat {
-                "quarantined"
+                "threat"
             } else if is_suspicious {
-                "suspicious"
+                "suspect"
             } else {
                 "safe"
             }),
@@ -504,7 +590,8 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
                         if verdict != "clean" || notify_clean {
                             emit("download-scanner:scan-complete", res);
                         }
-                        emit("download-scanner:history-updated", get_history());
+                        let hist_arr = get_history()["history"].clone();
+                        emit("download-scanner:history-updated", hist_arr);
                     }
                 }
             }

@@ -88,15 +88,51 @@ if ($cfg) {
 
 pub fn get_diagnostics() -> Value {
     let ad = get_adapters();
-    let ping = tcp_ping_ms("1.1.1.1", 443);
+    let cf_ping = tcp_ping_ms("1.1.1.1", 443);
+    let gg_ping = tcp_ping_ms("8.8.8.8", 443);
+    let gw_ip = ad["gateway"].as_str().unwrap_or("");
+    let gw_ping = if !gw_ip.is_empty() && gw_ip != "—" {
+        let p = tcp_ping_ms(gw_ip, 80);
+        if p > 0 { Some(p) } else { None }
+    } else {
+        None
+    };
+    let iface_name = ad["activeAdapter"]["name"].as_str().unwrap_or("").to_string();
+    let dns_prov = ad["dnsProvider"].as_str().unwrap_or("auto").to_lowercase();
+    let dns_key = if dns_prov.contains("cloudflare") {
+        "cloudflare"
+    } else if dns_prov.contains("google") {
+        "google"
+    } else if dns_prov.contains("quad9") {
+        "quad9"
+    } else if dns_prov.contains("opendns") {
+        "opendns"
+    } else {
+        "auto"
+    };
+    let dns_server = ad["dnsServers"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     json!({
         "success": true,
-        "pingMs": ping,
+        "pingMs": cf_ping,
         "gateway": ad["gateway"],
         "localIp": ad["localIp"],
         "dnsServers": ad["dnsServers"],
         "dnsProvider": ad["dnsProvider"],
-        "adapter": ad["activeAdapter"]
+        "dns": dns_key,
+        "dnsServer": dns_server,
+        "interfaceName": iface_name,
+        "adapterName": iface_name,
+        "adapter": ad["activeAdapter"],
+        "probes": {
+            "cloudflareMs": if cf_ping > 0 { json!(cf_ping) } else { Value::Null },
+            "googleMs": if gg_ping > 0 { json!(gg_ping) } else { Value::Null },
+            "gateway": { "latencyMs": gw_ping }
+        }
     })
 }
 
@@ -111,12 +147,14 @@ pub fn test_dns_latencies() -> Value {
     for (id, name, ip) in targets {
         let lat = tcp_ping_ms(ip, 53);
         let lat = if lat == 0 { tcp_ping_ms(ip, 443) } else { lat };
+        let ok = lat > 0;
         results.push(json!({
             "id": id,
             "name": name,
             "ip": ip,
-            "latencyMs": lat,
-            "reachable": lat > 0
+            "latencyMs": if ok { json!(lat) } else { Value::Null },
+            "status": if ok { "ok" } else { "unreachable" },
+            "reachable": ok
         }));
     }
     json!({ "success": true, "results": results })
@@ -191,8 +229,16 @@ pub fn speedtest() -> Value {
         up_mbps = ((payload.len() as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
     }
 
+    let result = json!({
+        "downloadMbps": down_mbps,
+        "uploadMbps": up_mbps,
+        "pingMs": ping,
+        "server": "Cloudflare Edge",
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    });
     json!({
         "success": down_mbps > 0.0,
+        "result": result,
         "downloadMbps": down_mbps,
         "uploadMbps": up_mbps,
         "pingMs": ping
@@ -215,12 +261,19 @@ pub fn get_stack_status() -> Value {
         .find(|l| l.to_lowercase().contains("auto-tuning") || l.to_lowercase().contains("réglage auto"))
         .map(|l| l.splitn(2, ':').nth(1).unwrap_or("normal").trim().to_string())
         .unwrap_or_else(|| "normal".into());
+    let optimized = autotuning.to_lowercase().contains("normal");
     json!({
         "success": true,
         "status": "ok",
+        "isOptimized": optimized,
         "dnsCacheEntries": entries,
         "autoTuning": autotuning,
-        "profile": "Windows Standard"
+        "profile": if optimized { "Optimisé TCP Normal" } else { "Windows Standard" },
+        "stack": {
+            "dnsCacheEntries": entries,
+            "autoTuning": autotuning,
+            "profile": if optimized { "Optimisé TCP Normal" } else { "Windows Standard" }
+        }
     })
 }
 

@@ -83,7 +83,11 @@ impl UpdaterState {
             "installStage": if matches!(self, UpdaterState::Ready { .. }) { "downloaded" } else { "idle" },
             "installError": Value::Null,
             "downloadedInstallerPath": path,
-            "fallbackUrl": format!("https://github.com/{GITHUB_REPO}/releases/latest"),
+            "fallbackUrl": if matches!(self, UpdaterState::Error { .. }) {
+                json!(format!("https://github.com/{GITHUB_REPO}/releases/latest"))
+            } else {
+                Value::Null
+            },
             "pausedForGame": paused_for_game
         })
     }

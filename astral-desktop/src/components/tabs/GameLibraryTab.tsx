@@ -31,8 +31,12 @@ export interface LibraryGame {
   epicAppName?: string;
   ubisoftId?: string;
   path?: string;
+  installDir?: string;
   exePath?: string;
   exeName?: string;
+  launchUrl?: string;
+  uninstallUrl?: string;
+  uninstallString?: string;
 }
 
 export interface GameProfileConfig {
@@ -241,9 +245,13 @@ export default function GameLibraryTab({
         appId: g.appId,
         epicAppName: g.epicAppName,
         ubisoftId: g.ubisoftId,
-        path: g.path,
+        path: g.path || g.installDir,
+        installDir: g.installDir || g.path,
         exePath: g.exePath,
         exeName: g.exeName,
+        launchUrl: g.launchUrl,
+        uninstallUrl: g.uninstallUrl,
+        uninstallString: g.uninstallString,
       }));
       setGames(normalized);
       refreshRunningGames();

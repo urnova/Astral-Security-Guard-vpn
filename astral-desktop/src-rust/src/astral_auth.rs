@@ -48,6 +48,7 @@ pub fn get_status_json() -> Value {
     match load_session() {
         Some(s) => json!({
             "authenticated": true,
+            "verified": true,
             "session": {
                 "employeeId": s.employee_id,
                 "displayName": s.display_name,
@@ -61,6 +62,7 @@ pub fn get_status_json() -> Value {
         }),
         None => json!({
             "authenticated": false,
+            "verified": false,
             "session": Value::Null
         }),
     }
@@ -143,6 +145,7 @@ pub fn verify(employee_id: &str, code: &str) -> Value {
     json!({
         "success": true,
         "authenticated": true,
+        "verified": true,
         "session": {
             "employeeId": sess.employee_id,
             "displayName": sess.display_name,
@@ -158,20 +161,36 @@ pub fn verify(employee_id: &str, code: &str) -> Value {
 
 pub fn verify_token() -> Value {
     let Some(sess) = load_session() else {
-        return json!({ "success": false, "valid": false, "error": "Aucune session active." });
+        return json!({ "success": false, "valid": false, "tokenValid": false, "expired": true, "error": "Aucune session active." });
     };
     let url = format!("{TOKEN_VERIFY_URL}?token={}", sess.session_token);
     let agent = win_util::http_agent(10);
-    match agent.get(&url).header("User-Agent", "Vanguard-Core/2.0.0").call() {
+    match agent.get(&url).header("User-Agent", "Vanguard-Core/2.0.2").call() {
         Ok(mut r) => {
             let body: Value = r.body_mut().read_json().unwrap_or_else(|_| json!({}));
             let valid = body.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
             if !valid {
                 logout();
             }
-            json!({ "success": true, "valid": valid, "data": body })
+            json!({
+                "success": true,
+                "valid": valid,
+                "tokenValid": valid,
+                "expired": !valid,
+                "session": {
+                    "employeeId": sess.employee_id,
+                    "displayName": sess.display_name,
+                    "email": sess.email,
+                    "grade": sess.grade,
+                    "gradeLevel": sess.grade_level,
+                    "roleTitle": sess.role_title,
+                    "verifiedAt": sess.verified_at,
+                    "expiresAt": sess.expires_at
+                },
+                "data": body
+            })
         }
-        Err(e) => json!({ "success": false, "valid": false, "error": e.to_string() }),
+        Err(e) => json!({ "success": false, "valid": false, "tokenValid": false, "expired": false, "error": e.to_string() }),
     }
 }
 

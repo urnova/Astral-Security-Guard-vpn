@@ -86,15 +86,28 @@ pub fn get_metrics() -> Value {
         0
     };
 
+    let cached_gpu = HW_CACHE
+        .get()
+        .and_then(|c| c.lock().ok())
+        .and_then(|g| g.as_ref().and_then(|v| v["gpuName"].as_str().map(|s| s.to_string())))
+        .unwrap_or_default();
+    let uptime_sec = System::uptime();
+    let uptime_hours = (uptime_sec as f64 / 3600.0 * 10.0).round() / 10.0;
+
     json!({
         "success": true,
         "data": {
             "cpuPercent": cpu_percent,
             "cpuCores": cpu_cores,
             "cpuName": cpu_name,
+            "cpuModel": cpu_name,
+            "gpuName": cached_gpu,
             "ramPercent": ram_percent,
-            "ramUsed": ram_used,
-            "ramTotal": ram_total,
+            // ramUsed / ramTotal exposés en Go pour SystemContext (ramUsed.toFixed(1) Go)
+            "ramUsed": ram_used_gb,
+            "ramTotal": ram_total_gb,
+            "ramUsedBytes": ram_used,
+            "ramTotalBytes": ram_total,
             "ramUsedGB": ram_used_gb,
             "ramTotalGB": ram_total_gb,
             "diskUsedGB": d_used_r,
@@ -102,7 +115,8 @@ pub fn get_metrics() -> Value {
             "diskTotalGB": d_total_r,
             "diskPercent": disk_percent,
             "disks": all_disks,
-            "uptimeSec": System::uptime()
+            "uptimeSec": uptime_sec,
+            "uptimeHours": uptime_hours
         },
         "cpuPercent": cpu_percent,
         "ramPercent": ram_percent,
@@ -154,7 +168,7 @@ pub fn kill_process(pid: u32) -> Value {
 /// Libère la mémoire inactive (EmptyWorkingSet) en excluant les processus système critiques.
 pub fn empty_working_sets() -> Value {
     let before = get_metrics();
-    let before_mb = before["data"]["ramUsed"].as_u64().unwrap_or(0) / 1_048_576;
+    let before_mb = before["data"]["ramUsedBytes"].as_u64().unwrap_or(0) / 1_048_576;
 
     let excluded = [
         "system",
@@ -206,7 +220,7 @@ pub fn empty_working_sets() -> Value {
     }
 
     let after = get_metrics();
-    let after_mb = after["data"]["ramUsed"].as_u64().unwrap_or(0) / 1_048_576;
+    let after_mb = after["data"]["ramUsedBytes"].as_u64().unwrap_or(0) / 1_048_576;
     let freed_mb = before_mb.saturating_sub(after_mb);
 
     json!({
@@ -268,6 +282,35 @@ $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Obje
         .unwrap_or_else(|| json!({}));
 
     let is_laptop = extra.get("isLaptop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let gpu_name = extra.get("gpuName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let gpu_driver = extra.get("gpuDriver").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let gpu_vram = extra.get("gpuVramGB").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let bios_ver = extra.get("biosVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let board = extra.get("motherboard").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let gpu_lc = gpu_name.to_lowercase();
+    let (vendor, driver_url) = if gpu_lc.contains("nvidia") || gpu_lc.contains("geforce") || gpu_lc.contains("rtx") || gpu_lc.contains("gtx") {
+        ("NVIDIA", "https://www.nvidia.com/fr-fr/drivers/")
+    } else if gpu_lc.contains("amd") || gpu_lc.contains("radeon") {
+        ("AMD", "https://www.amd.com/fr/support")
+    } else if gpu_lc.contains("intel") {
+        ("Intel", "https://www.intel.fr/content/www/fr/fr/download-center/home.html")
+    } else {
+        ("Autre", "")
+    };
+    let gpus = if !gpu_name.is_empty() {
+        vec![json!({
+            "name": gpu_name,
+            "vendor": vendor,
+            "driverVersion": gpu_driver,
+            "driverVersionDisplay": if gpu_driver.is_empty() { "Inconnue".to_string() } else { gpu_driver.clone() },
+            "vramGB": gpu_vram,
+            "isPrimary": true,
+            "isVirtual": gpu_lc.contains("basic") || gpu_lc.contains("virtual") || gpu_lc.contains("parsec"),
+            "driverUrl": driver_url
+        })]
+    } else {
+        vec![]
+    };
     let info = json!({
         "success": true,
         "cpu": cpu_name,
@@ -275,13 +318,22 @@ $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Obje
         "cpuCores": cpu_cores,
         "ramTotalGB": ram_total_gb,
         "os": os_name,
-        "gpu": extra.get("gpuName").and_then(|v| v.as_str()).unwrap_or(""),
-        "gpuName": extra.get("gpuName").and_then(|v| v.as_str()).unwrap_or(""),
-        "gpuDriver": extra.get("gpuDriver").and_then(|v| v.as_str()).unwrap_or(""),
-        "gpuVramGB": extra.get("gpuVramGB").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        "biosVersion": extra.get("biosVersion").and_then(|v| v.as_str()).unwrap_or(""),
-        "motherboard": extra.get("motherboard").and_then(|v| v.as_str()).unwrap_or(""),
-        "isLaptop": is_laptop
+        "gpu": gpu_name,
+        "gpuName": gpu_name,
+        "gpuDriver": gpu_driver,
+        "gpuVramGB": gpu_vram,
+        "biosVersion": bios_ver,
+        "motherboard": board,
+        "isLaptop": is_laptop,
+        "hardware": {
+            "cpu": { "name": cpu_name, "cores": cpu_cores },
+            "ram": { "totalGB": ram_total_gb },
+            "motherboard": if board.is_empty() { Value::Null } else { json!({ "model": board, "name": board }) },
+            "bios": if bios_ver.is_empty() { Value::Null } else { json!({ "version": bios_ver }) },
+            "gpus": gpus,
+            "isLaptop": is_laptop,
+            "os": os_name
+        }
     });
 
     if let Ok(mut guard) = cell.lock() {

@@ -139,6 +139,8 @@ function installWryBridge() {
       invoke('support:report-issue', payload),
     supportChat: (payload: { message: string; history?: Array<{ role: string; content: string }> }) =>
       invoke('support:chat', payload),
+    sendTelemetryEvent: (payload: { name: string }) =>
+      invoke('telemetry:send-event', payload),
 
     // Admin & Elevation
     getAdminStatus: () => invoke('admin:get-status'),

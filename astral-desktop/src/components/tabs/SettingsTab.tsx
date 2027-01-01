@@ -174,6 +174,18 @@ export default function SettingsTab({
   const [diagResults, setDiagResults] = useState<{ name: string; status: string; ok: boolean }[]>([]);
   const [runningDiag, setRunningDiag] = useState(false);
 
+  // Support Eva & Télémétrie opt-in
+  const [telemetryConsent, setTelemetryConsent] = useState(false);
+  const [telemetryStatus, setTelemetryStatus]   = useState('');
+  const [supportMsgs, setSupportMsgs]           = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
+  const [supportInput, setSupportInput]         = useState('');
+  const [supportSending, setSupportSending]     = useState(false);
+  const [bugTitle, setBugTitle]                 = useState('');
+  const [bugMessage, setBugMessage]             = useState('');
+  const [bugIncludeDiag, setBugIncludeDiag]     = useState(true);
+  const [bugSending, setBugSending]             = useState(false);
+  const [bugFeedback, setBugFeedback]           = useState<{ ok: boolean; msg: string } | null>(null);
+
   // Error / notice
   const [notice, setNotice] = useState('');
   const [error, setError]   = useState('');
@@ -206,6 +218,7 @@ export default function SettingsTab({
         }
         if (typeof p.openAtLogin === 'boolean') setAutostart(p.openAtLogin);
         if (typeof p.minimizeToTray === 'boolean') setMinimizeToTray(p.minimizeToTray);
+        if (typeof p.telemetryConsent === 'boolean') setTelemetryConsent(p.telemetryConsent);
       }
     }).catch(() => {});
 
@@ -1568,27 +1581,193 @@ export default function SettingsTab({
               <div
                 style={{
                   borderTop: '1px solid var(--line)',
-                  paddingTop: 16,
+                  paddingTop: 18,
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 10,
+                  gap: 16,
                 }}
               >
-                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>Support & signalement</div>
-                <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.5 }}>
-                  Signalez un bug ou contactez l'équipe Astral Technologie. Aucun diagnostic n'est envoyé sans votre action explicite.
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text)' }}>Support intégré &amp; Télémétrie opt-in</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3, lineHeight: 1.5 }}>
+                    Aucune donnée n’est envoyée sans votre action ou consentement explicite. Les échanges passent par le proxy sécurisé Astral Hub (zéro clé API dans l’application).
+                  </div>
                 </div>
+
+                {/* Télémétrie opt-in stricte */}
+                <div className="setting-row" style={{ background: 'rgba(255,255,255,0.02)', padding: '12px 14px', borderRadius: 10, border: '1px solid var(--line)' }}>
+                  <div className="setting-info">
+                    <div className="setting-title">Partager des statistiques anonymes d’amélioration</div>
+                    <div className="setting-desc">
+                      Désactivé par défaut. Envoie uniquement la version et les événements d’usage agrégés vers Astral Hub.
+                      {telemetryStatus && <span style={{ display: 'block', marginTop: 4, color: 'var(--a1)' }}>{telemetryStatus}</span>}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    {telemetryConsent && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={async () => {
+                          setTelemetryStatus('Test en cours…');
+                          const r = await api?.sendTelemetryEvent?.({ name: 'manual_diagnostic_ping' });
+                          setTelemetryStatus(r?.ok || r?.success ? 'Signal reçu par Astral Hub.' : (r?.error || 'Échec de l’envoi.'));
+                        }}
+                      >
+                        Tester
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`sw ${telemetryConsent ? 'on' : ''}`}
+                      role="switch"
+                      aria-checked={telemetryConsent}
+                      onClick={async () => {
+                        const next = !telemetryConsent;
+                        setTelemetryConsent(next);
+                        setTelemetryStatus('');
+                        await api?.saveUserProfile?.({ telemetryConsent: next });
+                        showToast(next ? 'Télémétrie opt-in activée.' : 'Télémétrie désactivée.');
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {/* Assistant Support Eva */}
+                <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--line)', borderRadius: 10, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>Assistant Support Eva</div>
+                  {supportMsgs.length > 0 && (
+                    <div style={{ maxHeight: 170, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, padding: '6px 4px' }}>
+                      {supportMsgs.map((m, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start',
+                            maxWidth: '88%',
+                            padding: '8px 11px',
+                            borderRadius: 9,
+                            fontSize: 11.8,
+                            lineHeight: 1.45,
+                            background: m.role === 'user' ? 'rgba(var(--a1r), 0.16)' : 'rgba(255,255,255,0.05)',
+                            border: `1px solid ${m.role === 'user' ? 'rgba(var(--a1r), 0.30)' : 'var(--line)'}`,
+                            color: 'var(--text)',
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          {m.content}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      type="text"
+                      className="input"
+                      placeholder="Posez une question à Eva (bug, VPN, coffre-fort, mise à jour)…"
+                      value={supportInput}
+                      onChange={(e) => setSupportInput(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter' && supportInput.trim() && !supportSending) {
+                          e.preventDefault();
+                          const msg = supportInput.trim();
+                          setSupportInput('');
+                          const nextHist = [...supportMsgs, { role: 'user' as const, content: msg }];
+                          setSupportMsgs(nextHist);
+                          setSupportSending(true);
+                          const res = await api?.supportChat?.({ message: msg, history: nextHist });
+                          const reply = res?.reply || res?.message || res?.answer || res?.error || 'Le service Support Eva est temporairement indisponible.';
+                          setSupportMsgs((prev) => [...prev, { role: 'assistant', content: String(reply) }]);
+                          setSupportSending(false);
+                        }
+                      }}
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={supportSending || !supportInput.trim()}
+                      onClick={async () => {
+                        const msg = supportInput.trim();
+                        if (!msg) return;
+                        setSupportInput('');
+                        const nextHist = [...supportMsgs, { role: 'user' as const, content: msg }];
+                        setSupportMsgs(nextHist);
+                        setSupportSending(true);
+                        const res = await api?.supportChat?.({ message: msg, history: nextHist });
+                        const reply = res?.reply || res?.message || res?.answer || res?.error || 'Le service Support Eva est temporairement indisponible.';
+                        setSupportMsgs((prev) => [...prev, { role: 'assistant', content: String(reply) }]);
+                        setSupportSending(false);
+                      }}
+                    >
+                      {supportSending ? '…' : 'Envoyer'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Signaler un bug (ticket Astral Hub) */}
+                <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--line)', borderRadius: 10, padding: 14, display: 'flex', flexDirection: 'column', gap: 9 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>Signaler un bug (ticket Astral Hub)</div>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="Titre court (ex : Icône manquante dans la bibliothèque)"
+                    value={bugTitle}
+                    onChange={(e) => setBugTitle(e.target.value)}
+                  />
+                  <textarea
+                    className="input"
+                    rows={3}
+                    placeholder="Décrivez le problème rencontré…"
+                    value={bugMessage}
+                    onChange={(e) => setBugMessage(e.target.value)}
+                    style={{ resize: 'vertical', fontFamily: 'inherit' }}
+                  />
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 11.5, color: 'var(--muted)', cursor: 'pointer' }}>
+                      <input type="checkbox" className="cb" checked={bugIncludeDiag} onChange={(e) => setBugIncludeDiag(e.target.checked)} />
+                      <span>Joindre le résumé technique (version &amp; OS uniquement)</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={bugSending || !bugTitle.trim() || !bugMessage.trim()}
+                      onClick={async () => {
+                        setBugSending(true);
+                        setBugFeedback(null);
+                        const res = await api?.reportIssue?.({
+                          title: bugTitle.trim(),
+                          message: bugMessage.trim(),
+                          includeDiagnostics: bugIncludeDiag,
+                        });
+                        if (res?.ok || res?.success || res?.ticketId || res?.id) {
+                          setBugTitle('');
+                          setBugMessage('');
+                          setBugFeedback({ ok: true, msg: 'Signalement transmis à Astral Hub. Merci !' });
+                        } else {
+                          setBugFeedback({ ok: false, msg: res?.error || 'Impossible d’envoyer le ticket pour le moment.' });
+                        }
+                        setBugSending(false);
+                      }}
+                    >
+                      {bugSending ? 'Envoi…' : 'Envoyer le signalement'}
+                    </button>
+                  </div>
+                  {bugFeedback && (
+                    <div style={{ fontSize: 11.5, color: bugFeedback.ok ? 'var(--ok)' : 'var(--bad)' }}>{bugFeedback.msg}</div>
+                  )}
+                </div>
+
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    className="btn btn-secondary btn-sm"
+                    className="btn btn-ghost btn-sm"
                     onClick={() => api?.openExternal?.('https://vanguardcore.astraltechnologie.fr/')}
                   >
                     Site officiel
                   </button>
                   <button
                     type="button"
-                    className="btn btn-secondary btn-sm"
+                    className="btn btn-ghost btn-sm"
                     onClick={() => api?.openExternal?.('https://www.astraltechnologie.fr/')}
                   >
                     Centre Support Astral

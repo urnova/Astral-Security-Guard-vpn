@@ -87,7 +87,8 @@ pub fn dispatch(
         // Admin & Helper
         "admin:get-status" => {
             let adm = win_util::is_admin();
-            json!({ "isAdmin": adm, "elevated": adm, "persistent": win_util::is_admin_persistent() })
+            let pers = win_util::is_admin_persistent();
+            json!({ "isAdmin": adm, "elevated": adm, "persistent": pers, "isPersistent": pers })
         }
         "admin:relaunch-elevated" => match win_util::relaunch_elevated() {
             Ok(_) => {
@@ -166,6 +167,28 @@ pub fn dispatch(
                 Err(e) => json!({ "success": false, "error": format!("Assistant support indisponible : {e}") }),
             }
         }
+        "telemetry:send-event" => {
+            if !profile::get_bool("telemetryConsent", false) {
+                return json!({ "success": false, "error": "Consentement télémétrie non accordé (opt-in strict)." });
+            }
+            let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let body = json!({
+                "kind": "event",
+                "consent": { "analytics": true },
+                "name": payload.get("name").and_then(|v| v.as_str()).unwrap_or("app_heartbeat"),
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "platform": "windows-rust"
+            });
+            let agent = win_util::http_agent(10);
+            match agent
+                .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
+                .header("Content-Type", "application/json")
+                .send_json(&body)
+            {
+                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true })),
+                Err(e) => json!({ "success": false, "error": format!("Service télémétrie indisponible : {e}") }),
+            }
+        }
 
         // Auto-Updater (Standard Astral double canal)
         "updater:get-state" => current_updater_json(),
@@ -184,7 +207,14 @@ pub fn dispatch(
             }
             let out = current_updater_json();
             emit("updater:state-changed", out.clone());
-            json!({ "success": true, "state": out })
+            let has_err = out.get("error").map(|v| !v.is_null()).unwrap_or(false);
+            json!({
+                "success": !has_err,
+                "status": out["status"],
+                "updateInfo": out["updateInfo"],
+                "error": out["error"],
+                "state": out
+            })
         }
         "updater:download" => {
             let target = {
@@ -281,7 +311,10 @@ pub fn dispatch(
             json!({ "success": true, "deferred": true })
         }
         "updater:minimize-window" => json!({ "success": true }),
-        "updater:get-preview-channel" => json!({ "enabled": current_channel() == "beta" }),
+        "updater:get-preview-channel" => {
+            let en = current_channel() == "beta";
+            json!({ "enabled": en, "previewChannel": en })
+        }
         "updater:set-preview-channel" => {
             let en = arg_bool(args, 0, false);
             if en && !astral_auth::has_valid_session() {
@@ -293,7 +326,10 @@ pub fn dispatch(
             }));
             json!({ "success": true, "enabled": en })
         }
-        "updater:get-auto-update" => json!({ "enabled": profile::get_bool("autoUpdateEnabled", true) }),
+        "updater:get-auto-update" => {
+            let en = profile::get_bool("autoUpdateEnabled", true);
+            json!({ "enabled": en, "autoUpdateEnabled": en })
+        }
         "updater:set-auto-update" => {
             let en = arg_bool(args, 0, true);
             profile::save_profile_patch(&json!({ "autoUpdateEnabled": en }));
@@ -329,7 +365,15 @@ pub fn dispatch(
 
         // Security & Defender
         "security:get-status" => security::get_status(),
-        "security:start-scan" => security::start_scan_with_emit(arg_str(args, 0), emit),
+        "security:start-scan" => {
+            if let Some(obj) = arg(args, 0).and_then(|v| v.as_object()) {
+                let mode = obj.get("mode").or_else(|| obj.get("type")).and_then(|v| v.as_str()).unwrap_or("quick");
+                let cp = obj.get("customPath").and_then(|v| v.as_str());
+                security::start_scan_with_emit(mode, cp, emit)
+            } else {
+                security::start_scan_with_emit(arg_str(args, 0), None, emit)
+            }
+        }
         "security:cancel-scan" => security::cancel_scan(),
         "security:toggle-realtime" => security::toggle_realtime(arg_bool(args, 0, true)),
         "security:get-exclusions" => security::get_exclusions(),
@@ -341,7 +385,7 @@ pub fn dispatch(
         "security:get-ai-consent" => json!({ "consent": profile::get_str("aiConsent", "declined") }),
         "security:set-ai-consent" => {
             let c = arg_str(args, 0);
-            profile::save_profile_patch(&json!({ "aiConsent": c }));
+            let _ = daily_brief::set_ai_consent(c);
             emit("daily-brief:consent-changed", json!({ "consent": c }));
             json!({ "success": true, "consent": c })
         }
@@ -401,12 +445,13 @@ pub fn dispatch(
         "download-scanner:get-config" => download_scanner::get_config(),
         "download-scanner:save-config" => download_scanner::save_config(arg(args, 0).unwrap_or(&json!({}))),
         "download-scanner:select-folder" => {
-            json!({ "success": true, "folder": win_util::pick_folder("Dossier surveillé") })
+            let f = win_util::pick_folder("Dossier surveillé");
+            json!({ "success": f.is_some(), "folder": f, "folderPath": f })
         }
         "download-scanner:scan-file" => {
             let res = download_scanner::scan_file(Path::new(arg_str(args, 0)));
             emit("download-scanner:scan-complete", res.clone());
-            emit("download-scanner:history-updated", download_scanner::get_history());
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
             res
         }
         "download-scanner:get-history" => download_scanner::get_history(),
@@ -417,7 +462,7 @@ pub fn dispatch(
             if let Some(sc) = res.get("scan") {
                 emit("download-scanner:scan-complete", sc.clone());
             }
-            emit("download-scanner:history-updated", download_scanner::get_history());
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
             res
         }
         "download-scanner:restore-threat" => {
@@ -449,8 +494,11 @@ pub fn dispatch(
             download_scanner::open_folder_by_scan_id(id)
         }
         "download-scanner:open-defender-history" => {
-            let _ = win_util::open_external("windowsdefender://threat/");
-            json!({ "success": true })
+            let ok = win_util::cmd_hidden("explorer.exe")
+                .arg("windowsdefender://threat/")
+                .spawn()
+                .is_ok();
+            json!({ "success": ok })
         }
 
         // Performance, Maintenance & Pilotes GPU
@@ -499,7 +547,14 @@ pub fn dispatch(
         "network:test-dns-latencies" | "network:dns-benchmark" => network::test_dns_latencies(),
         "network:set-dns" => network::set_dns(arg_str(args, 0)),
         "network:flush-dns-cache" => network::flush_dns_cache(),
-        "network:speedtest" => network::speedtest(),
+        "network:speedtest" => {
+            emit("network-event", json!({ "type": "speedtest-start" }));
+            let res = network::speedtest();
+            if let Some(r) = res.get("result") {
+                emit("network-event", json!({ "type": "speedtest-complete", "result": r }));
+            }
+            res
+        }
         "network:cancel-speedtest" => json!({ "success": true }),
         "network:get-wifi-diag" | "network:wifi-interference" => network::wifi_diag(),
         "network:get-stack-status" => network::get_stack_status(),
@@ -545,7 +600,19 @@ pub fn dispatch(
         "vpn:get-status" => vpn::get_status(),
         "vpn:get-engine-status" => vpn::get_engine_status(),
         "vpn:get-installer-info" => vpn::get_installer_info(),
-        "vpn:install-engine" => vpn::download_engine_msi(|prog| emit("vpn:installer-progress", prog)),
+        "vpn:install-engine" => {
+            let eng = vpn::get_engine_status();
+            if eng["installed"].as_bool().unwrap_or(false) {
+                json!({ "success": true, "installed": true, "engine": eng, "message": "Moteur OpenVPN déjà prêt." })
+            } else {
+                let dl = vpn::download_engine_msi(|prog| emit("vpn:installer-progress", prog));
+                if dl["success"].as_bool().unwrap_or(false) {
+                    vpn::execute_msi_installer(true)
+                } else {
+                    dl
+                }
+            }
+        }
         "vpn:verify-package" => vpn::verify_msi_package(),
         "vpn:execute-msi-installer" => {
             let consent = arg(args, 0).and_then(|v| v.get("consentGiven")).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -554,12 +621,16 @@ pub fn dispatch(
         "vpn:fetch-servers" => vpn::fetch_servers(arg_bool(args, 0, false)),
         "vpn:connect" => {
             let res = vpn::connect(arg_str(args, 0));
-            emit("vpn:state-changed", vpn::get_status());
+            let st = vpn::get_status();
+            emit("vpn:state-changed", st.clone());
+            emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
             res
         }
         "vpn:disconnect" => {
             let res = vpn::disconnect();
-            emit("vpn:state-changed", vpn::get_status());
+            let st = vpn::get_status();
+            emit("vpn:state-changed", st.clone());
+            emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
             res
         }
         "vpn:detect-all" | "vpn:detect-installed" | "vpn:get-coexistence-status" => vpn::detect_third_party_vpns(),
@@ -581,12 +652,16 @@ pub fn dispatch(
                 p.get("password").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("label").and_then(|v| v.as_str()).unwrap_or("Profil .ovpn"),
             );
-            emit("vpn:state-changed", vpn::get_status());
+            let st = vpn::get_status();
+            emit("vpn:state-changed", st.clone());
+            emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
             res
         }
         "vpn:clear-imported-profile" => {
             let res = vpn::disconnect();
-            emit("vpn:state-changed", vpn::get_status());
+            let st = vpn::get_status();
+            emit("vpn:state-changed", st.clone());
+            emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
             res
         }
 
@@ -624,100 +699,176 @@ pub fn dispatch(
         }
         "gaming:apply-game-profile" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            gaming::apply_game_profile(
-                p.get("game").and_then(|v| v.as_str()).unwrap_or(""),
-                p.get("profile").and_then(|v| v.as_str()).unwrap_or(""),
-            )
+            let game = p.get("game").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            gaming::apply_game_profile(&game, p)
         }
         "gaming:restore-system-state" => gaming::restore_system_state(),
         "gaming:suspend-browsers" => gaming::suspend_browsers(arg_bool(args, 0, false)),
         "gaming:confirm-detection" => gaming::toggle_gaming(Some(true)),
         "gaming:reject-detection" => gaming::restore_system_state(),
 
-        // Notifications
-        "notifications:get-history" => json!({ "success": true, "history": profile::get_notification_history() }),
+        // Notifications (tableaux bruts + merge prefs + test string/objet)
+        "notifications:get-history" => Value::Array(profile::get_notification_history()),
         "notifications:mark-read" => {
             let ids = arg(args, 0).and_then(|v| v.as_array()).map(|arr| {
                 arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>()
             });
             let h = profile::mark_notifications_read(ids.as_deref());
-            emit("notifications:updated", json!({ "history": h }));
+            emit("notifications:updated", Value::Array(h.clone()));
             json!({ "success": true, "history": h })
         }
         "notifications:clear-history" => {
             profile::clear_notifications();
-            emit("notifications:updated", json!({ "history": [] }));
+            emit("notifications:updated", Value::Array(vec![]));
             json!({ "success": true })
         }
         "notifications:get-prefs" => {
-            profile::load_profile().get("notificationPrefs").cloned().unwrap_or_else(|| json!({ "enabled": true }))
+            profile::load_profile().get("notificationPrefs").cloned().unwrap_or_else(|| json!({
+                "enabled": true,
+                "notificationsEnabled": true,
+                "dndEnabled": false,
+                "sound": false,
+                "soundEnabled": false,
+                "soundVolume": 50
+            }))
         }
         "notifications:save-prefs" => {
-            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            profile::save_profile_patch(&json!({ "notificationPrefs": p }));
-            json!({ "success": true })
+            let patch = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let mut cur = profile::load_profile()
+                .get("notificationPrefs")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let (Some(dst), Some(src)) = (cur.as_object_mut(), patch.as_object()) {
+                for (k, v) in src {
+                    if k == "categories" && v.is_object() {
+                        let mut cats = dst.get("categories").and_then(|c| c.as_object().cloned()).unwrap_or_default();
+                        if let Some(sc) = v.as_object() {
+                            for (ck, cv) in sc {
+                                cats.insert(ck.clone(), cv.clone());
+                            }
+                        }
+                        dst.insert("categories".into(), Value::Object(cats));
+                    } else {
+                        dst.insert(k.clone(), v.clone());
+                        match k.as_str() {
+                            "notificationsEnabled" => { dst.insert("enabled".into(), v.clone()); }
+                            "enabled" => { dst.insert("notificationsEnabled".into(), v.clone()); }
+                            "soundEnabled" => { dst.insert("sound".into(), v.clone()); }
+                            "sound" => { dst.insert("soundEnabled".into(), v.clone()); }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let mut prof_patch = serde_json::Map::new();
+            prof_patch.insert("notificationPrefs".into(), cur.clone());
+            if let Some(dnd) = patch.get("dndEnabled") {
+                prof_patch.insert("dndEnabled".into(), dnd.clone());
+            }
+            profile::save_profile_patch(&Value::Object(prof_patch));
+            json!({ "success": true, "prefs": cur })
         }
         "notifications:emit" | "notification:send" | "notification:test" | "notifications:test" => {
-            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            let title = p.get("title").and_then(|v| v.as_str()).unwrap_or("Vanguard Core");
-            let msg = p.get("message").or_else(|| p.get("body")).and_then(|v| v.as_str()).unwrap_or("Notification de test.");
-            let sev = p.get("severity").or_else(|| p.get("type")).and_then(|v| v.as_str()).unwrap_or("info");
+            let (sev, title, msg) = if let Some(s) = arg(args, 0).and_then(|v| v.as_str()) {
+                match s {
+                    "warning" => ("warning", "Alerte de test", "Vérification des notifications d'avertissement Vanguard Core."),
+                    "error" => ("error", "Erreur de test", "Vérification des alertes critiques Vanguard Core."),
+                    _ => ("success", "Test réussi", "Les notifications Vanguard Core fonctionnent correctement."),
+                }
+            } else {
+                let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+                let sv = match p.get("severity").or_else(|| p.get("type")).and_then(|v| v.as_str()).unwrap_or("info") {
+                    "warning" => "warning",
+                    "error" => "error",
+                    "success" => "success",
+                    _ => "info",
+                };
+                let t = p.get("title").and_then(|v| v.as_str()).unwrap_or("Vanguard Core").to_string();
+                let m = p.get("message").or_else(|| p.get("body")).and_then(|v| v.as_str()).unwrap_or("Notification de test.").to_string();
+                let item = profile::push_notification("system", sv, &t, &m, None);
+                emit("notification:toast", item.clone());
+                emit("notification:trigger", item.clone());
+                emit("notifications:updated", Value::Array(profile::get_notification_history()));
+                return json!({ "success": true, "delivered": true, "notification": item });
+            };
             let item = profile::push_notification("system", sev, title, msg, None);
             emit("notification:toast", item.clone());
-            emit("notifications:updated", json!({ "history": profile::get_notification_history() }));
-            json!({ "success": true, "notification": item })
+            emit("notification:trigger", item.clone());
+            emit("notifications:updated", Value::Array(profile::get_notification_history()));
+            json!({ "success": true, "delivered": true, "notification": item })
         }
 
-        // Vault (VGV1 complet — zéro stub)
+        // Vault (VGV1 complet — pickers directs + rejet IPC sur success:false)
         "vault:get-status" => vault::get_status(),
         "vault:get-default-path" => vault::get_default_path(),
         "vault:get-known-vaults" => vault::get_known_vaults(),
         "vault:select-folder" => {
             let t = arg(args, 0).and_then(|v| v.get("title")).and_then(|v| v.as_str()).unwrap_or("Choisir le dossier du coffre");
-            json!({ "success": true, "path": win_util::pick_folder(t) })
+            match win_util::pick_folder(t) {
+                Some(p) => Value::String(p),
+                None => Value::Null,
+            }
         }
         "vault:select-import-files" => {
-            json!({ "success": true, "paths": win_util::pick_files("Importer des fichiers dans le coffre", "Tous (*.*)|*.*", true) })
+            json!(win_util::pick_files("Importer des fichiers dans le coffre", "Tous (*.*)|*.*", true))
         }
         "vault:select-extract-dest" => {
             let def = arg(args, 0).and_then(|v| v.get("defaultFilename")).and_then(|v| v.as_str()).unwrap_or("fichier");
-            json!({ "success": true, "path": win_util::pick_save_file("Extraire le fichier", def, "Tous (*.*)|*.*") })
+            match win_util::pick_save_file("Extraire le fichier", def, "Tous (*.*)|*.*") {
+                Some(p) => Value::String(p),
+                None => Value::Null,
+            }
         }
         "vault:select-export-dest" => {
             let t = arg(args, 0).and_then(|v| v.get("title")).and_then(|v| v.as_str()).unwrap_or("Choisir le dossier d'export");
-            json!({ "success": true, "path": win_util::pick_folder(t) })
+            match win_util::pick_folder(t) {
+                Some(p) => Value::String(p),
+                None => Value::Null,
+            }
         }
         "vault:select-archive-save-path" => {
             let def = arg(args, 0).and_then(|v| v.get("defaultFilename")).and_then(|v| v.as_str()).unwrap_or("vanguard-vault.vgv");
-            json!({ "success": true, "path": win_util::pick_save_file("Exporter l'archive portable (.vgv)", def, "Archive Vault (*.vgv)|*.vgv|Tous (*.*)|*.*") })
+            match win_util::pick_save_file("Exporter l'archive portable (.vgv)", def, "Archive Vault (*.vgv)|*.vgv|Tous (*.*)|*.*") {
+                Some(p) => Value::String(p),
+                None => Value::Null,
+            }
         }
         "vault:select-archive-file" => {
-            let p = win_util::pick_files("Importer une archive (.vgv)", "Archive Vault (*.vgv)|*.vgv|Tous (*.*)|*.*", false)
+            match win_util::pick_files("Importer une archive (.vgv)", "Archive Vault (*.vgv)|*.vgv|Tous (*.*)|*.*", false)
                 .into_iter()
-                .next();
-            json!({ "success": p.is_some(), "path": p })
+                .next()
+            {
+                Some(p) => Value::String(p),
+                None => Value::Null,
+            }
         }
         "vault:create" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            let res = vault::create_vault(
+            let mut res = vault::create_vault(
                 p.get("vaultRoot").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("password").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("withRecoveryKey").and_then(|v| v.as_bool()).unwrap_or(true),
             );
             emit("vault:status-changed", vault::get_status());
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
             res
         }
         "vault:open" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let pw = p.get("password").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let rk = p.get("recoveryKeyString").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-            let res = vault::open_vault(
+            let mut res = vault::open_vault(
                 p.get("vaultRoot").and_then(|v| v.as_str()).unwrap_or(""),
                 pw,
                 rk,
             );
             vault::touch_activity();
             emit("vault:status-changed", vault::get_status());
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
             res
         }
         "vault:lock" | "vault:close" => {
@@ -731,18 +882,25 @@ pub fn dispatch(
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
-            let res = vault::import_files(&paths);
+            let mut res = vault::import_files(&paths);
             vault::touch_activity();
             emit("vault:status-changed", vault::get_status());
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
             res
         }
         "vault:extract-file" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             vault::touch_activity();
-            vault::extract_file(
+            let mut res = vault::extract_file(
                 p.get("virtualPath").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("destDiskPath").and_then(|v| v.as_str()).unwrap_or(""),
-            )
+            );
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
+            res
         }
         "vault:preview-file" => {
             vault::touch_activity();
@@ -754,19 +912,29 @@ pub fn dispatch(
         }
         "vault:delete-file" => {
             let vp = arg(args, 0).and_then(|v| v.get("virtualPath")).and_then(|v| v.as_str()).unwrap_or("");
-            let res = vault::delete_file(vp);
+            let mut res = vault::delete_file(vp);
             vault::touch_activity();
             emit("vault:status-changed", vault::get_status());
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
             res
         }
         "vault:change-password" => {
             let np = arg(args, 0).and_then(|v| v.get("newPassword")).and_then(|v| v.as_str()).unwrap_or("");
-            vault::change_password(np)
+            let mut res = vault::change_password(np);
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
+            res
         }
         "vault:configure-recovery" => {
             let action = arg(args, 0).and_then(|v| v.get("action")).and_then(|v| v.as_str()).unwrap_or("add");
-            let res = vault::configure_recovery(action);
+            let mut res = vault::configure_recovery(action);
             emit("vault:status-changed", vault::get_status());
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
             res
         }
         "vault:export-recovery-kit" => {
@@ -782,18 +950,26 @@ pub fn dispatch(
         }
         "vault:export" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            vault::export_vault(
+            let mut res = vault::export_vault(
                 p.get("destPath").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("mode").and_then(|v| v.as_str()).unwrap_or("backup_encrypted"),
                 p.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(true),
-            )
+            );
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
+            res
         }
         "vault:import-archive" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            vault::import_archive(
+            let mut res = vault::import_archive(
                 p.get("archivePath").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("targetVaultDir").and_then(|v| v.as_str()).unwrap_or(""),
-            )
+            );
+            if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+                if let Some(o) = res.as_object_mut() { o.insert("__reject".into(), json!(true)); }
+            }
+            res
         }
         "vault:cancel-operation" => json!({ "success": true }),
 

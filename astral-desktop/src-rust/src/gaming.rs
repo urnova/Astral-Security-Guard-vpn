@@ -39,39 +39,105 @@ pub fn is_game_active() -> bool {
 
 pub fn get_settings() -> Value {
     let p = profile::load_profile();
-    p.get("gamingSettings").cloned().unwrap_or_else(|| {
+    let mut s = p.get("gamingSettings").cloned().unwrap_or_else(|| {
         json!({
             "autoDetect": true,
             "autoBoost": true,
+            "suspendBg": true,
             "autoRamClean": true,
+            "autoFreeRam": true,
             "autoRamIntervalSec": 300,
+            "ramIntervalSec": 300,
             "autoOverlay": false,
+            "autoHudOnGame": false,
+            "hudEnabled": false,
             "suspendBrowsers": false,
+            "autoSuspendBrowsers": false,
             "priorityBoost": true
         })
-    })
+    });
+    // Synchroniser les alias bidirectionnels pour GamingTab et le watcher Rust
+    if let Some(obj) = s.as_object_mut() {
+        let susp = obj.get("autoSuspendBrowsers").or_else(|| obj.get("suspendBrowsers")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let hud = obj.get("autoHudOnGame").or_else(|| obj.get("autoOverlay")).or_else(|| obj.get("hudEnabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let ram = obj.get("autoFreeRam").or_else(|| obj.get("autoRamClean")).and_then(|v| v.as_bool()).unwrap_or(true);
+        let interval = obj.get("ramIntervalSec").or_else(|| obj.get("autoRamIntervalSec")).and_then(|v| v.as_u64()).unwrap_or(300);
+        let boost = obj.get("suspendBg").or_else(|| obj.get("autoBoost")).and_then(|v| v.as_bool()).unwrap_or(true);
+        obj.insert("suspendBrowsers".into(), json!(susp));
+        obj.insert("autoSuspendBrowsers".into(), json!(susp));
+        obj.insert("autoOverlay".into(), json!(hud));
+        obj.insert("autoHudOnGame".into(), json!(hud));
+        obj.insert("hudEnabled".into(), json!(hud));
+        obj.insert("autoRamClean".into(), json!(ram));
+        obj.insert("autoFreeRam".into(), json!(ram));
+        obj.insert("autoRamIntervalSec".into(), json!(interval));
+        obj.insert("ramIntervalSec".into(), json!(interval));
+        obj.insert("autoBoost".into(), json!(boost));
+        obj.insert("suspendBg".into(), json!(boost));
+        obj.insert("settings".into(), Value::Object(obj.clone()));
+    }
+    s
 }
 
 pub fn set_setting(key: &str, val: Value) -> Value {
     let mut s = get_settings();
     if let Some(obj) = s.as_object_mut() {
-        obj.insert(key.to_string(), val);
+        obj.remove("settings");
+        obj.insert(key.to_string(), val.clone());
+        match key {
+            "autoSuspendBrowsers" | "suspendBrowsers" => {
+                obj.insert("autoSuspendBrowsers".into(), val.clone());
+                obj.insert("suspendBrowsers".into(), val);
+            }
+            "autoHudOnGame" | "autoOverlay" | "hudEnabled" => {
+                obj.insert("autoHudOnGame".into(), val.clone());
+                obj.insert("autoOverlay".into(), val.clone());
+                obj.insert("hudEnabled".into(), val);
+            }
+            "autoFreeRam" | "autoRamClean" => {
+                obj.insert("autoFreeRam".into(), val.clone());
+                obj.insert("autoRamClean".into(), val);
+            }
+            "ramIntervalSec" | "autoRamIntervalSec" => {
+                obj.insert("ramIntervalSec".into(), val.clone());
+                obj.insert("autoRamIntervalSec".into(), val);
+            }
+            "suspendBg" | "autoBoost" => {
+                obj.insert("suspendBg".into(), val.clone());
+                obj.insert("autoBoost".into(), val);
+            }
+            _ => {}
+        }
     }
     profile::save_profile_patch(&json!({ "gamingSettings": s }));
-    json!({ "success": true, "settings": s })
+    let mut out = s.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.insert("success".into(), json!(true));
+        o.insert("settings".into(), s);
+    }
+    out
 }
 
 pub fn set_all_automations(enabled: bool) -> Value {
     let mut s = get_settings();
     if let Some(obj) = s.as_object_mut() {
-        obj.insert("autoDetect".into(), json!(enabled));
-        obj.insert("autoBoost".into(), json!(enabled));
-        obj.insert("autoRamClean".into(), json!(enabled));
-        obj.insert("autoOverlay".into(), json!(enabled));
-        obj.insert("suspendBrowsers".into(), json!(enabled));
+        obj.remove("settings");
+        for k in [
+            "autoDetect", "autoBoost", "suspendBg",
+            "autoRamClean", "autoFreeRam",
+            "autoOverlay", "autoHudOnGame", "hudEnabled",
+            "suspendBrowsers", "autoSuspendBrowsers",
+        ] {
+            obj.insert(k.into(), json!(enabled));
+        }
     }
     profile::save_profile_patch(&json!({ "gamingSettings": s }));
-    json!({ "success": true, "settings": s })
+    let mut out = s.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.insert("success".into(), json!(true));
+        o.insert("settings".into(), s);
+    }
+    out
 }
 
 pub fn get_auto_detect() -> Value {
@@ -97,33 +163,36 @@ pub fn get_status() -> Value {
 }
 
 pub fn get_profiles() -> Value {
-    let map = profile::load_profile()
-        .get("gameProfiles")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
+    let raw = profile::load_profile().get("gameProfiles").cloned();
+    let map = match raw {
+        Some(Value::Object(m)) => Value::Object(m),
+        Some(Value::Array(arr)) => {
+            let mut m = serde_json::Map::new();
+            for item in arr {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    let st = item.get("settings").cloned().unwrap_or_else(|| item.clone());
+                    m.insert(name.to_string(), st);
+                }
+            }
+            Value::Object(m)
+        }
+        _ => json!({}),
+    };
     json!({ "success": true, "profiles": map })
 }
 
 pub fn save_profile(name: &str, settings: Value) -> Value {
-    let mut list = get_profiles()["profiles"].as_array().cloned().unwrap_or_default();
-    let entry = json!({ "name": name, "settings": settings, "updatedAt": chrono::Utc::now().to_rfc3339() });
-    if let Some(pos) = list.iter().position(|x| x["name"].as_str() == Some(name)) {
-        list[pos] = entry;
-    } else {
-        list.push(entry);
-    }
-    profile::save_profile_patch(&json!({ "gameProfiles": list }));
-    json!({ "success": true, "profiles": list })
+    let mut map = get_profiles()["profiles"].as_object().cloned().unwrap_or_default();
+    map.insert(name.to_string(), settings);
+    profile::save_profile_patch(&json!({ "gameProfiles": map }));
+    json!({ "success": true, "profiles": map })
 }
 
-pub fn apply_game_profile(game: &str, profile_name: &str) -> Value {
-    let mut map = profile::load_profile()
-        .get("appliedGameProfiles")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    map.insert(game.to_string(), json!(profile_name));
-    profile::save_profile_patch(&json!({ "appliedGameProfiles": map }));
-    json!({ "success": true, "game": game, "profile": profile_name })
+pub fn apply_game_profile(game: &str, payload: Value) -> Value {
+    let mut map = get_profiles()["profiles"].as_object().cloned().unwrap_or_default();
+    map.insert(game.to_string(), payload.clone());
+    profile::save_profile_patch(&json!({ "gameProfiles": map }));
+    json!({ "success": true, "game": game, "profile": payload, "profiles": map })
 }
 
 // Suspension / reprise réelle des processus via ntdll NtSuspendProcess / NtResumeProcess
@@ -252,10 +321,12 @@ pub fn toggle_gaming(force: Option<bool>) -> Value {
 
 pub fn get_presentmon_status() -> Value {
     let p = win_util::bin_dir().join("PresentMon-x64.exe");
+    let ok = p.exists();
     json!({
         "success": true,
-        "available": p.exists(),
-        "installed": p.exists(),
+        "available": ok,
+        "isAvailable": ok,
+        "installed": ok,
         "path": p.to_string_lossy(),
         "fps": LAST_FPS.load(Ordering::Relaxed)
     })
@@ -263,12 +334,25 @@ pub fn get_presentmon_status() -> Value {
 
 pub fn get_hud_metrics() -> Value {
     let m = telemetry::get_metrics();
+    let cpu = m["data"]["cpuPercent"].clone();
+    let ram = m["data"]["ramPercent"].clone();
+    let fps = LAST_FPS.load(Ordering::Relaxed);
+    let active = is_game_active();
+    let metrics = json!({
+        "cpu": cpu,
+        "ram": ram,
+        "ramPercent": ram,
+        "fps": fps,
+        "gamingActive": active
+    });
     json!({
         "success": true,
-        "cpu": m["data"]["cpuPercent"],
-        "ram": m["data"]["ramPercent"],
-        "fps": LAST_FPS.load(Ordering::Relaxed),
-        "gamingActive": is_game_active()
+        "metrics": metrics,
+        "cpu": cpu,
+        "ram": ram,
+        "ramPercent": ram,
+        "fps": fps,
+        "gamingActive": active
     })
 }
 
@@ -865,13 +949,14 @@ pub fn get_running_games() -> Value {
                 let mut item = g.clone();
                 if let Some(o) = item.as_object_mut() {
                     o.insert("pid".into(), json!(pid.as_u32()));
+                    o.insert("gameName".into(), json!(gname));
                 }
                 matched.push(item);
                 break;
             }
         }
     }
-    json!({ "success": true, "games": matched, "running": matched })
+    json!({ "success": true, "games": matched, "running": matched, "runningGames": matched })
 }
 
 /// Surveillance périodique anti-rebond (appelée par le thread de fond dans `main.rs`).
@@ -880,6 +965,7 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
         return None;
     }
     let running = get_running_games()["games"].as_array().cloned().unwrap_or_default();
+    emit("gaming:running-games-changed", json!({ "runningGames": running, "games": running }));
     let was_active = is_game_active();
 
     if let Some(first) = running.first() {
@@ -930,21 +1016,39 @@ pub fn launch_game(game: &Value) -> Value {
 }
 
 pub fn stop_game(game: &Value) -> Value {
+    let target_pid = game.get("pid").and_then(|v| v.as_u64()).map(|n| n as u32);
+    let target_exe = game.get("exeName").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
     let dir = game.get("installDir").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-    if dir.len() < 8 {
-        return json!({ "success": false, "error": "Chemin d'installation introuvable." });
-    }
+    let gname = game.get("gameName").or_else(|| game.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+
     let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let mut stopped = 0u32;
-    for p in sys.processes().values() {
-        if let Some(exe) = p.exe() {
-            if exe.to_string_lossy().to_lowercase().starts_with(&dir) && p.kill() {
+
+    if let Some(pid) = target_pid {
+        if let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) {
+            if p.kill() {
                 stopped += 1;
             }
         }
     }
-    json!({ "success": stopped > 0, "stopped": stopped })
+    if stopped == 0 {
+        for p in sys.processes().values() {
+            let p_name = p.name().to_string_lossy().to_lowercase();
+            let p_exe = p.exe().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let hit = (dir.len() >= 8 && p_exe.starts_with(&dir))
+                || (!target_exe.is_empty() && p_name == target_exe)
+                || (gname.len() >= 4 && p_name.contains(&gname.replace(' ', "")));
+            if hit && !is_non_game_process(&p_name, &p_exe) && p.kill() {
+                stopped += 1;
+            }
+        }
+    }
+    if stopped > 0 {
+        json!({ "success": true, "stopped": stopped })
+    } else {
+        json!({ "success": false, "stopped": 0, "error": "Aucun processus de jeu correspondant trouvé." })
+    }
 }
 
 pub fn uninstall_game(game: &Value) -> Value {

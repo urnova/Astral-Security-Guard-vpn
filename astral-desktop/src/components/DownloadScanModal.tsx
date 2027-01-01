@@ -209,7 +209,7 @@ export default function DownloadScanModal() {
     },
   };
 
-  const cfg = statusConfig[scan.status];
+  const cfg = statusConfig[scan.status] || statusConfig.safe;
 
   return (
     <div
