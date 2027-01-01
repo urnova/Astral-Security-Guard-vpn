@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import Dashboard from './components/tabs/Dashboard';
 import SecurityTab from './components/tabs/SecurityTab';
 import PerformanceTab from './components/tabs/PerformanceTab';
@@ -47,6 +47,7 @@ export default function App() {
   const [splashDone, setSplashDone]       = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [profileData, setProfileData]       = useState<any>(null);
+  const shownUpdateVerRef                   = useRef<string | null>(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -97,20 +98,33 @@ export default function App() {
     const cleanupStop   = api.on('gaming:game-stopped', () => {
       setGaming(false); setCurrentGame(null);
     });
-    const cleanupUpdate = api.on('updater:state-changed', (s: any) => {
-      if (s) setUpdaterState(s);
-      if (
-        (s?.status === 'available' || s?.status === 'downloading' || (s?.status === 'downloaded' && !s?.isDeferred)) &&
-        s.updateInfo &&
-        !s?.pausedForGame
-      ) {
-        setUpdateInfo((prev: any) => prev || s.updateInfo);
+    const applyUpdaterState = (s: any) => {
+      if (!s) return;
+      setUpdaterState(s);
+      const ver = s?.updateInfo?.version ? String(s.updateInfo.version) : '';
+      const activeStatus =
+        s?.status === 'available' ||
+        s?.status === 'downloading' ||
+        (s?.status === 'downloaded' && !s?.isDeferred);
+      if (activeStatus && s?.updateInfo && ver) {
+        if (shownUpdateVerRef.current !== ver) {
+          shownUpdateVerRef.current = ver;
+          setUpdateInfo(s.updateInfo);
+          setUpdateModalMinimized(false);
+        } else {
+          setUpdateInfo((prev: any) => prev || s.updateInfo);
+        }
       }
       if (s?.status === 'downloaded' && !s?.isDeferred && !s?.pausedForGame) {
         setUpdateModalMinimized(false);
         if (s.updateInfo) setUpdateInfo(s.updateInfo);
       }
-    });
+    };
+
+    // Lecture immédiate de l'état updater (évite de rater une détection survenue pendant le splash/boot)
+    api.getUpdaterState?.().then(applyUpdaterState).catch(() => {});
+
+    const cleanupUpdate = api.on('updater:state-changed', applyUpdaterState);
     const cleanupProfile = api.on('profile:updated', () => refreshProfile());
 
     // Tray listeners

@@ -100,9 +100,7 @@ export default function Sidebar({
         <div className="user-avatar">{initials}</div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <span className="user-name truncate">{fullName}</span>
-          <span className="user-role">
-            {gamingActive && currentGame ? `Jeu : ${currentGame}` : 'Paramètres'}
-          </span>
+          <span className="user-role truncate">Paramètres</span>
         </div>
         <ChevronRight size={14} style={{ color: 'var(--dim)', flexShrink: 0 }} />
       </div>

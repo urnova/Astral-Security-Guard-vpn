@@ -424,6 +424,7 @@ pub fn dispatch(
             emit("updater:state-changed", current_updater_json());
             let ch = current_channel();
             let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"), &ch);
+            let game_running = gaming::is_game_active();
             {
                 let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                 let keep_existing = match &res {
@@ -436,6 +437,9 @@ pub fn dispatch(
                     g.state = res.clone();
                     g.deferred = false;
                 }
+                if matches!(res, updater::UpdaterState::Available { .. }) && game_running {
+                    g.paused_for_game = true;
+                }
             }
             let out = current_updater_json();
             emit("updater:state-changed", out.clone());
@@ -444,7 +448,11 @@ pub fn dispatch(
                     "updater",
                     "info",
                     &format!("Mise à jour v{version} disponible"),
-                    "Une nouvelle version de Vanguard Core est prête à être téléchargée.",
+                    if game_running {
+                        "Une nouvelle version est disponible (installation reportée pendant votre partie)."
+                    } else {
+                        "Une nouvelle version de Vanguard Core est prête à être téléchargée."
+                    },
                     &format!("upd-avail:{version}"),
                     Some("settings"),
                 );

@@ -448,7 +448,7 @@ fn main() {
         });
     }
 
-    // Vérification automatique périodique de mise à jour (6 s au boot, puis toutes les 30 min)
+    // Vérification automatique périodique de mise à jour (6 s au boot, puis toutes les 5 min)
     {
         let em = emitter.clone();
         std::thread::spawn(move || {
@@ -458,7 +458,7 @@ fn main() {
                 if res["status"].as_str() == Some("available") && profile::get_bool("autoUpdateEnabled", true) {
                     let _ = ipc::dispatch("updater:download", &[], em.as_ref());
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1800));
+                std::thread::sleep(std::time::Duration::from_secs(300));
             }
         });
     }
