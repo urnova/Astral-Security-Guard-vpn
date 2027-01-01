@@ -1,13 +1,19 @@
 // Réseau natif : interfaces, vrais DNS actifs, passerelle, latence TCP, speedtest réel et diagnostic Wi-Fi.
 
-use crate::win_util;
+use crate::{profile, win_util};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static ADAPTER_CACHE: OnceLock<Mutex<Option<(i64, Value)>>> = OnceLock::new();
+static SPEEDTEST_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_speedtest() {
+    SPEEDTEST_CANCEL.store(true, Ordering::SeqCst);
+}
 
 fn invalidate_adapter_cache() {
     if let Some(c) = ADAPTER_CACHE.get() {
@@ -156,14 +162,34 @@ pub fn get_diagnostics() -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let dns_label = match dns_key {
+        "cloudflare" => "Cloudflare (1.1.1.1)",
+        "google" => "Google (8.8.8.8)",
+        "quad9" => "Quad9 (9.9.9.9)",
+        "opendns" => "OpenDNS (208.67.222.222)",
+        _ => "Automatique (Box FAI)",
+    };
+    let iface_desc = ad["activeAdapter"]["description"].as_str().unwrap_or("").to_lowercase();
+    let iface_lc = iface_name.to_lowercase();
+    let conn_type = if iface_lc.contains("wi-fi") || iface_lc.contains("wifi") || iface_lc.contains("wlan") || iface_desc.contains("wireless") || iface_desc.contains("wi-fi") {
+        "Wi-Fi"
+    } else {
+        "Ethernet"
+    };
+    let local_ip = ad["localIp"].as_str().unwrap_or("").to_string();
+    let is_connected = cf_ping > 0 || gg_ping > 0 || gw_ping.is_some();
     json!({
         "success": true,
+        "connected": is_connected,
+        "type": conn_type,
         "pingMs": cf_ping,
         "gateway": ad["gateway"],
-        "localIp": ad["localIp"],
+        "ip": local_ip,
+        "localIp": local_ip,
         "dnsServers": ad["dnsServers"],
         "dnsProvider": ad["dnsProvider"],
-        "dns": dns_key,
+        "dns": dns_label,
+        "dnsId": dns_key,
         "dnsServer": dns_server,
         "interfaceName": iface_name,
         "adapterName": iface_name,
@@ -171,7 +197,11 @@ pub fn get_diagnostics() -> Value {
         "probes": {
             "cloudflareMs": if cf_ping > 0 { json!(cf_ping) } else { Value::Null },
             "googleMs": if gg_ping > 0 { json!(gg_ping) } else { Value::Null },
-            "gateway": { "latencyMs": gw_ping }
+            "gateway": {
+                "latencyMs": gw_ping,
+                "status": if gw_ping.is_some() { "ok" } else { "filtered" },
+                "detail": if gw_ping.is_some() { "Passerelle joignable" } else { "Ping local filtré par la box" }
+            }
         }
     })
 }
@@ -243,57 +273,123 @@ pub fn flush_dns_cache() -> Value {
     }
 }
 
-pub fn speedtest() -> Value {
-    let ping = tcp_ping_ms("1.1.1.1", 443);
+pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
+    SPEEDTEST_CANCEL.store(false, Ordering::SeqCst);
+    emit("network-event", json!({ "type": "speedtest-start" }));
+    emit("network-event", json!({ "type": "speedtest-progress", "phase": "ping" }));
+
+    // Phase 1 : ping + jitter (5 sondes TCP vers Cloudflare)
+    let mut pings = Vec::new();
+    for _ in 0..5 {
+        if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+            emit("network-event", json!({ "type": "speedtest-cancelled" }));
+            return json!({ "success": false, "cancelled": true });
+        }
+        let p = tcp_ping_ms_timeout("1.1.1.1", 443, 800);
+        if p > 0 {
+            pings.push(p as f64);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let ping = if !pings.is_empty() {
+        (pings.iter().sum::<f64>() / pings.len() as f64).round() as u64
+    } else {
+        0
+    };
+    let jitter = if pings.len() >= 2 {
+        let mean = pings.iter().sum::<f64>() / pings.len() as f64;
+        ((pings.iter().map(|v| (v - mean).abs()).sum::<f64>() / pings.len() as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    // Phase 2 : téléchargement streaming avec progression temps réel
     let agent = win_util::http_agent(25);
     let start = Instant::now();
+    let mut last_emit = Instant::now();
     let mut down_mbps = 0.0f64;
     if let Ok(mut resp) = agent
-        .get("https://speed.cloudflare.com/__down?bytes=10000000")
+        .get("https://speed.cloudflare.com/__down?bytes=20000000")
         .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
         .call()
     {
-        let mut buf = [0u8; 32768];
+        let mut buf = [0u8; 65536];
         let mut total = 0u64;
         let mut r = resp.body_mut().as_reader();
         while let Ok(n) = r.read(&mut buf) {
+            if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                emit("network-event", json!({ "type": "speedtest-cancelled" }));
+                return json!({ "success": false, "cancelled": true });
+            }
             if n == 0 {
                 break;
             }
             total += n as u64;
+            let secs = start.elapsed().as_secs_f64().max(0.05);
+            down_mbps = ((total as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
+            if last_emit.elapsed() >= Duration::from_millis(180) {
+                last_emit = Instant::now();
+                emit("network-event", json!({ "type": "speedtest-progress", "phase": "download", "currentMbps": down_mbps }));
+            }
         }
-        let secs = start.elapsed().as_secs_f64().max(0.05);
-        down_mbps = ((total as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
     }
+    emit("network-event", json!({ "type": "speedtest-progress", "phase": "download-complete", "finalDownMbps": down_mbps }));
 
-    // Mesure réelle d'upload via Cloudflare __up (2 Mo)
+    // Phase 3 : envoi en 4 blocs de 1.5 Mo
     let mut up_mbps = 0.0f64;
-    let payload = vec![0u8; 2_000_000];
+    let payload = vec![0u8; 1_500_000];
+    let mut up_total = 0u64;
     let up_start = Instant::now();
-    if agent
-        .post("https://speed.cloudflare.com/__up")
-        .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
-        .header("Content-Type", "application/octet-stream")
-        .send(&payload[..])
-        .is_ok()
-    {
-        let secs = up_start.elapsed().as_secs_f64().max(0.05);
-        up_mbps = ((payload.len() as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
+    for _ in 0..4 {
+        if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+            emit("network-event", json!({ "type": "speedtest-cancelled" }));
+            return json!({ "success": false, "cancelled": true });
+        }
+        if agent
+            .post("https://speed.cloudflare.com/__up")
+            .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
+            .header("Content-Type", "application/octet-stream")
+            .send(&payload[..])
+            .is_ok()
+        {
+            up_total += payload.len() as u64;
+            let secs = up_start.elapsed().as_secs_f64().max(0.05);
+            up_mbps = ((up_total as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
+            emit("network-event", json!({ "type": "speedtest-progress", "phase": "upload", "finalDownMbps": down_mbps, "currentMbps": up_mbps }));
+        }
     }
 
+    let grade = if down_mbps >= 300.0 && ping > 0 && ping <= 25 {
+        "A+"
+    } else if down_mbps >= 100.0 && ping > 0 && ping <= 45 {
+        "A"
+    } else if down_mbps >= 40.0 {
+        "B"
+    } else if down_mbps >= 15.0 {
+        "C"
+    } else {
+        "D"
+    };
+
+    let ts = chrono::Local::now().format("%H:%M:%S").to_string();
     let result = json!({
         "downloadMbps": down_mbps,
         "uploadMbps": up_mbps,
         "pingMs": ping,
+        "jitterMs": jitter,
         "server": "Cloudflare Edge",
-        "timestamp": chrono::Utc::now().to_rfc3339()
+        "timestamp": ts,
+        "report": { "overallGrade": grade }
     });
+    profile::save_profile_patch(&json!({ "lastSpeedResult": result }));
+    emit("network-event", json!({ "type": "speedtest-complete", "result": result }));
     json!({
         "success": down_mbps > 0.0,
         "result": result,
         "downloadMbps": down_mbps,
         "uploadMbps": up_mbps,
-        "pingMs": ping
+        "pingMs": ping,
+        "jitterMs": jitter
     })
 }
 

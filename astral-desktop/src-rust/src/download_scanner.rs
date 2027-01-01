@@ -479,7 +479,10 @@ pub fn scan_file(path: &Path) -> Value {
         });
     }
 
+    let scan_started = std::time::Instant::now();
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut res = yara::scan_file_heuristics(path);
+    let scan_duration_ms = scan_started.elapsed().as_millis() as u64;
     let scan_id = uuid::Uuid::new_v4().to_string();
     let is_threat = res["isThreat"].as_bool().unwrap_or(false);
     let is_suspicious = res["isSuspicious"].as_bool().unwrap_or(false);
@@ -504,6 +507,10 @@ pub fn scan_file(path: &Path) -> Value {
         obj.insert("scanId".into(), json!(scan_id));
         obj.insert("ext".into(), json!(ext));
         obj.insert("extension".into(), json!(ext));
+        obj.insert("sizeBytes".into(), json!(size_bytes));
+        obj.insert("scanDurationMs".into(), json!(scan_duration_ms));
+        obj.insert("executionHeld".into(), json!(is_suspicious));
+        obj.insert("shouldDisplayModal".into(), json!(true));
         obj.insert("threatName".into(), json!(reason));
         obj.insert("timestamp".into(), json!(chrono::Utc::now().timestamp_millis()));
         obj.insert("quarantineId".into(), json!(quarantine_id));
@@ -584,6 +591,15 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
                     }
                     if p.is_file() {
                         std::thread::sleep(std::time::Duration::from_millis(280));
+                        let fname_raw = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let ext_raw = p.extension().and_then(|e| e.to_str()).map(|s| format!(".{}", s.to_lowercase())).unwrap_or_default();
+                        let sz_raw = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        emit("download-scanner:scan-start", json!({
+                            "filePath": p.to_string_lossy().to_string(),
+                            "fileName": fname_raw,
+                            "sizeBytes": sz_raw,
+                            "ext": ext_raw
+                        }));
                         let res = scan_file(&p);
                         let notify_clean = get_config()["notifyOnClean"].as_bool().unwrap_or(false);
                         let verdict = res["verdict"].as_str().unwrap_or("clean");

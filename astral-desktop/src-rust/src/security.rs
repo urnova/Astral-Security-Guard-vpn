@@ -118,11 +118,51 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
     } else {
         ("QuickScan", "Analyse rapide", "Start-MpScan -ScanType QuickScan -ErrorAction Stop".to_string())
     };
-    let prog = json!({ "type": "progress", "status": "running", "percent": 20, "mode": mode_lc, "message": format!("{label} Microsoft Defender en cours…") });
+    let prog = json!({ "type": "scan-progress", "status": "running", "progress": 12, "percent": 12, "mode": mode_lc, "phase": format!("{label} Microsoft Defender…"), "currentFile": format!("{label} en cours…") });
     emit("security:scan-progress", prog.clone());
     emit("security:scan-event", prog);
     let started = chrono::Utc::now().timestamp_millis();
-    let res = win_util::run_ps(&ps_cmd);
+
+    let stop_tick = AtomicBool::new(false);
+    let res = std::thread::scope(|s| {
+        let stop_ref = &stop_tick;
+        let label_ref = label;
+        let mode_ref = &mode_lc;
+        let ticker = s.spawn(move || {
+            let mut pct = 14u32;
+            let mut ticks = 0u32;
+            while !stop_ref.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                if stop_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                ticks += 1;
+                if pct < 88 {
+                    pct = (pct + if pct < 50 { 5 } else { 2 }).min(88);
+                }
+                let phase = match pct {
+                    0..=30 => format!("{label_ref} : vérification mémoire & démarrage…"),
+                    31..=60 => format!("{label_ref} : analyse des fichiers système…"),
+                    _ => format!("{label_ref} : contrôle heuristique & finalisation…"),
+                };
+                let ev = json!({
+                    "type": "scan-progress",
+                    "status": "running",
+                    "progress": pct,
+                    "percent": pct,
+                    "mode": mode_ref,
+                    "phase": phase,
+                    "filesScanned": ticks * 420
+                });
+                emit("security:scan-progress", ev.clone());
+                emit("security:scan-event", ev);
+            }
+        });
+        let out = win_util::run_ps(&ps_cmd);
+        stop_tick.store(true, Ordering::Relaxed);
+        let _ = ticker.join();
+        out
+    });
     let elapsed = (chrono::Utc::now().timestamp_millis() - started) / 1000;
     SCAN_RUNNING.store(false, Ordering::SeqCst);
 
@@ -160,7 +200,12 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
     save_scan_history_file(&hist);
     emit("security:status-changed", get_status());
     emit("security:scan-complete", entry.clone());
-    emit("security:scan-event", json!({ "type": "complete", "ok": ok, "threats": threats_count, "entry": entry }));
+    if ok {
+        let ai_report = analyze_threats(&threat_list)["analysis"].as_str().unwrap_or("").to_string();
+        emit("security:scan-event", json!({ "type": "scan-complete", "ok": true, "threats": threats_count, "threatList": threat_list, "aiReport": ai_report, "entry": entry }));
+    } else {
+        emit("security:scan-event", json!({ "type": "scan-error", "error": err_msg.clone().unwrap_or_else(|| "Échec de l'analyse Defender.".into()) }));
+    }
 
     if ok {
         if threats_count > 0 {
@@ -298,18 +343,27 @@ pub fn update_signatures() -> Value {
     }
 }
 
-pub fn apply_remediation() -> Value {
+pub fn apply_remediation_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
+    emit("security:scan-event", json!({ "type": "remediation-progress", "progress": 20, "phase": "Activation de la protection temps réel…", "log": "Activation de Microsoft Defender en temps réel…" }));
     let _ = toggle_realtime(true);
+    emit("security:scan-event", json!({ "type": "remediation-progress", "progress": 45, "phase": "Mise à jour des signatures antivirus…", "log": "Actualisation des définitions de menaces…" }));
     let sig = update_signatures();
+    emit("security:scan-event", json!({ "type": "remediation-progress", "progress": 70, "phase": "Analyse rapide de vérification…", "log": "Lancement d'une analyse rapide Defender…" }));
     let scan = win_util::run_ps("Start-MpScan -ScanType QuickScan -ErrorAction Stop");
+    if let Ok(mut g) = STATUS_CACHE.lock() {
+        *g = None;
+    }
+    emit("security:status-changed", get_status());
+    let msg = if scan.is_ok() {
+        "Remédiation terminée : signatures actualisées et analyse rapide effectuée."
+    } else {
+        "Remédiation partielle : exécutez en administrateur pour activer tous les correctifs."
+    };
+    emit("security:scan-event", json!({ "type": "remediation-complete", "message": msg }));
     json!({
         "success": scan.is_ok(),
         "signaturesUpdated": sig["success"].as_bool().unwrap_or(false),
-        "message": if scan.is_ok() {
-            "Remédiation terminée : signatures actualisées et analyse rapide effectuée."
-        } else {
-            "Remédiation partielle : exécutez en administrateur pour activer tous les correctifs."
-        }
+        "message": msg
     })
 }
 

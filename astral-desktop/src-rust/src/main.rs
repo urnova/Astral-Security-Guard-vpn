@@ -205,6 +205,35 @@ fn main() {
     // Préchauffe matériel & surveillance GPU temps réel
     telemetry::start_gpu_monitor();
 
+    // Émettre le statut administrateur réel dès le démarrage
+    {
+        let adm = win_util::is_admin();
+        let pers = win_util::is_admin_persistent();
+        emitter("admin:status", json!({ "isAdmin": adm, "elevated": adm, "persistent": pers, "isPersistent": pers }));
+    }
+
+    // Raccourci global Windows Ctrl+Maj+O pour afficher / masquer l'Overlay HUD
+    #[cfg(target_os = "windows")]
+    {
+        let p_hk = proxy.clone();
+        std::thread::spawn(move || unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                MOD_CONTROL, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+            if RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT, 0x4F).is_ok() {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_HOTKEY && msg.wParam.0 == 1 {
+                        let next = !overlay::is_visible();
+                        let _ = p_hk.send_event(AppEvent::OverlaySetVisible(next));
+                    }
+                }
+                let _ = UnregisterHotKey(None, 1);
+            }
+        });
+    }
+
     // Sentinelle téléchargements temps réel reliée directement au WebView
     let _ = download_scanner::start_watcher_with_emit(emitter.clone());
 
@@ -327,7 +356,8 @@ fn main() {
                         let now_ts = chrono::Utc::now().timestamp();
                         if now_ts - last_ram_clean_at >= interval {
                             last_ram_clean_at = now_ts;
-                            let _ = telemetry::empty_working_sets();
+                            let trim_ev = gaming::run_auto_ram_trim();
+                            em("gaming-event", trim_ev);
                         }
                     }
                 }
@@ -402,10 +432,13 @@ fn main() {
     let mut overlay_win: Option<(Window, WebView)> = None;
     let overlay_dir = win_util::install_dir().join("WebView2-Overlay");
     let _ = std::fs::create_dir_all(&overlay_dir);
+    // CRITICAL: garder les WebContext vivants pour toute la durée du processus (jamais dropés dans un bloc if !)
+    let mut overlay_ctx = WebContext::new(Some(overlay_dir));
 
     let mut notif_win: Option<(Window, WebView)> = None;
     let notif_dir = win_util::install_dir().join("WebView2-Notify");
     let _ = std::fs::create_dir_all(&notif_dir);
+    let mut notif_ctx = WebContext::new(Some(notif_dir));
     let notif_html_cell: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
     let notif_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let notif_tab: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
@@ -459,19 +492,17 @@ fn main() {
                         if let Ok(win_n) = WindowBuilder::new()
                             .with_title("Vanguard Notification")
                             .with_decorations(false)
-                            .with_transparent(true)
                             .with_always_on_top(true)
                             .with_resizable(false)
                             .with_visible(false)
                             .with_inner_size(LogicalSize::new(nw_w as f64, nw_h as f64))
                             .build(elwt)
                         {
-                            let mut n_ctx = WebContext::new(Some(notif_dir.clone()));
                             let html_ref = notif_html_cell.clone();
                             let p_close = proxy.clone();
                             let seq_ref = notif_seq.clone();
                             let tab_ref = notif_tab.clone();
-                            if let Ok(wv_n) = WebViewBuilder::new_with_web_context(&mut n_ctx)
+                            if let Ok(wv_n) = WebViewBuilder::new_with_web_context(&mut notif_ctx)
                                 .with_custom_protocol("vgnotif".into(), move |_id, _req| {
                                     let body = html_ref
                                         .lock()
@@ -484,7 +515,7 @@ fn main() {
                                         .body(std::borrow::Cow::Owned(body.into_bytes()))
                                         .unwrap()
                                 })
-                                .with_transparent(true)
+                                .with_background_color((27, 30, 35, 255))
                                 .with_url(&format!("http://vgnotif.localhost/toast?seq={seq}"))
                                 .with_ipc_handler(move |req| {
                                     let opened = req.body() == "open";
@@ -504,7 +535,8 @@ fn main() {
                     } else if let Some((_, ref wv_n)) = notif_win {
                         let _ = wv_n.load_url(&format!("http://vgnotif.localhost/toast?seq={seq}"));
                     }
-                    if let Some((ref win_n, _)) = notif_win {
+                    if let Some((ref win_n, ref wv_n)) = notif_win {
+                        let _ = wv_n.set_visible(true);
                         #[cfg(target_os = "windows")]
                         {
                             use tao::platform::windows::WindowExtWindows;
@@ -533,9 +565,10 @@ fn main() {
                     }
                     notif_active = false;
                     if let Some((ref win_n, ref wv_n)) = notif_win {
+                        let _ = wv_n.set_visible(false);
                         win_n.set_visible(false);
                         // Stopper tout audio restant en déchargeant la carte
-                        let _ = wv_n.load_html("<html><body style='background:transparent'></body></html>");
+                        let _ = wv_n.load_html("<html><body style='background:#1b1e23'></body></html>");
                     }
                     if opened {
                         let _ = proxy.send_event(AppEvent::ShowMain);
@@ -562,40 +595,47 @@ fn main() {
                         if let Ok(ow) = WindowBuilder::new()
                             .with_title("Vanguard Overlay")
                             .with_decorations(false)
-                            .with_transparent(true)
                             .with_always_on_top(true)
                             .with_resizable(false)
                             .with_position(LogicalPosition::new(32.0, 32.0))
-                            .with_inner_size(LogicalSize::new(410.0, 42.0))
+                            .with_inner_size(LogicalSize::new(410.0, 40.0))
                             .build(elwt)
                         {
-                            #[cfg(target_os = "windows")]
-                            {
-                                use tao::platform::windows::WindowExtWindows;
-                                overlay::apply_overlay_exstyle(
-                                    ow.hwnd() as *mut std::ffi::c_void,
-                                    false,
-                                );
-                            }
-                            let mut ow_ctx = WebContext::new(Some(overlay_dir.clone()));
                             let ov_ipc_proxy = proxy.clone();
-                            if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut ow_ctx)
+                            if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut overlay_ctx)
                                 .with_custom_protocol("vanguard".into(), move |_id, req| {
                                     let p = req.uri().path().to_string();
                                     serve_embedded(&p)
                                 })
-                                .with_transparent(true)
+                                .with_background_color((27, 30, 35, 255))
                                 .with_url("http://vanguard.localhost/index.html#overlay")
                                 .with_ipc_handler(move |req| {
                                     let _ = ov_ipc_proxy.send_event(AppEvent::OverlayIpc(req.body().to_string()));
                                 })
                                 .build(&ow)
                             {
+                                let _ = owv.set_visible(true);
+                                #[cfg(target_os = "windows")]
+                                {
+                                    use tao::platform::windows::WindowExtWindows;
+                                    overlay::apply_overlay_exstyle(
+                                        ow.hwnd() as *mut std::ffi::c_void,
+                                        false,
+                                    );
+                                }
                                 overlay_win = Some((ow, owv));
                             }
                         }
-                    } else if let Some((ref ow, _)) = overlay_win {
+                    } else if let Some((ref ow, ref owv)) = overlay_win {
+                        let _ = owv.set_visible(show);
                         ow.set_visible(show);
+                        if show {
+                            #[cfg(target_os = "windows")]
+                            {
+                                use tao::platform::windows::WindowExtWindows;
+                                overlay::apply_overlay_exstyle(ow.hwnd() as *mut std::ffi::c_void, false);
+                            }
+                        }
                     }
                     let st = overlay::status_json();
                     emitter("overlay:state-changed", st.clone());

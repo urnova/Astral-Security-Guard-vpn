@@ -21,6 +21,29 @@ static LAST_FPS: AtomicU32 = AtomicU32::new(0);
 static GAMES_CACHE: OnceLock<Mutex<Option<Vec<Value>>>> = OnceLock::new();
 static MISS_STREAK: AtomicU32 = AtomicU32::new(0);
 static PROC_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+static RAM_TRIM_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_RAM_TRIM: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
+
+fn last_ram_trim_cell() -> &'static Mutex<Option<Value>> {
+    LAST_RAM_TRIM.get_or_init(|| Mutex::new(None))
+}
+
+pub fn run_auto_ram_trim() -> Value {
+    let res = telemetry::empty_working_sets();
+    let count = RAM_TRIM_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+    let freed_fmt = res["freedFormatted"].as_str().unwrap_or("0 Mo").to_string();
+    let at = chrono::Utc::now().timestamp_millis();
+    let info = json!({ "freedFormatted": freed_fmt, "at": at });
+    if let Ok(mut g) = last_ram_trim_cell().lock() {
+        *g = Some(info.clone());
+    }
+    json!({
+        "type": "ram-trimmed",
+        "trimCount": count,
+        "freedFormatted": freed_fmt,
+        "at": at
+    })
+}
 
 const IGNORED_FPS_PROCESSES: &[&str] = &[
     "dwm.exe",
@@ -258,7 +281,7 @@ pub fn get_settings() -> Value {
     // Synchroniser les alias bidirectionnels pour GamingTab et le watcher Rust
     if let Some(obj) = s.as_object_mut() {
         let susp = obj.get("autoSuspendBrowsers").or_else(|| obj.get("suspendBrowsers")).and_then(|v| v.as_bool()).unwrap_or(false);
-        let hud = obj.get("autoHudOnGame").or_else(|| obj.get("autoOverlay")).or_else(|| obj.get("hudEnabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let hud = obj.get("autoHudOnGame").or_else(|| obj.get("autoOverlay")).and_then(|v| v.as_bool()).unwrap_or(false);
         let ram = obj.get("autoFreeRam").or_else(|| obj.get("autoRamClean")).and_then(|v| v.as_bool()).unwrap_or(true);
         let interval = obj.get("ramIntervalSec").or_else(|| obj.get("autoRamIntervalSec")).and_then(|v| v.as_u64()).unwrap_or(300);
         let boost = obj.get("suspendBg").or_else(|| obj.get("autoBoost")).and_then(|v| v.as_bool()).unwrap_or(true);
@@ -266,7 +289,7 @@ pub fn get_settings() -> Value {
         obj.insert("autoSuspendBrowsers".into(), json!(susp));
         obj.insert("autoOverlay".into(), json!(hud));
         obj.insert("autoHudOnGame".into(), json!(hud));
-        obj.insert("hudEnabled".into(), json!(hud));
+        obj.insert("hudEnabled".into(), json!(crate::overlay::is_visible()));
         obj.insert("autoRamClean".into(), json!(ram));
         obj.insert("autoFreeRam".into(), json!(ram));
         obj.insert("autoRamIntervalSec".into(), json!(interval));
@@ -351,11 +374,15 @@ pub fn set_auto_detect(enabled: bool) -> Value {
 pub fn get_status() -> Value {
     let active = is_game_active();
     let cur = current_game_cell().lock().ok().and_then(|g| g.clone());
+    let last_trim = last_ram_trim_cell().lock().ok().and_then(|g| g.clone());
     json!({
         "active": active,
         "gamingActive": active,
+        "gamingModeActive": active,
         "currentGame": cur,
         "fps": LAST_FPS.load(Ordering::Relaxed),
+        "ramTrimCount": RAM_TRIM_COUNT.load(Ordering::Relaxed),
+        "lastRamTrim": last_trim,
         "settings": get_settings(),
         "suspendedBrowsersCount": suspended_pids().lock().ok().map(|v| v.len()).unwrap_or(0)
     })
@@ -619,13 +646,20 @@ pub fn toggle_gaming(force: Option<bool>) -> Value {
 pub fn get_presentmon_status() -> Value {
     let p = win_util::bin_dir().join("PresentMon-x64.exe");
     let ok = p.exists();
+    let pm = get_presentmon_metrics_json();
+    let status = pm["status"].as_str().unwrap_or("Indisponible").to_string();
     json!({
         "success": true,
         "available": ok,
         "isAvailable": ok,
         "installed": ok,
+        "status": status,
+        "currentStatus": status,
+        "statusMessage": pm["statusMessage"],
+        "gameProcessName": pm["gameProcessName"],
+        "isCapturing": pm["isCapturing"],
         "path": p.to_string_lossy(),
-        "fps": LAST_FPS.load(Ordering::Relaxed)
+        "fps": pm["fps"]
     })
 }
 
@@ -1199,6 +1233,27 @@ pub fn scan_installed_games() -> Value {
         }));
     }
 
+    for g in &mut games {
+        if let Some(o) = g.as_object_mut() {
+            let name = o.get("name").and_then(|v| v.as_str()).unwrap_or("G");
+            let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "G".into());
+            o.entry("initial").or_insert_with(|| json!(initial));
+            if let Some(dir) = o.get("installDir").cloned() {
+                o.entry("path").or_insert(dir);
+            }
+            if let Some(exe) = o.get("exePath").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(fname) = Path::new(exe).file_name().map(|n| n.to_string_lossy().to_string()) {
+                    o.entry("exeName").or_insert_with(|| json!(fname));
+                }
+            }
+            if o.get("bannerUrl").map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(icon) = o.get("iconUrl").cloned().filter(|v| !v.is_null()) {
+                    o.insert("bannerUrl".into(), icon);
+                }
+            }
+        }
+    }
+
     games.sort_by(|a, b| {
         a["name"].as_str().unwrap_or("").to_lowercase()
             .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
@@ -1288,6 +1343,8 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
                 Some("gaming"),
             );
             emit("gaming:game-started", json!({ "gameName": gname, "pid": pid }));
+            emit("gaming-event", json!({ "type": "mode-changed", "state": "active", "active": true, "game": gname }));
+            emit("gaming-event", json!({ "type": "presentmon-status", "isAvailable": win_util::bin_dir().join("PresentMon-x64.exe").exists(), "status": "Capture en cours", "gameProcessName": gname }));
             return Some(true);
         }
     } else if was_active {
@@ -1309,6 +1366,7 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
                 Some("gaming"),
             );
             emit("gaming:game-stopped", json!({}));
+            emit("gaming-event", json!({ "type": "mode-changed", "state": "finished", "active": false, "game": Value::Null }));
             return Some(false);
         }
     }

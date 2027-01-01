@@ -78,6 +78,33 @@ fn dx_cache_dir() -> PathBuf {
     base.join("D3DSCache")
 }
 
+fn format_bytes_fr(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.2} Go", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} Mo", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.0} Ko", bytes as f64 / 1024.0)
+    }
+}
+
+fn recycle_bin_size_bytes() -> (u64, u64) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+        use windows_core::PCWSTR;
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        if SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() {
+            return (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64);
+        }
+    }
+    (0, 0)
+}
+
 pub fn analyze_disk_cleanup() -> Value {
     let targets = [
         ("userTemp", "temp_user", "Fichiers temporaires utilisateur (%TEMP%)", "Fichiers temporaires de la session utilisateur.", user_temp_dir(), true),
@@ -92,28 +119,46 @@ pub fn analyze_disk_cleanup() -> Value {
         let (bytes, files) = folder_size_bytes(&dir, 4);
         total_bytes = total_bytes.saturating_add(bytes);
         let mb = (bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-        let display = if bytes >= 1_073_741_824 {
-            format!("{:.2} Go", bytes as f64 / 1_073_741_824.0)
-        } else if bytes >= 1_048_576 {
-            format!("{:.1} Mo", bytes as f64 / 1_048_576.0)
-        } else {
-            format!("{:.0} Ko", bytes as f64 / 1024.0)
-        };
+        let display = format_bytes_fr(bytes);
         items.push(json!({
             "id": id,
             "legacyId": legacy_id,
             "name": label,
             "label": label,
+            "desc": desc,
             "description": desc,
             "bytes": bytes,
             "sizeBytes": bytes,
             "sizeMB": mb,
+            "size": display,
             "sizeDisplay": display,
             "fileCount": files,
+            "selected": default_checked,
             "defaultChecked": default_checked,
             "path": dir.to_string_lossy().to_string()
         }));
     }
+
+    let (rb_bytes, rb_count) = recycle_bin_size_bytes();
+    total_bytes = total_bytes.saturating_add(rb_bytes);
+    let rb_display = format_bytes_fr(rb_bytes);
+    items.push(json!({
+        "id": "recycleBin",
+        "legacyId": "recycle_bin",
+        "name": "Corbeille Windows",
+        "label": "Corbeille Windows",
+        "desc": "Fichiers supprimés conservés dans la Corbeille (vidage sur confirmation uniquement).",
+        "description": "Fichiers supprimés conservés dans la Corbeille.",
+        "bytes": rb_bytes,
+        "sizeBytes": rb_bytes,
+        "sizeMB": (rb_bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0,
+        "size": rb_display,
+        "sizeDisplay": rb_display,
+        "fileCount": rb_count,
+        "selected": false,
+        "defaultChecked": false,
+        "path": "Corbeille Windows"
+    }));
 
     json!({
         "success": true,
@@ -123,7 +168,7 @@ pub fn analyze_disk_cleanup() -> Value {
     })
 }
 
-pub fn run_disk_cleanup(params: Option<&Value>) -> Value {
+pub fn run_disk_cleanup_with_emit(params: Option<&Value>, emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
     let ids: Vec<String> = params
         .and_then(|p| p.get("categories").or_else(|| p.get("items")))
         .and_then(|v| v.as_array())
@@ -137,38 +182,38 @@ pub fn run_disk_cleanup(params: Option<&Value>) -> Value {
     let empty_recycle = params
         .and_then(|p| p.get("emptyRecycleBin"))
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || ids.iter().any(|i| i == "recycle_bin" || i == "recycleBin");
 
     let mut freed_bytes = 0u64;
     let mut removed_files = 0u64;
+    let total_steps = (ids.len() + if empty_recycle { 1 } else { 0 }).max(1);
 
-    for id in &ids {
+    for (idx, id) in ids.iter().enumerate() {
+        let pct = (((idx + 1) as f64 / total_steps as f64) * 90.0).round() as u32;
         let dir = match id.as_str() {
-            "temp_user" | "userTemp" => Some(user_temp_dir()),
-            "temp_system" | "winTemp" => Some(windows_temp_dir()),
-            "win_logs" | "winLogs" => Some(windows_logs_dir()),
-            "dx_cache" | "dxCache" => Some(dx_cache_dir()),
+            "temp_user" | "userTemp" => Some(("Fichiers temporaires utilisateur", user_temp_dir())),
+            "temp_system" | "winTemp" => Some(("Fichiers temporaires système", windows_temp_dir())),
+            "win_logs" | "winLogs" => Some(("Journaux système Windows", windows_logs_dir())),
+            "dx_cache" | "dxCache" => Some(("Cache shaders DirectX", dx_cache_dir())),
             _ => None,
         };
-        if let Some(d) = dir {
+        if let Some((lbl, d)) = dir {
+            emit("perf:maintenance-progress", json!({ "percent": pct, "category": id, "message": format!("Nettoyage : {lbl}…") }));
             let (f, r) = delete_folder_contents(&d);
             freed_bytes = freed_bytes.saturating_add(f);
             removed_files += r;
         }
     }
 
-    if empty_recycle || ids.iter().any(|i| i == "recycle_bin" || i == "recycleBin") {
+    if empty_recycle {
+        emit("perf:maintenance-progress", json!({ "percent": 94, "category": "recycleBin", "message": "Vidage de la Corbeille Windows…" }));
         let _ = win_util::run_ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue");
     }
 
     let freed_mb = (freed_bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-    let freed_display = if freed_bytes >= 1_073_741_824 {
-        format!("{:.2} Go", freed_bytes as f64 / 1_073_741_824.0)
-    } else if freed_bytes >= 1_048_576 {
-        format!("{:.1} Mo", freed_bytes as f64 / 1_048_576.0)
-    } else {
-        format!("{:.0} Ko", freed_bytes as f64 / 1024.0)
-    };
+    let freed_display = format_bytes_fr(freed_bytes);
+    emit("perf:maintenance-progress", json!({ "percent": 100, "category": "done", "message": format!("Terminé : {freed_display} libérés.") }));
     if freed_bytes > 0 {
         desktop_notifier::notify(
             "maintenance",
@@ -180,6 +225,7 @@ pub fn run_disk_cleanup(params: Option<&Value>) -> Value {
     }
     json!({
         "success": true,
+        "partial": false,
         "freedBytes": freed_bytes,
         "freedMB": freed_mb,
         "freedDisplay": freed_display,
@@ -227,7 +273,7 @@ pub fn scan_disk_junk(drive_letter: &str) -> Value {
     })
 }
 
-pub fn clean_disk_junk(drive_letter: &str, empty_recycle: bool) -> Value {
+pub fn clean_disk_junk_with_emit(drive_letter: &str, empty_recycle: bool, emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
     let letter = drive_letter
         .trim()
         .trim_end_matches('\\')
@@ -241,8 +287,9 @@ pub fn clean_disk_junk(drive_letter: &str, empty_recycle: bool) -> Value {
         if let Some(obj) = p.as_object_mut() {
             obj.insert("drive".into(), json!("C:"));
         }
-        return run_disk_cleanup(Some(&p));
+        return run_disk_cleanup_with_emit(Some(&p), emit);
     }
+    emit("perf:maintenance-progress", json!({ "percent": 50, "category": "disk", "message": format!("Nettoyage du lecteur {letter}:…") }));
     let mut freed = 0u64;
     let mut removed = 0u64;
     let tmp = PathBuf::from(format!("{letter}:\\Temp"));
@@ -257,12 +304,19 @@ pub fn clean_disk_junk(drive_letter: &str, empty_recycle: bool) -> Value {
         ));
     }
     let mb = (freed as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+    let display = format_bytes_fr(freed);
     json!({
         "success": true,
+        "partial": false,
         "drive": format!("{letter}:"),
         "freedBytes": freed,
         "freedMB": mb,
-        "removedFiles": removed
+        "freedDisplay": display,
+        "removedFiles": removed,
+        "deletedFilesCount": removed,
+        "deletedBytes": freed,
+        "skippedFilesCount": 0,
+        "errors": []
     })
 }
 
@@ -365,15 +419,20 @@ pub fn get_disk_health() -> Value {
         } else {
             "SSD".into()
         };
+        let fs_name = d.file_system().to_string_lossy().to_string();
         out_disks.push(json!({
             "letter": letter,
             "drive": letter,
-            "driveLetters": [clean_letter],
-            "volumes": [{ "driveLetter": clean_letter, "freeGB": free_gb, "totalGB": total_gb }],
+            "driveLetters": format!("{clean_letter}:"),
+            "volumes": [{ "driveLetter": clean_letter, "fileSystem": fs_name, "healthStatus": "Healthy", "freeGB": free_gb, "totalGB": total_gb }],
             "model": model,
+            "FriendlyName": model,
             "type": resolved_type,
             "mediaType": resolved_type,
+            "MediaType": resolved_type,
+            "busType": bus,
             "health": if health.eq_ignore_ascii_case("Healthy") { "Sain".into() } else { health.to_string() },
+            "healthStatusText": if health.eq_ignore_ascii_case("Healthy") { "En bonne santé".into() } else { health.to_string() },
             "totalGB": total_gb,
             "sizeGB": total_gb,
             "usedGB": used_gb,
@@ -416,11 +475,24 @@ pub fn get_startup_items() -> Value {
                         }
                     }
                 }
+                let cmd_lc = cmd.to_lowercase();
+                let (publisher, impact, impact_label) = if cmd_lc.contains("discord") || cmd_lc.contains("steam") || cmd_lc.contains("epic") || cmd_lc.contains("riot") {
+                    ("Application tierce", "h", "ÉLEVÉ")
+                } else if cmd_lc.contains("microsoft") || cmd_lc.contains("onedrive") || cmd_lc.contains("windows") {
+                    ("Microsoft", "l", "FAIBLE")
+                } else if cmd_lc.contains("nvidia") || cmd_lc.contains("realtek") || cmd_lc.contains("intel") || cmd_lc.contains("amd") {
+                    ("Pilote matériel", "l", "FAIBLE")
+                } else {
+                    ("Éditeur Windows", "m", "MOYEN")
+                };
                 items.push(json!({
                     "name": name,
                     "rawName": name,
                     "command": cmd,
                     "location": loc,
+                    "publisher": publisher,
+                    "impact": impact,
+                    "impactLabel": impact_label,
                     "enabled": enabled
                 }));
             }

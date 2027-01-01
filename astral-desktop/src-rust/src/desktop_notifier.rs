@@ -491,7 +491,7 @@ setTimeout(function(){{try{{ctx.close();}}catch(e){{}}}},1300);
         r#"<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
-html,body{{width:100%;height:100%;background:transparent;overflow:hidden;font-family:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-user-select:none;user-select:none}}
+html,body{{width:100%;height:100%;background:{surface};overflow:hidden;font-family:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;-webkit-user-select:none;user-select:none}}
 .card{{position:relative;width:100%;height:100%;background:{surface};border:1px solid {line};border-left:3px solid {accent};border-radius:10px;padding:12px 36px 12px 14px;display:flex;align-items:center;gap:12px;cursor:pointer;color:{text};overflow:hidden;animation:slideIn .18s cubic-bezier(.2,.7,.2,1) both}}
 .card:hover{{border-color:{a1}}}
 .logo{{width:28px;height:28px;flex:none;object-fit:contain;border-radius:6px}}
@@ -553,8 +553,8 @@ pub fn position_bottom_right_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, ShowWindow,
-            SystemParametersInfoW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
+            ShowWindow, SystemParametersInfoW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         let hwnd = HWND(hwnd_raw);
@@ -586,7 +586,8 @@ pub fn position_bottom_right_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_
         };
 
         let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        ex |= WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+        ex &= !WS_EX_LAYERED.0;
+        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
 
         let pref = DWMWCP_ROUND;
@@ -604,7 +605,7 @@ pub fn position_bottom_right_no_activate(hwnd_raw: *mut std::ffi::c_void, scale_
             y,
             w,
             h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -661,5 +662,85 @@ mod tests {
         assert!(html.contains("&lt;b&gt;Alert&lt;/b&gt;"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>Test"));
+        assert!(html.contains("background:#1c1b22"));
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe extern "system" fn test_notif_wnd_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: windows::Win32::Foundation::WPARAM,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn desktop_notif_window_is_visible_inside_work_area_and_no_layered() {
+        unsafe {
+            use windows::Win32::Foundation::RECT;
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, GetWindowRect,
+                IsWindowVisible, RegisterClassW, SPI_GETWORKAREA, SystemParametersInfoW,
+                WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_POPUP,
+            };
+            use windows_core::w;
+
+            let hinst = GetModuleHandleW(None).unwrap();
+            let cls = w!("VgNotifPosTest");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_notif_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("TestNotif"),
+                WS_POPUP,
+                0,
+                0,
+                372,
+                96,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+
+            position_bottom_right_no_activate(hwnd.0, 1.0);
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            assert_eq!(ex & WS_EX_LAYERED.0, 0, "Notification window must NOT set WS_EX_LAYERED");
+            assert_ne!(ex & WS_EX_TOPMOST.0, 0);
+            assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
+            assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
+            assert!(IsWindowVisible(hwnd).as_bool(), "Notification window must be visible");
+
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            assert!(rect.right - rect.left >= 350);
+            assert!(rect.bottom - rect.top >= 80);
+
+            let mut work = RECT::default();
+            if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut _ as *mut std::ffi::c_void),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+            {
+                assert!(rect.right <= work.right + 1);
+                assert!(rect.bottom <= work.bottom + 1);
+            }
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

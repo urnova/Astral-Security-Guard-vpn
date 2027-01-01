@@ -92,6 +92,8 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
     );
 
     let mut source = "deterministic";
+    let mut provider_name: Option<&str> = None;
+    let mut model_name: Option<&str> = None;
     let mut final_headline = headline;
     let mut final_summary = summary;
 
@@ -117,7 +119,9 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
                                 if !hl.is_empty() && !sm.is_empty() {
                                     final_headline = hl.to_string();
                                     final_summary = sm.to_string();
-                                    source = "ai";
+                                    source = "generated";
+                                    provider_name = Some("Astral IA");
+                                    model_name = Some("Groq");
                                 }
                             }
                         }
@@ -127,8 +131,21 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
         }
     }
 
+    let mut suggested_actions: Vec<Value> = Vec::new();
+    if threats > 0 || !rt {
+        suggested_actions.push(json!({ "id": "sec-check", "label": "Ouvrir Sécurité", "tabTarget": "security" }));
+    }
+    if storage_status != "ok" {
+        suggested_actions.push(json!({ "id": "disk-clean", "label": "Nettoyer les disques", "tabTarget": "performance" }));
+    }
+    if load_status != "ok" {
+        suggested_actions.push(json!({ "id": "ram-boost", "label": "Alléger la mémoire", "tabTarget": "gaming" }));
+    }
+
     let brief = json!({
         "source": source,
+        "providerName": provider_name,
+        "modelName": model_name,
         "headline": final_headline,
         "summary": final_summary,
         "observations": {
@@ -140,7 +157,7 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
             "maintenance": { "status": if storage_status == "ok" { "ok" } else { "warning" }, "label": "Maintenance", "detail": "Nettoyage & disques prêts" },
             "vault": { "status": "ok", "label": "Coffre-fort", "detail": if vault_open { "Coffre déverrouillé" } else { "Coffre verrouillé (VGV1)" } }
         },
-        "suggestedActions": [],
+        "suggestedActions": suggested_actions,
         "generatedAt": now,
         "cachedUntil": now + 300_000
     });

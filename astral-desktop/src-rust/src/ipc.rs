@@ -471,7 +471,7 @@ pub fn dispatch(
                 p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
             )
         }
-        "security:apply-remediation" => security::apply_remediation(),
+        "security:apply-remediation" => security::apply_remediation_with_emit(emit),
         "security:ai-analyze" => {
             let list = arg(args, 0).and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
             security::analyze_threats(list)
@@ -561,11 +561,11 @@ pub fn dispatch(
         "perf:get-metrics" => telemetry::get_metrics(),
         "perf:get-disk-health" => maintenance::get_disk_health(),
         "perf:analyze-disk-cleanup" => maintenance::analyze_disk_cleanup(),
-        "perf:disk-cleanup" => maintenance::run_disk_cleanup(arg(args, 0)),
+        "perf:disk-cleanup" => maintenance::run_disk_cleanup_with_emit(arg(args, 0), emit),
         "perf:scan-disk-junk" => maintenance::scan_disk_junk(arg_str(args, 0)),
         "perf:clean-disk-junk" => {
             let empty_bin = arg(args, 1).and_then(|v| v.get("emptyRecycleBin")).and_then(|v| v.as_bool()).unwrap_or(false);
-            maintenance::clean_disk_junk(arg_str(args, 0), empty_bin)
+            maintenance::clean_disk_junk_with_emit(arg_str(args, 0), empty_bin, emit)
         }
         "perf:get-startup" => maintenance::get_startup_items(),
         "perf:set-startup-app" => {
@@ -603,15 +603,11 @@ pub fn dispatch(
         "network:test-dns-latencies" | "network:dns-benchmark" => network::test_dns_latencies(),
         "network:set-dns" => network::set_dns(arg_str(args, 0)),
         "network:flush-dns-cache" => network::flush_dns_cache(),
-        "network:speedtest" => {
-            emit("network-event", json!({ "type": "speedtest-start" }));
-            let res = network::speedtest();
-            if let Some(r) = res.get("result") {
-                emit("network-event", json!({ "type": "speedtest-complete", "result": r }));
-            }
-            res
+        "network:speedtest" => network::speedtest_with_emit(emit),
+        "network:cancel-speedtest" => {
+            network::cancel_speedtest();
+            json!({ "success": true })
         }
-        "network:cancel-speedtest" => json!({ "success": true }),
         "network:get-wifi-diag" | "network:wifi-interference" => network::wifi_diag(),
         "network:get-stack-status" => network::get_stack_status(),
         "network:restore-previous-dns" => network::set_dns("auto"),
@@ -686,6 +682,7 @@ pub fn dispatch(
             let res = vpn::disconnect();
             let st = vpn::get_status();
             emit("vpn:state-changed", st.clone());
+            emit("vpn-event", json!({ "type": "disconnected" }));
             emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
             res
         }
@@ -723,10 +720,17 @@ pub fn dispatch(
 
         // Gaming & Library
         "gaming:get-status" => gaming::get_status(),
-        "gaming:toggle" => gaming::toggle_gaming(arg(args, 0).and_then(|v| v.as_bool())),
+        "gaming:toggle" => {
+            let res = gaming::toggle_gaming(arg(args, 0).and_then(|v| v.as_bool()));
+            let act = res["active"].as_bool().unwrap_or(false);
+            emit("gaming-event", json!({ "type": "mode-changed", "state": if act { "active" } else { "finished" }, "active": act, "game": Value::Null }));
+            res
+        }
         "gaming:set-mode" => {
             let en = arg(args, 0).and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
-            gaming::toggle_gaming(Some(en))
+            let res = gaming::toggle_gaming(Some(en));
+            emit("gaming-event", json!({ "type": "mode-changed", "state": if en { "active" } else { "finished" }, "active": en, "game": Value::Null }));
+            res
         }
         "gaming:get-settings" => gaming::get_settings(),
         "gaming:set-setting" => {

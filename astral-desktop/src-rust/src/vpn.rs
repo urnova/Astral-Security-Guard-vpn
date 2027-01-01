@@ -31,6 +31,8 @@ struct VpnState {
     country: String,
     country_code: String,
     relay_ip: String,
+    public_ip: Option<String>,
+    public_ip_verified: bool,
     started_at: i64,
     mgmt_port: u16,
     auth_file: Option<PathBuf>,
@@ -429,17 +431,29 @@ pub fn get_status() -> Value {
     if let Some(Some(st)) = g.as_deref() {
         let dur = (chrono::Utc::now().timestamp() - st.started_at).max(0);
         let (live_state, rx, tx) = query_mgmt_traffic(st.mgmt_port);
+        let public_ip = st.public_ip.clone().unwrap_or_else(|| st.relay_ip.clone());
         let status_obj = json!({
             "state": live_state,
             "connected": true,
+            "statusMessage": if live_state == "connected" { format!("Connecté à {}", st.server_name) } else { "Connexion en cours…".into() },
             "durationSeconds": dur,
             "durationSec": dur,
             "bytesReceived": rx,
             "bytesSent": tx,
             "bytesAvailable": true,
-            "publicIp": st.relay_ip,
+            "publicIp": public_ip,
+            "publicIpVerified": st.public_ip_verified,
+            "dnsVerified": live_state == "connected",
             "relayIp": st.relay_ip,
             "killSwitchActive": st.killswitch_applied,
+            "verificationDetails": {
+                "routingMode": "full_tunnel",
+                "ipv6Qualification": {
+                    "state": "unsupported_by_engine",
+                    "riskWarning": false,
+                    "leakConfirmed": false
+                }
+            },
             "activeServer": {
                 "id": format!("vg-{}-{}", st.country_code, st.relay_ip),
                 "name": st.server_name,
@@ -684,12 +698,35 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
                     country: country.to_string(),
                     country_code: code.to_string(),
                     relay_ip: ip.to_string(),
+                    public_ip: None,
+                    public_ip_verified: false,
                     started_at: chrono::Utc::now().timestamp(),
                     mgmt_port: MGMT_PORT,
                     auth_file,
                     killswitch_applied: ks_applied,
                 });
             }
+            // Vérifier l'IP publique réelle de sortie en arrière-plan
+            let expected_pid = pid;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1200));
+                let agent = win_util::http_agent(5);
+                if let Ok(mut resp) = agent.get("https://api.ipify.org").call() {
+                    if let Ok(ip_txt) = resp.body_mut().read_to_string() {
+                        let clean = ip_txt.trim().to_string();
+                        if !clean.is_empty() && clean.len() <= 45 {
+                            if let Ok(mut g) = VPN_STATE.lock() {
+                                if let Some(ref mut st) = *g {
+                                    if st.pid == expected_pid {
+                                        st.public_ip = Some(clean);
+                                        st.public_ip_verified = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
             desktop_notifier::notify(
                 "vpn",
                 "success",

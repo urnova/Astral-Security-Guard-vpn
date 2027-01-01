@@ -283,15 +283,21 @@ pub fn empty_working_sets() -> Value {
     let after = get_metrics();
     let after_mb = after["data"]["ramUsedBytes"].as_u64().unwrap_or(0) / 1_048_576;
     let freed_mb = before_mb.saturating_sub(after_mb);
+    let freed_fmt = if freed_mb >= 1024 {
+        format!("{:.2} Go", freed_mb as f64 / 1024.0)
+    } else {
+        format!("{freed_mb} Mo")
+    };
 
     json!({
         "success": true,
         "freedMB": freed_mb,
+        "freedFormatted": freed_fmt,
         "trimmedProcesses": trimmed,
         "beforeMB": before_mb,
         "afterMB": after_mb,
         "message": if freed_mb > 0 {
-            format!("{freed_mb} Mo libérés sur {trimmed} processus.")
+            format!("{freed_fmt} libérés sur {trimmed} processus.")
         } else {
             format!("Mémoire déjà optimisée ({trimmed} processus vérifiés).")
         }
@@ -322,20 +328,27 @@ pub fn get_hardware_info() -> Value {
     let os_name = System::long_os_version().unwrap_or_else(|| "Windows".into());
     drop(sys);
 
-    // Détection GPU + BIOS + RAM rapide en un seul appel PowerShell caché
+    // Détection GPU (tous adaptateurs) + BIOS + Carte mère en un seul appel PowerShell caché
     let ps = r#"
-$gpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 Name, DriverVersion, AdapterRAM
-$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1 SMBIOSBIOSVersion, Manufacturer
+$gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {
+  @{
+    name = "$($_.Name)"
+    driverVersion = "$($_.DriverVersion)"
+    driverDate = if($_.DriverDate){$_.DriverDate.ToString('dd/MM/yyyy')}else{''}
+    vramGB = if($_.AdapterRAM){[math]::Round($_.AdapterRAM/1GB,1)}else{0}
+  }
+})
+$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1 SMBIOSBIOSVersion, Manufacturer, ReleaseDate
 $board = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 Product, Manufacturer
 $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining
 @{
-  gpuName = if($gpu){$gpu.Name}else{''}
-  gpuDriver = if($gpu){$gpu.DriverVersion}else{''}
-  gpuVramGB = if($gpu -and $gpu.AdapterRAM){[math]::Round($gpu.AdapterRAM/1GB,1)}else{0}
-  biosVersion = if($bios){$bios.SMBIOSBIOSVersion}else{''}
+  gpus = $gpus
+  biosVersion = if($bios){"$($bios.SMBIOSBIOSVersion)"}else{''}
+  biosDate = if($bios -and $bios.ReleaseDate){$bios.ReleaseDate.ToString('dd/MM/yyyy')}else{''}
+  boardManufacturer = if($board){"$($board.Manufacturer)"}else{''}
   motherboard = if($board){"$($board.Manufacturer) $($board.Product)".Trim()}else{''}
   isLaptop = [bool]($null -ne $bat)
-} | ConvertTo-Json -Compress
+} | ConvertTo-Json -Depth 4 -Compress
 "#;
     let extra: Value = win_util::run_ps(ps)
         .ok()
@@ -343,35 +356,81 @@ $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Obje
         .unwrap_or_else(|| json!({}));
 
     let is_laptop = extra.get("isLaptop").and_then(|v| v.as_bool()).unwrap_or(false);
-    let gpu_name = extra.get("gpuName").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let gpu_driver = extra.get("gpuDriver").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let gpu_vram = extra.get("gpuVramGB").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let bios_ver = extra.get("biosVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let bios_date = extra.get("biosDate").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let board_mfr = extra.get("boardManufacturer").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let board = extra.get("motherboard").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let gpu_lc = gpu_name.to_lowercase();
-    let (vendor, driver_url) = if gpu_lc.contains("nvidia") || gpu_lc.contains("geforce") || gpu_lc.contains("rtx") || gpu_lc.contains("gtx") {
-        ("NVIDIA", "https://www.nvidia.com/fr-fr/drivers/")
-    } else if gpu_lc.contains("amd") || gpu_lc.contains("radeon") {
-        ("AMD", "https://www.amd.com/fr/support")
-    } else if gpu_lc.contains("intel") {
-        ("Intel", "https://www.intel.fr/content/www/fr/fr/download-center/home.html")
-    } else {
-        ("Autre", "")
-    };
-    let gpus = if !gpu_name.is_empty() {
-        vec![json!({
-            "name": gpu_name,
-            "vendor": vendor,
-            "driverVersion": gpu_driver,
-            "driverVersionDisplay": if gpu_driver.is_empty() { "Inconnue".to_string() } else { gpu_driver.clone() },
-            "vramGB": gpu_vram,
-            "isPrimary": true,
-            "isVirtual": gpu_lc.contains("basic") || gpu_lc.contains("virtual") || gpu_lc.contains("parsec"),
-            "driverUrl": driver_url
-        })]
-    } else {
-        vec![]
-    };
+
+    let raw_gpus = extra
+        .get("gpus")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut gpus: Vec<Value> = raw_gpus
+        .into_iter()
+        .filter_map(|g| {
+            let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let drv = g.get("driverVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let drv_date = g.get("driverDate").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let vram = g.get("vramGB").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let lc = name.to_lowercase();
+            let is_virtual = lc.contains("basic")
+                || lc.contains("virtual")
+                || lc.contains("parsec")
+                || lc.contains("citrix")
+                || lc.contains("rdp")
+                || lc.contains("indirect");
+            let (vendor, driver_url) = if lc.contains("nvidia") || lc.contains("geforce") || lc.contains("rtx") || lc.contains("gtx") {
+                ("NVIDIA", "https://www.nvidia.com/fr-fr/drivers/")
+            } else if lc.contains("amd") || lc.contains("radeon") {
+                ("AMD", "https://www.amd.com/fr/support")
+            } else if lc.contains("intel") {
+                ("Intel", "https://www.intel.fr/content/www/fr/fr/download-center/home.html")
+            } else {
+                ("Autre", "")
+            };
+            Some(json!({
+                "id": name.to_lowercase().replace(' ', "_"),
+                "name": name,
+                "manufacturer": vendor,
+                "vendor": vendor,
+                "driverVersion": drv,
+                "driverVersionRaw": drv,
+                "driverVersionDisplay": if drv.is_empty() { "Inconnue".to_string() } else { drv.clone() },
+                "driverDate": drv_date,
+                "vramGB": vram,
+                "isPrimary": false,
+                "isVirtual": is_virtual,
+                "driverUrl": driver_url
+            }))
+        })
+        .collect();
+
+    // Sélectionner la carte dédiée (NVIDIA/AMD non virtuelle) comme principale
+    let primary_idx = gpus
+        .iter()
+        .position(|g| {
+            let v = g["vendor"].as_str().unwrap_or("");
+            !g["isVirtual"].as_bool().unwrap_or(false) && (v == "NVIDIA" || v == "AMD")
+        })
+        .or_else(|| gpus.iter().position(|g| !g["isVirtual"].as_bool().unwrap_or(false)))
+        .or_else(|| if gpus.is_empty() { None } else { Some(0) });
+    if let Some(idx) = primary_idx {
+        if let Some(o) = gpus[idx].as_object_mut() {
+            o.insert("isPrimary".into(), json!(true));
+        }
+    }
+
+    let primary = primary_idx.and_then(|i| gpus.get(i));
+    let gpu_name = primary.and_then(|g| g["name"].as_str()).unwrap_or("").to_string();
+    let gpu_driver = primary.and_then(|g| g["driverVersion"].as_str()).unwrap_or("").to_string();
+    let gpu_vram = primary.and_then(|g| g["vramGB"].as_f64()).unwrap_or(0.0);
+    let gpu_url = primary.and_then(|g| g["driverUrl"].as_str()).unwrap_or("").to_string();
+
     let info = json!({
         "success": true,
         "cpu": cpu_name,
@@ -387,11 +446,17 @@ $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Obje
         "motherboard": board,
         "isLaptop": is_laptop,
         "hardware": {
-            "cpu": { "name": cpu_name, "cores": cpu_cores },
-            "ram": { "totalGB": ram_total_gb },
-            "motherboard": if board.is_empty() { Value::Null } else { json!({ "model": board, "name": board }) },
-            "bios": if bios_ver.is_empty() { Value::Null } else { json!({ "version": bios_ver }) },
+            "cpuName": cpu_name,
+            "cpuCores": cpu_cores,
+            "ramGB": ram_total_gb,
+            "gpu": gpu_name,
+            "driverVersion": gpu_driver,
+            "gpuUrl": gpu_url,
             "gpus": gpus,
+            "motherboard": board,
+            "motherboardManufacturer": board_mfr,
+            "biosVersion": bios_ver,
+            "biosDate": bios_date,
             "isLaptop": is_laptop,
             "os": os_name
         }
