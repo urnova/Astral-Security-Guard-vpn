@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 use sysinfo::System;
 
 static GAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_HUD_BY_BOOST: AtomicBool = AtomicBool::new(false);
 static CURRENT_GAME: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static CURRENT_GAME_PID: AtomicU32 = AtomicU32::new(0);
 static SUSPENDED_PIDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static OVERLAY_TRIGGER: OnceLock<Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>> = OnceLock::new();
 static PRESENTMON_PROC: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static LAST_FPS: AtomicU32 = AtomicU32::new(0);
 static GAMES_CACHE: OnceLock<Mutex<Option<Vec<Value>>>> = OnceLock::new();
@@ -24,12 +27,33 @@ static PROC_SYS: OnceLock<Mutex<System>> = OnceLock::new();
 static RAM_TRIM_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_RAM_TRIM: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 
+pub fn init_overlay_trigger<F: Fn(bool) + Send + Sync + 'static>(cb: F) {
+    let cell = OVERLAY_TRIGGER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(Box::new(cb));
+    }
+}
+
+fn trigger_overlay(show: bool) {
+    if let Some(cell) = OVERLAY_TRIGGER.get() {
+        if let Ok(g) = cell.lock() {
+            if let Some(ref cb) = *g {
+                cb(show);
+            }
+        }
+    }
+}
+
 fn last_ram_trim_cell() -> &'static Mutex<Option<Value>> {
     LAST_RAM_TRIM.get_or_init(|| Mutex::new(None))
 }
 
 pub fn run_auto_ram_trim() -> Value {
-    let res = telemetry::empty_working_sets();
+    let skip_pid = match CURRENT_GAME_PID.load(Ordering::Relaxed) {
+        0 => None,
+        p => Some(p),
+    };
+    let res = telemetry::empty_working_sets_excluding(skip_pid);
     let count = RAM_TRIM_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     let freed_fmt = res["freedFormatted"].as_str().unwrap_or("0 Mo").to_string();
     let at = chrono::Utc::now().timestamp_millis();
@@ -81,8 +105,10 @@ struct PresentMonState {
     is_capturing: bool,
     header_parsed: bool,
     app_col_idx: Option<usize>,
+    pid_col_idx: Option<usize>,
     interval_col_idx: Option<usize>,
     locked_proc: Option<String>,
+    locked_pid: Option<u32>,
     locked_at: Option<Instant>,
     last_frame_at: Option<Instant>,
     history: VecDeque<(Instant, f64)>,
@@ -102,12 +128,39 @@ impl Default for PresentMonState {
             is_capturing: false,
             header_parsed: false,
             app_col_idx: None,
+            pid_col_idx: None,
             interval_col_idx: None,
             locked_proc: None,
+            locked_pid: None,
             locked_at: None,
             last_frame_at: None,
             history: VecDeque::with_capacity(300),
         }
+    }
+}
+
+fn foreground_window_pid() -> Option<u32> {
+    static FG_CACHE: OnceLock<Mutex<(Instant, Option<u32>)>> = OnceLock::new();
+    let cache = FG_CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(1), None)));
+    if let Ok(mut g) = cache.lock() {
+        if g.0.elapsed() < Duration::from_millis(250) {
+            return g.1;
+        }
+        let pid = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                None
+            } else {
+                let mut out_pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut out_pid));
+                if out_pid > 0 { Some(out_pid) } else { None }
+            }
+        };
+        *g = (Instant::now(), pid);
+        pid
+    } else {
+        None
     }
 }
 
@@ -121,6 +174,10 @@ impl PresentMonState {
     }
 
     fn process_csv_line(&mut self, line: &str, now: Instant) -> bool {
+        self.process_csv_line_with_fg(line, now, foreground_window_pid())
+    }
+
+    fn process_csv_line_with_fg(&mut self, line: &str, now: Instant, fg_pid: Option<u32>) -> bool {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return false;
@@ -133,6 +190,7 @@ impl PresentMonState {
         if !self.header_parsed {
             let lower: Vec<String> = cols.iter().map(|c| c.trim().to_lowercase()).collect();
             let app_idx = lower.iter().position(|c| c == "application");
+            let pid_idx = lower.iter().position(|c| c == "processid" || c == "pid");
             let interval_idx = lower
                 .iter()
                 .position(|c| c == "msbetweenpresents")
@@ -140,6 +198,7 @@ impl PresentMonState {
                 .or_else(|| lower.iter().position(|c| c == "msbetweenframes"));
             if interval_idx.is_some() {
                 self.app_col_idx = app_idx;
+                self.pid_col_idx = pid_idx;
                 self.interval_col_idx = interval_idx;
                 self.header_parsed = true;
                 self.is_capturing = true;
@@ -166,30 +225,68 @@ impl PresentMonState {
             .and_then(|i| cols.get(i))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let row_pid = self
+            .pid_col_idx
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         let proc_lc = raw_proc.to_lowercase();
-        if !raw_proc.is_empty()
-            && (raw_proc.starts_with('<') || IGNORED_FPS_PROCESSES.contains(&proc_lc.as_str()))
+        if !raw_proc.is_empty() && IGNORED_FPS_PROCESSES.contains(&proc_lc.as_str()) {
+            return false;
+        }
+
+        let is_unknown = raw_proc.is_empty() || raw_proc.starts_with('<');
+        let matches_fg = fg_pid.is_some() && row_pid > 0 && fg_pid == Some(row_pid);
+        let matches_target = self.game_pid.is_some() && row_pid > 0 && self.game_pid == Some(row_pid);
+        let expired = self
+            .locked_at
+            .map(|t| now.duration_since(t) > Duration::from_millis(1500))
+            .unwrap_or(true);
+        let has_active_named_lock = !expired
+            && self
+                .locked_proc
+                .as_deref()
+                .map(|s| !s.is_empty() && !s.starts_with('<'))
+                .unwrap_or(false);
+
+        if is_unknown {
+            if row_pid == 0 {
+                return false;
+            }
+            // Accepter <unknown> (anti-triche EAC/BattlEye/Vanguard) s'il correspond au jeu au premier plan,
+            // au PID cible, ou si aucun processus nommé n'est activement verrouillé.
+            if !matches_fg && !matches_target && (has_active_named_lock || (self.locked_pid.is_some() && !expired && self.locked_pid != Some(row_pid))) {
+                return false;
+            }
+        } else if matches_fg || matches_target || self.locked_pid.is_none() || expired {
+            // Priorité au premier plan / cible
+        } else if (row_pid > 0 && self.locked_pid != Some(row_pid))
+            || (row_pid == 0 && self.locked_proc.as_deref().map(|s| s.to_lowercase()) != Some(proc_lc.clone()))
         {
             return false;
         }
 
-        // Isolation stricte par processus en capture globale (evite de melanger deux apps)
-        if self.game_pid.unwrap_or(0) == 0 && !raw_proc.is_empty() {
-            let expired = self
-                .locked_at
-                .map(|t| now.duration_since(t) > Duration::from_millis(1500))
-                .unwrap_or(true);
-            if self.locked_proc.is_none() || expired {
-                if self.locked_proc.as_deref().map(|s| s.to_lowercase()) != Some(proc_lc.clone()) {
-                    self.reset_samples();
-                }
+        // Mettre à jour le verrou (bascule immédiate sur la fenêtre de premier plan)
+        let pid_changed = row_pid > 0 && self.locked_pid != Some(row_pid);
+        let name_changed = !is_unknown && self.locked_proc.as_deref().map(|s| s.to_lowercase()) != Some(proc_lc.clone());
+        if pid_changed || (row_pid == 0 && name_changed) || expired {
+            if pid_changed || name_changed {
+                self.reset_samples();
+            }
+            if row_pid > 0 {
+                self.locked_pid = Some(row_pid);
+            }
+            if !is_unknown {
                 self.locked_proc = Some(raw_proc.clone());
                 self.game_process_name = Some(raw_proc);
-            } else if self.locked_proc.as_deref().map(|s| s.to_lowercase()) != Some(proc_lc) {
-                return false;
+            } else if matches_fg || matches_target {
+                self.locked_proc = Some("<unknown>".into());
+                if self.game_process_name.is_none() {
+                    self.game_process_name = Some("Jeu actif".into());
+                }
             }
-            self.locked_at = Some(now);
         }
+        self.locked_at = Some(now);
 
         self.last_frame_at = Some(now);
         self.history.push_back((now, ms));
@@ -265,26 +362,27 @@ pub fn get_settings() -> Value {
         json!({
             "autoDetect": true,
             "autoBoost": true,
-            "suspendBg": true,
+            "suspendBg": false,
             "autoRamClean": true,
             "autoFreeRam": true,
-            "autoRamIntervalSec": 300,
-            "ramIntervalSec": 300,
+            "autoRamIntervalSec": 120,
+            "ramIntervalSec": 120,
             "autoOverlay": false,
             "autoHudOnGame": false,
             "hudEnabled": false,
-            "suspendBrowsers": false,
-            "autoSuspendBrowsers": false,
+            "suspendBrowsers": true,
+            "autoSuspendBrowsers": true,
             "priorityBoost": true
         })
     });
-    // Synchroniser les alias bidirectionnels pour GamingTab et le watcher Rust
+    // Synchroniser les alias bidirectionnels (sans confondre suspendBg et autoBoost)
     if let Some(obj) = s.as_object_mut() {
-        let susp = obj.get("autoSuspendBrowsers").or_else(|| obj.get("suspendBrowsers")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let susp = obj.get("autoSuspendBrowsers").or_else(|| obj.get("suspendBrowsers")).and_then(|v| v.as_bool()).unwrap_or(true);
         let hud = obj.get("autoHudOnGame").or_else(|| obj.get("autoOverlay")).and_then(|v| v.as_bool()).unwrap_or(false);
         let ram = obj.get("autoFreeRam").or_else(|| obj.get("autoRamClean")).and_then(|v| v.as_bool()).unwrap_or(true);
-        let interval = obj.get("ramIntervalSec").or_else(|| obj.get("autoRamIntervalSec")).and_then(|v| v.as_u64()).unwrap_or(300);
-        let boost = obj.get("suspendBg").or_else(|| obj.get("autoBoost")).and_then(|v| v.as_bool()).unwrap_or(true);
+        let interval = obj.get("ramIntervalSec").or_else(|| obj.get("autoRamIntervalSec")).and_then(|v| v.as_u64()).unwrap_or(120);
+        let auto_boost = obj.get("autoBoost").and_then(|v| v.as_bool()).unwrap_or(true);
+        let browsers_active = suspended_pids().lock().ok().map(|v| !v.is_empty()).unwrap_or(false);
         obj.insert("suspendBrowsers".into(), json!(susp));
         obj.insert("autoSuspendBrowsers".into(), json!(susp));
         obj.insert("autoOverlay".into(), json!(hud));
@@ -294,8 +392,8 @@ pub fn get_settings() -> Value {
         obj.insert("autoFreeRam".into(), json!(ram));
         obj.insert("autoRamIntervalSec".into(), json!(interval));
         obj.insert("ramIntervalSec".into(), json!(interval));
-        obj.insert("autoBoost".into(), json!(boost));
-        obj.insert("suspendBg".into(), json!(boost));
+        obj.insert("autoBoost".into(), json!(auto_boost));
+        obj.insert("suspendBg".into(), json!(browsers_active));
         obj.insert("settings".into(), Value::Object(obj.clone()));
     }
     s
@@ -324,9 +422,11 @@ pub fn set_setting(key: &str, val: Value) -> Value {
                 obj.insert("ramIntervalSec".into(), val.clone());
                 obj.insert("autoRamIntervalSec".into(), val);
             }
-            "suspendBg" | "autoBoost" => {
-                obj.insert("suspendBg".into(), val.clone());
+            "autoBoost" => {
                 obj.insert("autoBoost".into(), val);
+            }
+            "suspendBg" => {
+                obj.insert("suspendBg".into(), val);
             }
             _ => {}
         }
@@ -421,29 +521,42 @@ pub fn apply_game_profile(game: &str, payload: Value) -> Value {
     json!({ "success": true, "game": game, "profile": payload, "profiles": map })
 }
 
-// Suspension / reprise réelle des processus via ntdll NtSuspendProcess / NtResumeProcess
-fn nt_suspend_or_resume(pid: u32, suspend: bool) -> bool {
+// Réduction réversible de priorité CPU (BelowNormal / Normal) pour les navigateurs (zéro gel d'onglets ni coupure audio/vidéo)
+fn set_process_priority_below_normal(pid: u32, below: bool) -> bool {
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
-        use windows_core::s;
-
-        let Ok(ntdll) = GetModuleHandleA(s!("ntdll.dll")) else { return false };
-        let proc_name = if suspend { s!("NtSuspendProcess") } else { s!("NtResumeProcess") };
-        let Some(addr) = GetProcAddress(ntdll, proc_name) else { return false };
-        type NtFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
-        let func: NtFn = std::mem::transmute(addr);
-
-        let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else { return false };
-        let status = func(handle);
+        use windows::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
+        };
+        let Ok(handle) = OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) else {
+            return false;
+        };
+        let cls = if below {
+            BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let ok = SetPriorityClass(handle, cls).is_ok();
         let _ = CloseHandle(handle);
-        status == 0
+        ok
     }
 }
 
 pub fn suspend_browsers(suspend: bool) -> Value {
-    let browser_names = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe"];
+    let browser_names = [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "opera_gx.exe",
+        "vivaldi.exe",
+    ];
     if suspend {
         let mut sys = System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -453,7 +566,7 @@ pub fn suspend_browsers(suspend: bool) -> Value {
             let n = p.name().to_string_lossy().to_lowercase();
             let pid_u = pid.as_u32();
             if browser_names.contains(&n.as_str()) && !guard.contains(&pid_u) {
-                if nt_suspend_or_resume(pid_u, true) {
+                if set_process_priority_below_normal(pid_u, true) {
                     guard.push(pid_u);
                     newly.push(pid_u);
                 }
@@ -467,7 +580,7 @@ pub fn suspend_browsers(suspend: bool) -> Value {
         };
         let mut resumed = 0u32;
         for pid in pids {
-            if nt_suspend_or_resume(pid, false) {
+            if set_process_priority_below_normal(pid, false) {
                 resumed += 1;
             }
         }
@@ -488,6 +601,8 @@ pub fn stop_presentmon() {
         st.game_pid = None;
         st.game_process_name = None;
         st.locked_proc = None;
+        st.locked_pid = None;
+        st.pid_col_idx = None;
         let avail = win_util::bin_dir().join("PresentMon-x64.exe").exists();
         st.status = if avail { "En attente".into() } else { "Indisponible".into() };
         st.status_message = if avail { "En attente de trames 3D…".into() } else { "PresentMon non installé".into() };
@@ -520,31 +635,38 @@ pub fn start_presentmon_for_pid(pid: u32) {
         return;
     }
 
+    // Toujours capturer en mode global sur une session ETW dédiée (VanguardFPS) :
+    // --process_id manque les sous-processus DX12 enfants et la session par défaut entre en collision.
     let mut cmd = win_util::cmd_hidden(&exe.to_string_lossy());
-    if pid > 0 {
-        cmd.args(["--process_id", &pid.to_string(), "--terminate_on_proc_exit"]);
-    } else {
-        for excl in [
-            "Vanguard Core.exe", "vanguard-core.exe", "dwm.exe", "PresentMon-x64.exe",
-            "explorer.exe", "SearchHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
-            "ApplicationFrameHost.exe", "TextInputHost.exe", "EpicGamesLauncher.exe",
-            "EpicWebHelper.exe", "steamwebhelper.exe", "chrome.exe", "msedge.exe",
-            "firefox.exe", "brave.exe", "opera.exe", "Discord.exe",
-        ] {
-            cmd.args(["--exclude", excl]);
-        }
+    for excl in [
+        "Vanguard Core.exe", "vanguard-core.exe", "dwm.exe", "PresentMon-x64.exe",
+        "explorer.exe", "SearchHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
+        "ApplicationFrameHost.exe", "TextInputHost.exe", "EpicGamesLauncher.exe",
+        "EpicWebHelper.exe", "steamwebhelper.exe", "chrome.exe", "msedge.exe",
+        "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe", "Discord.exe",
+    ] {
+        cmd.args(["--exclude", excl]);
     }
-    cmd.args(["--output_stdout", "--stop_existing_session", "--no_console_stats", "--v1_metrics"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.args([
+        "--session_name",
+        "VanguardFPS",
+        "--output_stdout",
+        "--stop_existing_session",
+        "--no_console_stats",
+        "--v1_metrics",
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
 
     if let Ok(mut st) = presentmon_state().lock() {
         st.game_pid = if pid > 0 { Some(pid) } else { None };
         st.game_process_name = current_game_cell().lock().ok().and_then(|g| g.clone());
-        st.is_capturing = true;
+        st.is_capturing = false;
         st.header_parsed = false;
+        st.locked_pid = None;
+        st.locked_proc = None;
         st.reset_samples();
-        st.status = "Capture en cours".into();
+        st.status = "En attente".into();
         st.status_message = "En attente de trames 3D…".into();
     }
 
@@ -555,7 +677,11 @@ pub fn start_presentmon_for_pid(pid: u32) {
                     use std::io::{BufRead, BufReader};
                     for line in BufReader::new(stderr).lines().flatten() {
                         let lc = line.to_lowercase();
-                        if lc.contains("access denied") || (lc.contains("error") && (lc.contains("privilege") || lc.contains("admin") || lc.contains("0x5"))) {
+                        if lc.contains("access denied")
+                            || lc.contains("failed to start trace session")
+                            || lc.contains("invalid argument")
+                            || (lc.contains("error") && (lc.contains("privilege") || lc.contains("admin") || lc.contains("0x5")))
+                        {
                             if let Ok(mut st) = presentmon_state().lock() {
                                 st.status = "Capture refusée".into();
                                 st.status_message = "Exécutez en administrateur pour capturer les FPS".into();
@@ -619,8 +745,11 @@ pub fn get_presentmon_metrics_json() -> Value {
 
 pub fn restore_system_state() -> Value {
     let _ = suspend_browsers(false);
-    stop_presentmon();
+    if !crate::overlay::is_visible() {
+        stop_presentmon();
+    }
     GAMING_ACTIVE.store(false, Ordering::SeqCst);
+    CURRENT_GAME_PID.store(0, Ordering::Relaxed);
     if let Ok(mut g) = current_game_cell().lock() {
         *g = None;
     }
@@ -629,18 +758,69 @@ pub fn restore_system_state() -> Value {
 
 pub fn toggle_gaming(force: Option<bool>) -> Value {
     let next = force.unwrap_or(!is_game_active());
-    GAMING_ACTIVE.store(next, Ordering::SeqCst);
+    let settings = get_settings();
+    let mut detected_name: Option<String> = None;
     if next {
-        if get_settings()["autoRamClean"].as_bool().unwrap_or(true) {
-            let _ = telemetry::empty_working_sets();
+        // Détecter immédiatement si un jeu connu tourne déjà pour cibler PresentMon et exclure son PID du trim RAM
+        let running = get_running_games()["games"].as_array().cloned().unwrap_or_default();
+        if let Some(first) = running.first() {
+            let gname = first["name"].as_str().unwrap_or("Jeu").to_string();
+            let pid = first["pid"].as_u64().unwrap_or(0) as u32;
+            CURRENT_GAME_PID.store(pid, Ordering::Relaxed);
+            if let Ok(mut c) = current_game_cell().lock() {
+                *c = Some(gname.clone());
+            }
+            detected_name = Some(gname);
         }
-        if get_settings()["suspendBrowsers"].as_bool().unwrap_or(false) {
+        GAMING_ACTIVE.store(true, Ordering::SeqCst);
+        if settings["autoFreeRam"].as_bool().unwrap_or(true) {
+            let _ = run_auto_ram_trim();
+        }
+        if settings["autoSuspendBrowsers"].as_bool().unwrap_or(true) {
             let _ = suspend_browsers(true);
         }
+        let game_pid = CURRENT_GAME_PID.load(Ordering::Relaxed);
+        if settings["autoHudOnGame"].as_bool().unwrap_or(false) {
+            AUTO_HUD_BY_BOOST.store(true, Ordering::SeqCst);
+            trigger_overlay(true);
+        }
+        if game_pid > 0 {
+            start_presentmon_for_pid(game_pid);
+        } else if settings["autoHudOnGame"].as_bool().unwrap_or(false) || crate::overlay::is_visible() {
+            start_presentmon_global_if_idle();
+        }
+        let msg = match &detected_name {
+            Some(g) => format!("Priorité session active pour {g} (navigateurs allégés et mémoire optimisée)."),
+            None => "Boost temporaire activé : mémoire optimisée et navigateurs placés en priorité réduite.".to_string(),
+        };
+        desktop_notifier::notify_dedup(
+            "system",
+            "success",
+            "Boost de session activé",
+            &msg,
+            "gaming-boost-on",
+            Some("gaming"),
+        );
     } else {
+        if AUTO_HUD_BY_BOOST.swap(false, Ordering::SeqCst) {
+            trigger_overlay(false);
+        }
         let _ = restore_system_state();
+        desktop_notifier::notify_dedup(
+            "system",
+            "info",
+            "Boost de session désactivé",
+            "Les réglages système et la priorité de vos navigateurs ont été rétablis.",
+            "gaming-boost-off",
+            Some("gaming"),
+        );
     }
-    json!({ "success": true, "active": next, "gamingActive": next })
+    json!({
+        "success": true,
+        "active": next,
+        "gamingActive": next,
+        "currentGame": detected_name
+    })
 }
 
 pub fn get_presentmon_status() -> Value {
@@ -1366,13 +1546,14 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
             let gname = first["name"].as_str().unwrap_or("Jeu").to_string();
             let pid = first["pid"].as_u64().unwrap_or(0) as u32;
             GAMING_ACTIVE.store(true, Ordering::SeqCst);
+            CURRENT_GAME_PID.store(pid, Ordering::Relaxed);
             if let Ok(mut c) = current_game_cell().lock() {
                 *c = Some(gname.clone());
             }
-            if get_settings()["autoBoost"].as_bool().unwrap_or(true) {
-                let _ = telemetry::empty_working_sets();
+            if get_settings()["autoFreeRam"].as_bool().unwrap_or(true) {
+                let _ = run_auto_ram_trim();
             }
-            if get_settings()["suspendBrowsers"].as_bool().unwrap_or(false) {
+            if get_settings()["autoSuspendBrowsers"].as_bool().unwrap_or(true) {
                 let _ = suspend_browsers(true);
             }
             if pid > 0 {
@@ -1522,8 +1703,23 @@ mod tests {
         assert_eq!(st.game_process_name.as_deref(), Some("Cyberpunk2077.exe"));
 
         let mut st2 = PresentMonState::default();
-        assert!(!st2.process_csv_line("Application,ProcessID,FrameTime,GPUBusy", now));
-        assert!(st2.process_csv_line("FortniteClient-Win64-Shipping.exe,5555,33.33,12.0", now));
+        assert!(!st2.process_csv_line_with_fg("Application,ProcessID,FrameTime,GPUBusy", now, Some(5555)));
+        assert!(st2.process_csv_line_with_fg("FortniteClient-Win64-Shipping.exe,5555,33.33,12.0", now, Some(5555)));
         assert_eq!(st2.fps, Some(30));
+    }
+
+    #[test]
+    fn presentmon_accepts_unknown_process_matching_foreground_pid() {
+        let now = Instant::now();
+        let mut st = PresentMonState::default();
+        assert!(!st.process_csv_line_with_fg("Application,ProcessID,SwapChainAddress,MsBetweenPresents", now, Some(4242)));
+        assert!(!st.process_csv_line_with_fg("dwm.exe,100,0,16.6", now, Some(4242)));
+        assert!(!st.process_csv_line_with_fg("chrome.exe,200,0,16.6", now, Some(4242)));
+        for i in 0..10u64 {
+            let t = now + Duration::from_millis(i * 8);
+            assert!(st.process_csv_line_with_fg("<unknown>,4242,0,8.33", t, Some(4242)));
+        }
+        assert_eq!(st.fps, Some(120));
+        assert_eq!(st.locked_pid, Some(4242));
     }
 }

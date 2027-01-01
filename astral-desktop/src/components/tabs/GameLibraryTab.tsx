@@ -283,11 +283,15 @@ export default function GameLibraryTab({
   useEffect(() => {
     loadLibrary(true);
     loadProfiles();
-    const unsubRunning = api?.on?.('gaming:running-games-changed', (list: any[]) => {
+    const unsubRunning = api?.on?.('gaming:running-games-changed', (payload: any) => {
+      const list = Array.isArray(payload)
+        ? payload
+        : (payload?.runningGames || payload?.games || payload?.running || []);
       if (Array.isArray(list)) {
         const next: Record<string, { pid: number; gameName: string }> = {};
         for (const r of list) {
-          if (r?.gameName) next[r.gameName.toLowerCase()] = { pid: r.pid, gameName: r.gameName };
+          const nm = r?.gameName || r?.name;
+          if (nm) next[nm.toLowerCase()] = { pid: r.pid, gameName: nm };
         }
         setRunningGamesMap(next);
       }

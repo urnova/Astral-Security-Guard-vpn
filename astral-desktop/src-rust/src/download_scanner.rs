@@ -628,10 +628,18 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
                                 &format!("dl-susp:{fname}"),
                                 Some("security"),
                             );
+                        } else if notify_clean {
+                            desktop_notifier::notify_dedup(
+                                "scanner",
+                                "success",
+                                &format!("Téléchargement vérifié : {fname}"),
+                                "Aucune menace détectée dans ce fichier.",
+                                &format!("dl-clean:{fname}"),
+                                Some("security"),
+                            );
                         }
-                        if verdict != "clean" || notify_clean {
-                            emit("download-scanner:scan-complete", res);
-                        }
+                        // Toujours émettre scan-complete pour débloquer DownloadScanModal même si le fichier est sain
+                        emit("download-scanner:scan-complete", res);
                         let hist_arr = get_history()["history"].clone();
                         emit("download-scanner:history-updated", hist_arr);
                     }

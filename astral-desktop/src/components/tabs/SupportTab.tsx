@@ -263,14 +263,13 @@ export default function SupportTab() {
 
         {/* Navigation interne segmentée */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-          <div className="tabs" role="tablist" aria-label="Sections du support" style={{ display: 'inline-flex', gap: 4, padding: 4, borderRadius: 10, background: 'var(--surface)', border: '1px solid var(--line)' }}>
+          <div className="support-seg" role="tablist" aria-label="Sections du support">
             <button
               type="button"
               role="tab"
               aria-selected={view === 'eva'}
-              className={`btn btn-sm ${view === 'eva' ? 'btn-primary' : 'btn-ghost'}`}
+              className={`support-seg-btn ${view === 'eva' ? 'active' : ''}`}
               onClick={() => setView('eva')}
-              style={{ borderRadius: 7 }}
             >
               <Sparkles size={13} />
               <span>Assistant Eva</span>
@@ -279,9 +278,8 @@ export default function SupportTab() {
               type="button"
               role="tab"
               aria-selected={view === 'ticket'}
-              className={`btn btn-sm ${view === 'ticket' ? 'btn-primary' : 'btn-ghost'}`}
+              className={`support-seg-btn ${view === 'ticket' ? 'active' : ''}`}
               onClick={() => setView('ticket')}
-              style={{ borderRadius: 7 }}
             >
               <Bug size={13} />
               <span>Ouvrir un ticket</span>
@@ -290,19 +288,18 @@ export default function SupportTab() {
               type="button"
               role="tab"
               aria-selected={view === 'history'}
-              className={`btn btn-sm ${view === 'history' ? 'btn-primary' : 'btn-ghost'}`}
+              className={`support-seg-btn ${view === 'history' ? 'active' : ''}`}
               onClick={() => setView('history')}
-              style={{ borderRadius: 7 }}
             >
               <Inbox size={13} />
               <span>Mes tickets</span>
               {tickets.length > 0 && (
-                <span className="chip acc" style={{ fontSize: 10, padding: '0 6px', marginLeft: 2 }}>{tickets.length}</span>
+                <span className="support-seg-count">{tickets.length}</span>
               )}
             </button>
           </div>
 
-          <span className="chip ok" style={{ fontSize: 10.5 }}>
+          <span className="chip" style={{ fontSize: 10.5 }}>
             <CheckCircle2 size={11} /> Connecté à Astral Hub
           </span>
         </div>
@@ -420,19 +417,8 @@ export default function SupportTab() {
                       <button
                         key={s}
                         type="button"
-                        className="card"
+                        className="support-suggestion"
                         onClick={() => sendToEva(s)}
-                        style={{
-                          padding: '10px 12px',
-                          cursor: 'pointer',
-                          fontSize: 12,
-                          color: 'var(--text)',
-                          background: 'var(--surface)',
-                          border: '1px solid var(--line)',
-                          borderRadius: 'var(--r-sm)',
-                          textAlign: 'left',
-                          transition: 'border-color .14s ease',
-                        }}
                       >
                         {s}
                       </button>
@@ -550,7 +536,7 @@ export default function SupportTab() {
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 12 }}>
+            <div className="support-ticket-grid">
               <div>
                 <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--muted)', marginBottom: 6 }}>Sujet</div>
                 <input
@@ -639,7 +625,7 @@ export default function SupportTab() {
 
         {/* Vue 3 : Suivi des tickets */}
         {view === 'history' && (
-          <div style={{ display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', gap: 16, alignItems: 'start' }}>
+          <div className="support-history-grid">
             <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
                 <b style={{ fontSize: 12.5, color: 'var(--text)' }}>Demandes locales</b>

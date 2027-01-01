@@ -28,16 +28,8 @@ pub fn set_ai_consent(consent: &str) -> Value {
 
 pub fn get_daily_brief(force_refresh: bool) -> Value {
     let now = chrono::Utc::now().timestamp_millis();
-    if !force_refresh {
-        if let Ok(g) = cache().lock() {
-            if let Some((ts, ref val)) = *g {
-                if now - ts < 300_000 {
-                    return val.clone();
-                }
-            }
-        }
-    }
 
+    // Toujours recalculer les observations en direct (évite d'afficher des métriques figées 5 min)
     let metrics = telemetry::get_metrics();
     let d = &metrics["data"];
     let cpu = d["cpuPercent"].as_f64().unwrap_or(0.0).round() as u32;
@@ -76,7 +68,8 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
         "Protection Windows & Sentinelle actives".into()
     };
 
-    let load_status = if cpu > 90 || ram > 92 { "warning" } else { "ok" };
+    // Aligné sur v1.0.13 : la charge durable se base uniquement sur la RAM (>= 90 %), jamais sur un pic CPU transitoire
+    let load_status = if ram >= 90 { "warning" } else { "ok" };
     let headline = if prot_status == "alert" || storage_status == "alert" {
         "Point d'attention détecté sur votre PC".to_string()
     } else if storage_status == "warning" || prot_status == "warning" || load_status == "warning" {
@@ -91,13 +84,46 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
         if vpn_on { "Tunnel VPN actif." } else { "Connexion directe (VPN inactif)." }
     );
 
-    let mut source = "deterministic";
-    let mut provider_name: Option<&str> = None;
-    let mut model_name: Option<&str> = None;
+    let mut source = "deterministic".to_string();
+    let mut provider_name: Option<String> = None;
+    let mut model_name: Option<String> = None;
     let mut final_headline = headline;
     let mut final_summary = summary;
+    let mut cached_until = now + 300_000;
 
-    if profile::get_str("aiConsent", "declined") == "granted" {
+    let cached_ai = if !force_refresh && profile::get_str("aiConsent", "declined") == "granted" {
+        cache().lock().ok().and_then(|g| {
+            g.as_ref().and_then(|(ts, val)| {
+                if now - *ts < 300_000 {
+                    let b = &val["brief"];
+                    if b["source"].as_str() == Some("generated") {
+                        Some((
+                            b["headline"].as_str().unwrap_or("").to_string(),
+                            b["summary"].as_str().unwrap_or("").to_string(),
+                            b["providerName"].as_str().map(|s| s.to_string()),
+                            b["modelName"].as_str().map(|s| s.to_string()),
+                            *ts + 300_000,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        })
+    } else {
+        None
+    };
+
+    if let Some((hl, sm, prov, mdl, until)) = cached_ai {
+        final_headline = hl;
+        final_summary = sm;
+        source = "generated".to_string();
+        provider_name = prov;
+        model_name = mdl;
+        cached_until = until;
+    } else if profile::get_str("aiConsent", "declined") == "granted" {
         let prompt = format!(
             "En français, rédige un bilan système PC très concis en JSON strict {{\"headline\":\"...\",\"summary\":\"...\"}} (max 12 mots pour headline, max 28 mots pour summary). Données numériques anonymes : CPU {cpu}%, RAM {ram}%, Disque C: {disk_free:.0}/{disk_total:.0} Go libres, Defender actif={rt}, menaces={threats}, ping={ping} ms, VPN={vpn_on}, coffre ouvert={vault_open}."
         );
@@ -119,9 +145,9 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
                                 if !hl.is_empty() && !sm.is_empty() {
                                     final_headline = hl.to_string();
                                     final_summary = sm.to_string();
-                                    source = "generated";
-                                    provider_name = Some("Astral IA");
-                                    model_name = Some("Groq");
+                                    source = "generated".to_string();
+                                    provider_name = Some("Astral IA".to_string());
+                                    model_name = Some("Groq".to_string());
                                 }
                             }
                         }
@@ -159,12 +185,14 @@ pub fn get_daily_brief(force_refresh: bool) -> Value {
         },
         "suggestedActions": suggested_actions,
         "generatedAt": now,
-        "cachedUntil": now + 300_000
+        "cachedUntil": cached_until
     });
     let res = json!({ "success": true, "brief": brief, "data": brief });
     let _ = win_util::CREATE_NO_WINDOW;
-    if let Ok(mut g) = cache().lock() {
-        *g = Some((now, res.clone()));
+    if source == "generated" {
+        if let Ok(mut g) = cache().lock() {
+            *g = Some((now, res.clone()));
+        }
     }
     res
 }

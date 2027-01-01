@@ -312,9 +312,7 @@ export default function App() {
               </div>
 
               <div className="tab-pane" style={{ height: '100%', display: activeTab === 'support' ? 'block' : 'none' }}>
-                <div className="pane-scroll">
-                  <SupportTab />
-                </div>
+                <SupportTab />
               </div>
 
               <div className="tab-pane" style={{ height: '100%', display: activeTab === 'settings' ? 'block' : 'none' }}>

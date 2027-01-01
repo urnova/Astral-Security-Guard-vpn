@@ -647,13 +647,167 @@ window.__showToast=function(p){{
   life.style.animationDuration=((p.durationMs||6000)/1000).toFixed(2)+'s';
   void life.offsetWidth;
   life.classList.add('run');
-  if(p.soundEnabled&&p.volume>0)playTone(p.toneKind||'info',p.volume);
 }};
 document.getElementById('card').addEventListener('click',function(){{window.ipc&&window.ipc.postMessage('open');}});
 document.getElementById('close').addEventListener('click',function(e){{e.stopPropagation();window.ipc&&window.ipc.postMessage('close');}});
 document.addEventListener('keydown',function(e){{if(e.key==='Escape'){{window.ipc&&window.ipc.postMessage('close');}}else if(e.key==='Enter'){{window.ipc&&window.ipc.postMessage('open');}}}});
 </script></body></html>"#
     )
+}
+
+/// Synthétise un flux WAV PCM 16-bit mono 44 100 Hz reproduisant exactement les 4 timbres Vanguard.
+pub fn synthesize_tone_wav(kind: &str, volume: f32) -> Vec<u8> {
+    let vol = volume.clamp(0.0, 1.0);
+    if vol <= 0.0 {
+        return Vec::new();
+    }
+    const SR: u32 = 44_100;
+    struct ToneSeg {
+        wave: u8, // 0=sine, 1=triangle, 2=sawtooth
+        f0: f64,
+        f1: f64,
+        start: f64,
+        dur: f64,
+        lvl: f64,
+    }
+    let (segs, total_s): (&[ToneSeg], f64) = match kind {
+        "alert" => (
+            &[
+                ToneSeg { wave: 2, f0: 880.0, f1: 600.0, start: 0.0, dur: 0.20, lvl: 0.85 },
+                ToneSeg { wave: 2, f0: 880.0, f1: 600.0, start: 0.24, dur: 0.20, lvl: 0.85 },
+                ToneSeg { wave: 2, f0: 980.0, f1: 520.0, start: 0.48, dur: 0.30, lvl: 0.90 },
+            ],
+            0.84,
+        ),
+        "warning" => (
+            &[
+                ToneSeg { wave: 1, f0: 540.0, f1: 340.0, start: 0.0, dur: 0.13, lvl: 0.75 },
+                ToneSeg { wave: 1, f0: 540.0, f1: 340.0, start: 0.17, dur: 0.14, lvl: 0.75 },
+            ],
+            0.36,
+        ),
+        "success" => (
+            &[
+                ToneSeg { wave: 0, f0: 587.33, f1: 587.33, start: 0.0, dur: 0.20, lvl: 0.45 },
+                ToneSeg { wave: 0, f0: 880.0, f1: 880.0, start: 0.12, dur: 0.26, lvl: 0.55 },
+            ],
+            0.42,
+        ),
+        _ => (
+            &[ToneSeg { wave: 0, f0: 587.33, f1: 880.0, start: 0.0, dur: 0.20, lvl: 0.45 }],
+            0.26,
+        ),
+    };
+
+    let n_samples = (SR as f64 * total_s).round() as usize;
+    let mut pcm = vec![0.0f64; n_samples];
+    let master = vol as f64 * 0.45;
+    let tau = std::f64::consts::TAU;
+
+    for seg in segs {
+        let i0 = (seg.start * SR as f64).round() as usize;
+        let len = (seg.dur * SR as f64).round() as usize;
+        let mut phase = 0.0f64;
+        for k in 0..len {
+            let idx = i0 + k;
+            if idx >= n_samples {
+                break;
+            }
+            let t = k as f64 / SR as f64;
+            let ramp_t = (t / (seg.dur * 0.8).max(0.001)).clamp(0.0, 1.0);
+            let freq = if (seg.f1 - seg.f0).abs() > 0.01 {
+                seg.f0 * (seg.f1 / seg.f0).powf(ramp_t)
+            } else {
+                seg.f0
+            };
+            phase = (phase + freq / SR as f64).fract();
+            let raw = match seg.wave {
+                1 => 4.0 * (phase - 0.5).abs() - 1.0, // triangle
+                2 => 2.0 * phase - 1.0,               // sawtooth
+                _ => (phase * tau).sin(),             // sine
+            };
+            let env = (1.0 - (k as f64 / len.max(1) as f64)).powf(1.8);
+            let attack = (t / 0.006).clamp(0.0, 1.0);
+            pcm[idx] += raw * seg.lvl * env * attack * master;
+        }
+    }
+
+    let data_bytes = (n_samples * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SR.to_le_bytes());
+    wav.extend_from_slice(&(SR * 2).to_le_bytes()); // Byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for s in pcm {
+        let clamped = (s.clamp(-0.98, 0.98) * 32767.0).round() as i16;
+        wav.extend_from_slice(&clamped.to_le_bytes());
+    }
+    wav
+}
+
+#[cfg(target_os = "windows")]
+mod native_audio {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundW(psz_sound: *const u16, hmod: *mut c_void, fdw_sound: u32) -> i32;
+    }
+
+    fn buf() -> &'static Mutex<Vec<u8>> {
+        static BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+        BUF.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn play_wav_async(bytes: Vec<u8>) {
+        if bytes.len() <= 44 {
+            return;
+        }
+        if let Ok(mut guard) = buf().lock() {
+            unsafe {
+                let _ = PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+                *guard = bytes;
+                let ptr = guard.as_ptr() as *const u16;
+                let _ = PlaySoundW(ptr, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+            }
+        }
+    }
+
+    pub fn stop() {
+        unsafe {
+            let _ = PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+pub fn play_sound_for(n: &DesktopNotification) {
+    if !n.sound_enabled || n.volume <= 0.0 {
+        return;
+    }
+    let wav = synthesize_tone_wav(tone_kind(n), n.volume);
+    #[cfg(target_os = "windows")]
+    native_audio::play_wav_async(wav);
+    #[cfg(not(target_os = "windows"))]
+    let _ = wav;
+}
+
+pub fn stop_sound() {
+    #[cfg(target_os = "windows")]
+    native_audio::stop();
 }
 
 #[cfg(target_os = "windows")]
@@ -930,6 +1084,19 @@ mod tests {
         assert!(shell.contains("data:image/png;base64,"));
         assert!(shell.contains("#1b1e23"));
         assert!(shell.contains("AudioContext"));
+    }
+
+    #[test]
+    fn synthesizes_valid_wav_for_all_notification_tones() {
+        assert!(synthesize_tone_wav("success", 0.0).is_empty());
+        for kind in ["success", "warning", "alert", "info"] {
+            let wav = synthesize_tone_wav(kind, 0.7);
+            assert!(wav.len() > 1000, "WAV too short for {kind}");
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            let has_signal = wav[44..].chunks_exact(2).any(|c| i16::from_le_bytes([c[0], c[1]]).abs() > 200);
+            assert!(has_signal, "WAV silence detected for {kind}");
+        }
     }
 
     #[cfg(target_os = "windows")]

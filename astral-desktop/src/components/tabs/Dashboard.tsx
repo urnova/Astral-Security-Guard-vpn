@@ -492,8 +492,8 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
             >
               {[
                 { label: 'Sécurité', tab: 'security', status: obs?.protection?.status, val: obs?.protection?.detail || 'Protection Windows active' },
-                { label: 'Disque C:', tab: 'performance', status: obs?.storage?.status, val: obs?.storage?.detail || `${metrics.diskFreeGB || 0} Go libres sur ${diskTotalGB} Go` },
-                { label: 'Performance & Boost', tab: 'gaming', status: obs?.performance?.status || (gamingActive ? 'ok' : obs?.workload?.status), val: gamingActive ? `Boost actif${currentGame ? ` (${currentGame})` : ''} · RAM ${ram}%` : (obs?.performance?.detail || `RAM ${ram}% · CPU ${cpu}%`) },
+                { label: 'Disque C:', tab: 'performance', status: obs?.storage?.status, val: diskTotalGB > 0 ? `${metrics.diskFreeGB || 0} Go libres sur ${diskTotalGB} Go` : (obs?.storage?.detail || 'Lecture disque…') },
+                { label: 'Performance & Boost', tab: 'gaming', status: gamingActive ? 'ok' : (ram >= 90 ? 'warning' : 'ok'), val: gamingActive ? `Boost actif${currentGame ? ` (${currentGame})` : ''} · RAM ${ram}% · CPU ${cpu}%` : `RAM ${ram}% · CPU ${cpu}%` },
                 { label: 'Réseau & VPN', tab: 'vpn', status: obs?.network?.status, val: vpnConnected ? `VPN Astral (${vpnNode || 'Connecté'})${ping > 0 ? ` · ${ping} ms` : ''}` : (obs?.network?.detail || (ping > 0 ? `Connexion directe · ${ping} ms` : 'Connexion active')) },
                 { label: 'Maintenance', tab: 'performance', status: obs?.maintenance?.status || 'ok', val: obs?.maintenance?.detail || 'Nettoyage & disques prêts' },
                 { label: 'Coffre-fort', tab: 'vault', status: obs?.vault?.status || 'ok', val: obs?.vault?.detail || 'Coffre local chiffré' },

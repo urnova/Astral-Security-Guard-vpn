@@ -382,6 +382,7 @@ fn apply_killswitch_rules(enable: bool) -> bool {
             "advfirewall", "firewall", "add", "rule",
             &format!("name={KS_RULE_BLOCK}"),
             "dir=out", "action=block",
+            "interfacetype=lan,wireless",
             "remoteip=0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255",
         ],
     );
@@ -812,6 +813,7 @@ pub fn connect(raw_server_id: &str) -> Value {
             return res;
         }
     }
+    let err_msg = "Impossible de démarrer un relais VPN pour ce pays.";
     desktop_notifier::notify(
         "vpn",
         "alert",
@@ -819,7 +821,7 @@ pub fn connect(raw_server_id: &str) -> Value {
         "Aucun relais disponible n'a répondu pour ce pays.",
         Some("vpn"),
     );
-    json!({ "success": false, "error": "Impossible de démarrer un relais VPN pour ce pays." })
+    json!({ "success": false, "error": err_msg, "message": err_msg })
 }
 
 pub fn connect_imported_profile(content: &str, username: &str, password: &str, label: &str) -> Value {
@@ -895,45 +897,149 @@ pub fn disconnect() -> Value {
     json!({ "success": true, "connected": false, "state": "disconnected" })
 }
 
-pub fn detect_third_party_vpns() -> Value {
-    let out = win_util::cmd_hidden("netsh")
-        .args(["interface", "show", "interface"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
-        .unwrap_or_default();
-    let mut detected = Vec::new();
-    for (kw, name) in [
+fn match_third_party_vpn_name(name: &str, desc: &str) -> Option<&'static str> {
+    let hay = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
+    for (kw, label) in [
         ("nordlynx", "NordVPN"),
         ("nordwhisper", "NordVPN"),
+        ("nordvpn", "NordVPN"),
         ("protonvpn", "Proton VPN"),
-        ("wireguard", "WireGuard"),
+        ("proton", "Proton VPN"),
         ("mullvad", "Mullvad VPN"),
         ("expressvpn", "ExpressVPN"),
         ("surfshark", "Surfshark"),
+        ("wireguard", "WireGuard"),
     ] {
-        if out.contains(kw) {
-            detected.push(json!({ "name": name, "active": true }));
+        if hay.contains(kw) {
+            return Some(label);
         }
     }
-    let first_name = detected
-        .first()
-        .and_then(|v| v.get("name"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let has_conflict = !detected.is_empty();
+    None
+}
+
+/// Classe de manière déterministe les adaptateurs VPN tiers selon leur état réel (`Up`)
+/// ET la présence effective d'une route par défaut IPv4 (`0.0.0.0/0`, `0.0.0.0/1`, `128.0.0.0/1`).
+fn classify_vpn_adapters(adapters: &[Value], route_if_indexes: &[u32]) -> Value {
+    let mut all_vpns: Vec<Value> = Vec::new();
+    let mut confirmed_conflicts: Vec<Value> = Vec::new();
+    let mut suspected: Vec<Value> = Vec::new();
+    let mut seen_active = std::collections::HashSet::new();
+    let mut seen_suspected = std::collections::HashSet::new();
+
+    for ad in adapters {
+        let name = ad.get("Name").or_else(|| ad.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+        let desc = ad.get("InterfaceDescription").or_else(|| ad.get("description")).and_then(|v| v.as_str()).unwrap_or("");
+        let status_str = ad.get("Status").or_else(|| ad.get("status")).and_then(|v| v.as_str()).unwrap_or("");
+        let if_index = ad.get("ifIndex").or_else(|| ad.get("IfIndex")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+
+        let Some(vpn_name) = match_third_party_vpn_name(name, desc) else {
+            continue;
+        };
+        let is_up = status_str.eq_ignore_ascii_case("Up") || status_str.eq_ignore_ascii_case("Connected");
+        let has_default_route = is_up && if_index > 0 && route_if_indexes.contains(&if_index);
+        let is_confirmed = is_up && has_default_route;
+
+        all_vpns.push(json!({
+            "name": vpn_name,
+            "adapter": name,
+            "status": status_str,
+            "ifIndex": if_index,
+            "active": is_confirmed,
+            "hasDefaultRoute": has_default_route,
+            "suspected": is_up && !has_default_route
+        }));
+
+        if is_confirmed && seen_active.insert(vpn_name) {
+            confirmed_conflicts.push(json!({
+                "name": vpn_name,
+                "adapter": name,
+                "active": true,
+                "hasDefaultRoute": true
+            }));
+        } else if is_up && !has_default_route && seen_suspected.insert(vpn_name) {
+            suspected.push(json!({
+                "name": vpn_name,
+                "adapter": name,
+                "active": false,
+                "suspected": true,
+                "hasDefaultRoute": false
+            }));
+        }
+    }
+
+    let (status, first_name) = if let Some(first) = confirmed_conflicts.first() {
+        ("conflict_confirmed", first["name"].as_str().map(|s| s.to_string()))
+    } else if let Some(first) = suspected.first() {
+        ("vpn_suspected", first["name"].as_str().map(|s| s.to_string()))
+    } else {
+        ("clear", None)
+    };
+
     json!({
         "success": true,
-        "status": if has_conflict { "conflict_confirmed" } else { "clear" },
+        "status": status,
         "vpnName": first_name,
-        "vpns": detected,
-        "conflicts": detected
+        "vpns": all_vpns,
+        "conflicts": confirmed_conflicts,
+        "suspected": suspected
     })
+}
+
+pub fn detect_third_party_vpns() -> Value {
+    let ps = r#"
+$adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, InterfaceDescription, Status, ifIndex)
+$routes = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1') } | Select-Object -ExpandProperty ifIndex -Unique)
+@{ adapters = $adapters; routes = $routes } | ConvertTo-Json -Depth 4 -Compress
+"#;
+    let parsed: Value = win_util::run_ps(ps)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({ "adapters": [], "routes": [] }));
+    let adapters = parsed["adapters"].as_array().cloned().unwrap_or_default();
+    let routes: Vec<u32> = parsed["routes"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+        .unwrap_or_else(|| {
+            parsed["routes"]
+                .as_u64()
+                .map(|n| vec![n as u32])
+                .unwrap_or_default()
+        });
+    classify_vpn_adapters(&adapters, &routes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_disconnected_vs_active_third_party_vpns() {
+        let disconnected_nord = vec![
+            json!({ "Name": "NordLynx", "InterfaceDescription": "NordLynx Tunnel", "Status": "Disconnected", "ifIndex": 14 }),
+            json!({ "Name": "Ethernet", "InterfaceDescription": "Realtek PCIe GbE", "Status": "Up", "ifIndex": 7 }),
+        ];
+        let r_clear = classify_vpn_adapters(&disconnected_nord, &[7]);
+        assert_eq!(r_clear["status"], "clear");
+        assert!(r_clear["conflicts"].as_array().unwrap().is_empty());
+        assert!(r_clear["vpnName"].is_null());
+
+        let active_nord = vec![
+            json!({ "Name": "NordLynx", "InterfaceDescription": "NordLynx Tunnel", "Status": "Up", "ifIndex": 14 }),
+            json!({ "Name": "Ethernet", "InterfaceDescription": "Realtek PCIe GbE", "Status": "Up", "ifIndex": 7 }),
+        ];
+        let r_conf = classify_vpn_adapters(&active_nord, &[14, 7]);
+        assert_eq!(r_conf["status"], "conflict_confirmed");
+        assert_eq!(r_conf["vpnName"], "NordVPN");
+        assert_eq!(r_conf["conflicts"].as_array().unwrap().len(), 1);
+
+        let suspected_proton = vec![
+            json!({ "Name": "ProtonVPN", "InterfaceDescription": "ProtonVPN Tunnel", "Status": "Up", "ifIndex": 22 }),
+        ];
+        let r_susp = classify_vpn_adapters(&suspected_proton, &[7]);
+        assert_eq!(r_susp["status"], "vpn_suspected");
+        assert_eq!(r_susp["vpnName"], "Proton VPN");
+        assert!(r_susp["conflicts"].as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn parses_vpngate_csv_grouped_by_country() {

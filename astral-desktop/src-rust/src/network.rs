@@ -1,6 +1,6 @@
 // Réseau natif : interfaces, vrais DNS actifs, passerelle, latence TCP, speedtest réel et diagnostic Wi-Fi.
 
-use crate::{profile, win_util};
+use crate::{desktop_notifier, profile, win_util};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::TcpStream;
@@ -259,6 +259,14 @@ pub fn set_dns(dns: &str) -> Value {
         Ok(_) => {
             invalidate_adapter_cache();
             let _ = win_util::cmd_hidden("ipconfig").arg("/flushdns").output();
+            let is_auto = !matches!(dns.to_lowercase().as_str(), "cloudflare" | "google" | "quad9" | "opendns");
+            let title = if is_auto { "DNS automatique rétabli" } else { "Serveur DNS appliqué" };
+            let msg = if is_auto {
+                "Les paramètres DNS de votre box/opérateur ont été restaurés.".to_string()
+            } else {
+                format!("Le résolveur {} est désormais actif.", dns.to_uppercase())
+            };
+            desktop_notifier::notify("network", "success", title, &msg, Some("network"));
             json!({ "success": true, "dns": dns })
         }
         Err(e) => json!({ "success": false, "error": format!("Droits administrateur requis pour modifier le DNS : {e}") }),
@@ -268,7 +276,10 @@ pub fn set_dns(dns: &str) -> Value {
 pub fn flush_dns_cache() -> Value {
     invalidate_adapter_cache();
     match win_util::cmd_hidden("ipconfig").arg("/flushdns").output() {
-        Ok(o) if o.status.success() => json!({ "success": true, "message": "Cache DNS purgé." }),
+        Ok(o) if o.status.success() => {
+            desktop_notifier::notify("network", "info", "Cache DNS purgé", "Le cache de résolution DNS Windows a été vidé.", Some("network"));
+            json!({ "success": true, "message": "Cache DNS purgé." })
+        }
         _ => json!({ "success": false, "error": "Échec de purge du cache DNS." }),
     }
 }
@@ -426,10 +437,18 @@ pub fn get_stack_status() -> Value {
 }
 
 pub fn optimize_network() -> Value {
-    let _ = flush_dns_cache();
+    invalidate_adapter_cache();
+    let _ = win_util::cmd_hidden("ipconfig").arg("/flushdns").output();
     let _ = win_util::cmd_hidden("netsh")
         .args(["int", "tcp", "set", "global", "autotuninglevel=normal"])
         .output();
+    desktop_notifier::notify(
+        "network",
+        "success",
+        "Pile TCP/IP optimisée",
+        "Cache DNS purgé et auto-tuning TCP standard appliqué.",
+        Some("network"),
+    );
     json!({ "success": true, "message": "Cache DNS purgé et réglages TCP standard optimisés." })
 }
 

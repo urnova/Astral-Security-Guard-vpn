@@ -20,45 +20,67 @@ interface PresentMon {
 }
 
 function getFpsColor(fps: number | null) {
-  if (fps === null || fps === undefined) return 'var(--muted)';
+  if (fps === null || fps === undefined) return 'rgba(255,255,255,0.45)';
   if (fps >= 60) return '#4ade80';
   if (fps >= 30) return '#facc15';
   return '#f87171';
 }
 
 function getUsageColor(v: number) {
-  return v > 85 ? '#f87171' : v > 65 ? '#facc15' : 'var(--a1)';
+  return v > 85 ? '#f87171' : v > 65 ? '#facc15' : '#e5e7eb';
 }
 
 function getPingColor(p: number) {
-  if (!p) return 'var(--muted)';
+  if (!p) return 'rgba(255,255,255,0.45)';
   return p < 35 ? '#4ade80' : p < 75 ? '#facc15' : '#f87171';
 }
 
+const SEP_STYLE: React.CSSProperties = {
+  width: 3,
+  height: 3,
+  borderRadius: '50%',
+  background: 'rgba(255,255,255,0.18)',
+  flexShrink: 0,
+};
+
+const LABEL_STYLE: React.CSSProperties = {
+  fontSize: 9,
+  fontWeight: 700,
+  letterSpacing: '0.04em',
+  color: 'rgba(255,255,255,0.45)',
+};
+
+const VALUE_STYLE: React.CSSProperties = {
+  fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace',
+  fontSize: 11.5,
+  fontWeight: 700,
+  fontVariantNumeric: 'tabular-nums',
+};
+
 export default function OverlayHUD() {
-  const [metrics, setMetrics]       = useState<Metrics>({ cpu: 0, gpu: null, ramPercent: 0 });
-  const [ping, setPing]             = useState<number>(0);
-  const [showFps, setShowFps]       = useState<boolean>(true);
-  const [showCpu, setShowCpu]       = useState<boolean>(true);
+  const [metrics, setMetrics] = useState<Metrics>({ cpu: 0, gpu: null, ramPercent: 0 });
+  const [ping, setPing] = useState<number>(0);
+  const [showFps, setShowFps] = useState<boolean>(true);
+  const [showCpu, setShowCpu] = useState<boolean>(true);
+  const [hovered, setHovered] = useState<boolean>(false);
   const [presentmon, setPresentmon] = useState<PresentMon>({
-    status: '—',
+    status: 'En attente',
     fps: null,
     onePercentLowFps: null,
     isCapturing: false,
   });
 
   useEffect(() => {
-    // Forcer la transparence absolue sous Windows pour éliminer tout flou ou ombre parasite
-    document.documentElement.style.background = 'transparent';
-    document.body.style.background = 'transparent';
-    document.body.style.backgroundColor = 'transparent';
+    document.documentElement.style.background = '#0b0e13';
+    document.body.style.background = '#0b0e13';
     document.body.style.margin = '0';
     document.body.style.padding = '0';
     document.body.style.overflow = 'hidden';
     const root = document.getElementById('root');
     if (root) {
-      root.style.background = 'transparent';
-      root.style.backgroundColor = 'transparent';
+      root.style.background = '#0b0e13';
+      root.style.margin = '0';
+      root.style.padding = '0';
     }
   }, []);
 
@@ -69,7 +91,9 @@ export default function OverlayHUD() {
       api.getMetrics?.().then((res: any) => {
         if (res?.data) {
           const cpu = Math.round(res.data.cpuPercent || 0);
-          const ram = res.data.ramTotal > 0 ? Math.round((res.data.ramUsed / res.data.ramTotal) * 100) : 0;
+          const ram = typeof res.data.ramPercent === 'number'
+            ? Math.round(res.data.ramPercent)
+            : (res.data.ramTotal > 0 ? Math.round((res.data.ramUsed / res.data.ramTotal) * 100) : 0);
           const gpu = typeof res.data.gpuUtilization === 'number' ? Math.round(res.data.gpuUtilization) : null;
           setMetrics({ cpu, gpu, ramPercent: ram });
         }
@@ -93,23 +117,23 @@ export default function OverlayHUD() {
     fetchPing();
     fetchHudMetrics();
     const interval = setInterval(fetchMetrics, 2000);
-    const hudInterval = setInterval(fetchHudMetrics, 1000);
+    const hudInterval = setInterval(fetchHudMetrics, 850);
     const pingInterval = setInterval(fetchPing, 15000);
 
     api.getPresentMonStatus?.().then((res: any) => {
-      const avail = res?.data ?? res;
-      if (avail && typeof avail.isAvailable === 'boolean') {
-        setPresentmon((prev: any) => ({
+      const st = res?.data ?? res;
+      if (st && typeof st.status === 'string') {
+        setPresentmon((prev) => ({
           ...prev,
-          status: prev.isCapturing ? prev.status : (avail.isAvailable ? 'Capture en cours' : 'Indisponible'),
-          statusMessage: prev.statusMessage || (avail.isAvailable ? 'En attente de trames 3D...' : 'PresentMon non installé'),
+          status: prev.fps !== null ? prev.status : st.status,
+          statusMessage: prev.fps !== null ? prev.statusMessage : (st.statusMessage || prev.statusMessage),
         }));
       }
     }).catch(() => {});
 
     const c1 = api.on?.('overlay:metrics', (d: any) => {
       if (d) {
-        setMetrics(prev => ({
+        setMetrics((prev) => ({
           cpu: typeof d.cpu === 'number' ? Math.round(d.cpu) : prev.cpu,
           gpu: typeof d.gpu === 'number' ? Math.round(d.gpu) : prev.gpu,
           ramPercent: typeof d.ramPercent === 'number' ? Math.round(d.ramPercent) : prev.ramPercent,
@@ -165,177 +189,128 @@ export default function OverlayHUD() {
     api?.dragOverlay?.();
   };
 
+  const hasFps = presentmon.fps !== null && presentmon.fps !== undefined;
+  const isDenied = presentmon.status === 'Capture refusée';
+  const dotColor = hasFps ? '#4ade80' : isDenied ? '#f59e0b' : 'rgba(255,255,255,0.30)';
+
   return (
     <div
+      onMouseDown={handleDragStart}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       style={{
+        position: 'relative',
         width: '100vw',
         height: '100vh',
         margin: 0,
-        padding: '2px 4px',
+        padding: '0 10px 0 11px',
         boxSizing: 'border-box',
-        background: 'transparent',
+        background: '#0b0e13',
+        border: '1px solid rgba(255,255,255,0.09)',
+        borderLeft: '2px solid var(--a1, #8eaee8)',
         display: 'flex',
         alignItems: 'center',
-        justifyContent: 'center',
+        justifyContent: 'space-between',
+        gap: 6,
         userSelect: 'none',
         overflow: 'hidden',
-        fontFamily: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        cursor: 'grab',
+        fontFamily: 'Inter, "Segoe UI", system-ui, -apple-system, sans-serif',
       }}
     >
-      <div
-        onMouseDown={handleDragStart}
+      {/* Status dot honnête */}
+      <span
+        title={isDenied ? 'Lancez Vanguard Core en administrateur pour activer les FPS' : (hasFps ? `${presentmon.gameProcessName || 'Jeu actif'} · 1% Low: ${presentmon.onePercentLowFps ?? '—'}` : (presentmon.statusMessage || 'En attente de trames 3D…'))}
         style={{
-          width: '100%',
-          height: 36,
-          background: 'var(--surface)',
-          border: '1px solid var(--line)',
-          borderRadius: 10,
-          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
+          width: 5,
+          height: 5,
+          borderRadius: '50%',
+          background: dotColor,
+          boxShadow: hasFps ? '0 0 6px rgba(74,222,128,0.6)' : 'none',
+          flexShrink: 0,
+        }}
+      />
+
+      {/* FPS */}
+      {showFps && (
+        <>
+          <div
+            style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}
+            title={
+              hasFps
+                ? `${presentmon.gameProcessName || 'Jeu'} · 1% Low: ${presentmon.onePercentLowFps ?? '—'} · Frametime: ${presentmon.frametimeMs ?? '—'} ms`
+                : (presentmon.statusMessage || 'En attente de trames 3D…')
+            }
+          >
+            <span style={LABEL_STYLE}>FPS</span>
+            <span style={{ ...VALUE_STYLE, color: isDenied ? '#f59e0b' : getFpsColor(presentmon.fps) }}>
+              {hasFps ? presentmon.fps : isDenied ? 'Admin' : '—'}
+            </span>
+          </div>
+          <span style={SEP_STYLE} />
+        </>
+      )}
+
+      {/* CPU / GPU / RAM */}
+      {showCpu && (
+        <>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+            <span style={LABEL_STYLE}>CPU</span>
+            <span style={{ ...VALUE_STYLE, color: getUsageColor(metrics.cpu) }}>
+              {metrics.cpu > 0 ? `${metrics.cpu}%` : '—'}
+            </span>
+          </div>
+          <span style={SEP_STYLE} />
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+            <span style={LABEL_STYLE}>GPU</span>
+            <span style={{ ...VALUE_STYLE, color: metrics.gpu !== null && metrics.gpu !== undefined ? getUsageColor(metrics.gpu) : 'rgba(255,255,255,0.45)' }}>
+              {metrics.gpu !== null && metrics.gpu !== undefined ? `${metrics.gpu}%` : '—'}
+            </span>
+          </div>
+          <span style={SEP_STYLE} />
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+            <span style={LABEL_STYLE}>RAM</span>
+            <span style={{ ...VALUE_STYLE, color: 'var(--a1, #8eaee8)' }}>
+              {metrics.ramPercent > 0 ? `${metrics.ramPercent}%` : '—'}
+            </span>
+          </div>
+          <span style={SEP_STYLE} />
+        </>
+      )}
+
+      {/* PING */}
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}>
+        <span style={LABEL_STYLE}>MS</span>
+        <span style={{ ...VALUE_STYLE, color: getPingColor(ping) }}>
+          {ping > 0 ? ping : '—'}
+        </span>
+      </div>
+
+      {/* Close button invisible hors survol */}
+      <button
+        type="button"
+        onClick={handleClose}
+        title="Masquer l'overlay (Ctrl+Maj+O)"
+        style={{
+          background: 'transparent',
+          border: 'none',
+          color: 'rgba(255,255,255,0.75)',
+          cursor: 'pointer',
           display: 'flex',
           alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 10px',
-          color: 'var(--text)',
-          cursor: 'grab',
+          justifyContent: 'center',
+          padding: 1,
+          marginLeft: 2,
+          opacity: hovered ? 0.85 : 0,
+          pointerEvents: hovered ? 'auto' : 'none',
+          transition: 'opacity 0.14s ease, color 0.14s ease',
+          flexShrink: 0,
         }}
+        onMouseEnter={(e) => (e.currentTarget.style.color = '#f87171')}
+        onMouseLeave={(e) => (e.currentTarget.style.color = 'rgba(255,255,255,0.75)')}
       >
-        {/* Status dot */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-          <span
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: '50%',
-              background: presentmon.isCapturing ? '#4ade80' : 'var(--a1)',
-            }}
-          />
-        </div>
-
-        {/* FPS */}
-        {showFps && (
-          <>
-            <div
-              style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}
-              title={
-                presentmon.fps !== null && presentmon.fps !== undefined
-                  ? `${presentmon.gameProcessName || 'Jeu'} · 1% Low: ${presentmon.onePercentLowFps ?? '—'} · Frametime: ${presentmon.frametimeMs ?? '—'} ms`
-                  : (presentmon.statusMessage || 'En attente de trames 3D...')
-              }
-            >
-              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>FPS</span>
-              <span
-                style={{
-                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                  fontSize: 13,
-                  fontWeight: 800,
-                  color: presentmon.status === 'Capture refusée' ? '#f87171' : getFpsColor(presentmon.fps),
-                }}
-              >
-                {presentmon.fps !== null && presentmon.fps !== undefined
-                  ? presentmon.fps
-                  : presentmon.status === 'Capture refusée'
-                    ? 'Admin'
-                    : '—'}
-              </span>
-            </div>
-            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
-          </>
-        )}
-
-        {/* CPU & RAM */}
-        {showCpu && (
-          <>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>CPU</span>
-              <span
-                style={{
-                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: getUsageColor(metrics.cpu),
-                }}
-              >
-                {metrics.cpu > 0 ? `${metrics.cpu}%` : '—'}
-              </span>
-            </div>
-
-            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
-
-            {/* GPU */}
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>GPU</span>
-              <span
-                style={{
-                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: metrics.gpu !== null && metrics.gpu !== undefined ? getUsageColor(metrics.gpu) : '#94a3b8',
-                }}
-              >
-                {metrics.gpu !== null && metrics.gpu !== undefined ? `${metrics.gpu}%` : '—'}
-              </span>
-            </div>
-
-            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
-
-            {/* RAM */}
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-              <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>RAM</span>
-              <span
-                style={{
-                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-                  fontSize: 12.5,
-                  fontWeight: 700,
-                  color: 'var(--a1)',
-                }}
-              >
-                {metrics.ramPercent > 0 ? `${metrics.ramPercent}%` : '—'}
-              </span>
-            </div>
-
-            <div style={{ width: 1, height: 14, background: 'rgba(255, 255, 255, 0.1)' }} />
-          </>
-        )}
-
-        {/* PING */}
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-          <span style={{ fontSize: 9.5, fontWeight: 700, color: '#94a3b8' }}>PING</span>
-          <span
-            style={{
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
-              fontSize: 12.5,
-              fontWeight: 700,
-              color: getPingColor(ping),
-            }}
-          >
-            {ping > 0 ? `${ping}ms` : '—'}
-          </span>
-        </div>
-
-        {/* Close Button */}
-        <div style={{ marginLeft: 4 }}>
-          <button
-            onClick={handleClose}
-            title="Masquer l'overlay (Ctrl+Shift+O)"
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: 'var(--muted)',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: 2,
-              borderRadius: 4,
-              transition: 'color .15s ease',
-            }}
-            onMouseEnter={e => (e.currentTarget.style.color = '#ef4444')}
-            onMouseLeave={e => (e.currentTarget.style.color = 'var(--muted)')}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      </div>
+        <X size={11} />
+      </button>
     </div>
   );
 }

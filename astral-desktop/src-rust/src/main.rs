@@ -224,6 +224,10 @@ fn main() {
         desktop_notifier::init_history_emitter(move |arr| {
             em_hist("notifications:updated", arr);
         });
+        let p_ov_g = proxy.clone();
+        gaming::init_overlay_trigger(move |show| {
+            let _ = p_ov_g.send_event(AppEvent::OverlaySetVisible(show));
+        });
     }
 
     // Préchauffe matériel & surveillance GPU temps réel
@@ -376,12 +380,15 @@ fn main() {
                 if gaming::is_game_active() {
                     let gset = gaming::get_settings();
                     if gset["autoFreeRam"].as_bool().unwrap_or(false) {
-                        let interval = gset["autoRamIntervalSec"].as_u64().unwrap_or(300).max(30) as i64;
+                        let interval = gset["autoRamIntervalSec"].as_u64().unwrap_or(120).max(30) as i64;
                         let now_ts = chrono::Utc::now().timestamp();
                         if now_ts - last_ram_clean_at >= interval {
-                            last_ram_clean_at = now_ts;
-                            let trim_ev = gaming::run_auto_ram_trim();
-                            em("gaming-event", trim_ev);
+                            let ram_pct = telemetry::get_metrics()["data"]["ramPercent"].as_f64().unwrap_or(0.0);
+                            if ram_pct >= 65.0 {
+                                last_ram_clean_at = now_ts;
+                                let trim_ev = gaming::run_auto_ram_trim();
+                                em("gaming-event", trim_ev);
+                            }
                         }
                     }
                 }
@@ -574,6 +581,7 @@ fn main() {
                             win_n.scale_factor(),
                         );
                     }
+                    desktop_notifier::play_sound_for(&next);
                     notif_active = true;
                     let p_timer = proxy.clone();
                     let dur = next.duration_ms;
@@ -592,6 +600,7 @@ fn main() {
                         return;
                     }
                     if let Some((ref win_n, ref wv_n)) = notif_win {
+                        desktop_notifier::stop_sound();
                         let _ = wv_n.evaluate_script("window.__stopAudio && window.__stopAudio();");
                         if opened {
                             let _ = proxy.send_event(AppEvent::ShowMain);
@@ -640,8 +649,8 @@ fn main() {
                             .with_decorations(false)
                             .with_always_on_top(true)
                             .with_resizable(false)
-                            .with_position(LogicalPosition::new(32.0, 32.0))
-                            .with_inner_size(LogicalSize::new(410.0, 40.0));
+                            .with_position(LogicalPosition::new(24.0, 24.0))
+                            .with_inner_size(LogicalSize::new(316.0, 28.0));
                         #[cfg(target_os = "windows")]
                         let owb = owb.with_skip_taskbar(true);
                         if let Ok(ow) = owb.build(elwt) {
@@ -651,7 +660,7 @@ fn main() {
                                     let p = req.uri().path().to_string();
                                     serve_embedded(&p)
                                 })
-                                .with_background_color((27, 30, 35, 255))
+                                .with_background_color((11, 14, 19, 255))
                                 .with_url("http://vanguard.localhost/index.html#overlay")
                                 .with_ipc_handler(move |req| {
                                     let _ = ov_ipc_proxy.send_event(AppEvent::OverlayIpc(req.body().to_string()));

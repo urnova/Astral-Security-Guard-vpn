@@ -360,6 +360,13 @@ pub fn apply_remediation_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -
         "Remédiation partielle : exécutez en administrateur pour activer tous les correctifs."
     };
     emit("security:scan-event", json!({ "type": "remediation-complete", "message": msg }));
+    desktop_notifier::notify(
+        "security",
+        if scan.is_ok() { "success" } else { "warning" },
+        if scan.is_ok() { "Remédiation terminée" } else { "Remédiation partielle" },
+        msg,
+        Some("security"),
+    );
     json!({
         "success": scan.is_ok(),
         "signaturesUpdated": sig["success"].as_bool().unwrap_or(false),

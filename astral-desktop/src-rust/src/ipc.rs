@@ -573,6 +573,13 @@ pub fn dispatch(
             g.deferred = true;
             g.countdown = None;
             drop(g);
+            desktop_notifier::notify(
+                "updater",
+                "info",
+                "Mise à jour reportée",
+                "Vous pourrez relancer l'installation à tout moment depuis Paramètres → Mises à jour.",
+                Some("settings"),
+            );
             emit("updater:state-changed", current_updater_json());
             json!({ "success": true, "deferred": true })
         }
@@ -782,12 +789,26 @@ pub fn dispatch(
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let name = p.get("rawName").or_else(|| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
             let en = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-            maintenance::set_startup_app(name, en)
+            let loc = p.get("location").and_then(|v| v.as_str()).unwrap_or("HKCU");
+            maintenance::set_startup_app_at_location(name, en, loc)
         }
         "perf:disable-startup" => maintenance::set_startup_app(arg_str(args, 0), false),
         "perf:get-maintenance-schedule" => maintenance::get_maintenance_schedule(),
         "perf:save-maintenance-schedule" => maintenance::save_maintenance_schedule(arg(args, 0).cloned().unwrap_or_else(|| json!({}))),
-        "perf:empty-working-set" | "perf:clean-ram" => telemetry::empty_working_sets(),
+        "perf:empty-working-set" | "perf:clean-ram" => {
+            let res = telemetry::empty_working_sets();
+            if res["success"].as_bool().unwrap_or(false) {
+                let freed = res["freedFormatted"].as_str().unwrap_or("0 Mo");
+                desktop_notifier::notify(
+                    "maintenance",
+                    "success",
+                    "Mémoire vive optimisée",
+                    &format!("{freed} libérés ({} processus allégés).", res["trimmedCount"].as_u64().unwrap_or(0)),
+                    Some("gaming"),
+                );
+            }
+            res
+        }
         "perf:kill-process" => telemetry::kill_process(arg(args, 0).and_then(|v| v.as_u64()).unwrap_or(0) as u32),
         "perf:get-power-plans" => telemetry::get_power_plans(),
         "perf:set-power-plan" => telemetry::set_power_plan(arg_str(args, 0)),
@@ -936,13 +957,15 @@ pub fn dispatch(
         "gaming:toggle" => {
             let res = gaming::toggle_gaming(arg(args, 0).and_then(|v| v.as_bool()));
             let act = res["active"].as_bool().unwrap_or(false);
-            emit("gaming-event", json!({ "type": "mode-changed", "state": if act { "active" } else { "finished" }, "active": act, "game": Value::Null }));
+            let game = res.get("currentGame").cloned().unwrap_or(Value::Null);
+            emit("gaming-event", json!({ "type": "mode-changed", "state": if act { "active" } else { "finished" }, "active": act, "game": game }));
             res
         }
         "gaming:set-mode" => {
             let en = arg(args, 0).and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
             let res = gaming::toggle_gaming(Some(en));
-            emit("gaming-event", json!({ "type": "mode-changed", "state": if en { "active" } else { "finished" }, "active": en, "game": Value::Null }));
+            let game = res.get("currentGame").cloned().unwrap_or(Value::Null);
+            emit("gaming-event", json!({ "type": "mode-changed", "state": if en { "active" } else { "finished" }, "active": en, "game": game }));
             res
         }
         "gaming:get-settings" => gaming::get_settings(),
@@ -1000,9 +1023,9 @@ pub fn dispatch(
                 "enabled": true,
                 "notificationsEnabled": true,
                 "dndEnabled": false,
-                "sound": false,
-                "soundEnabled": false,
-                "soundVolume": 50
+                "sound": true,
+                "soundEnabled": true,
+                "soundVolume": 70
             }))
         }
         "notifications:save-prefs" => {

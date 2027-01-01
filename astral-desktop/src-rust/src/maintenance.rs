@@ -222,6 +222,22 @@ pub fn run_disk_cleanup_with_emit(params: Option<&Value>, emit: &(dyn Fn(&str, V
             &format!("{freed_display} libérés ({removed_files} fichiers supprimés)."),
             Some("performance"),
         );
+    } else if empty_recycle {
+        desktop_notifier::notify(
+            "maintenance",
+            "success",
+            "Nettoyage disque terminé",
+            "Corbeille Windows vidée et dossiers temporaires vérifiés.",
+            Some("performance"),
+        );
+    } else {
+        desktop_notifier::notify(
+            "maintenance",
+            "info",
+            "Nettoyage disque terminé",
+            "Système déjà propre : aucun fichier temporaire à supprimer.",
+            Some("performance"),
+        );
     }
     json!({
         "success": true,
@@ -305,6 +321,19 @@ pub fn clean_disk_junk_with_emit(drive_letter: &str, empty_recycle: bool, emit: 
     }
     let mb = (freed as f64 / 1_048_576.0 * 10.0).round() / 10.0;
     let display = format_bytes_fr(freed);
+    desktop_notifier::notify(
+        "maintenance",
+        "success",
+        &format!("Nettoyage du lecteur {letter}: terminé"),
+        &if freed > 0 {
+            format!("{display} libérés ({removed} fichiers supprimés).")
+        } else if empty_recycle {
+            format!("Corbeille du lecteur {letter}: vidée.")
+        } else {
+            format!("Lecteur {letter}: déjà propre.")
+        },
+        Some("performance"),
+    );
     json!({
         "success": true,
         "partial": false,
@@ -503,15 +532,31 @@ pub fn get_startup_items() -> Value {
 }
 
 pub fn set_startup_app(name: &str, enabled: bool) -> Value {
+    set_startup_app_at_location(name, enabled, "HKCU")
+}
+
+pub fn set_startup_app_at_location(name: &str, enabled: bool, location: &str) -> Value {
     use winreg::RegKey;
     use winreg::RegValue;
-    use winreg::enums::{HKEY_CURRENT_USER, RegType};
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RegType};
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok((key, _)) = hkcu.create_subkey(
+    let use_hklm = location.to_uppercase().contains("HKLM");
+    let root = if use_hklm {
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+    } else {
+        RegKey::predef(HKEY_CURRENT_USER)
+    };
+    let Ok((key, _)) = root.create_subkey(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
     ) else {
-        return json!({ "success": false, "error": "Accès registre StartupApproved refusé." });
+        return json!({
+            "success": false,
+            "error": if use_hklm {
+                "Droits administrateur requis pour modifier une entrée système (HKLM)."
+            } else {
+                "Accès registre StartupApproved refusé."
+            }
+        });
     };
     let flag: u8 = if enabled { 0x02 } else { 0x03 };
     let mut bytes = vec![0u8; 12];

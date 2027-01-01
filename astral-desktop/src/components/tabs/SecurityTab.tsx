@@ -88,6 +88,7 @@ export default function SecurityTab() {
 
   const timerRef = useRef<any>(null);
   const startRef = useRef(0);
+  const scanFinishedRef = useRef(false);
   const terminalRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -286,6 +287,7 @@ export default function SecurityTab() {
     setScanPhase('Initialisation du moteur multi-moteurs Astral…');
     setAiReportText('');
     startRef.current = Date.now();
+    scanFinishedRef.current = false;
     setLogs([{ text: `Démarrage de l'analyse multi-moteurs (${scanMode.toLowerCase()})…`, type: 'ok' }]);
 
     timerRef.current = setInterval(() => {
@@ -298,7 +300,12 @@ export default function SecurityTab() {
         addLog({ text: 'Attention : aucun dossier spécifié, analyse du répertoire utilisateur.', type: 'warn' });
       }
       const res = await api.startScan?.({ mode: modeKey, customPath: customPath || undefined });
-      if (res) {
+      if (res?.success === false) {
+        clearInterval(timerRef.current);
+        setScanning(false);
+        setScanPhase('Analyse interrompue');
+        addLog({ text: `Erreur d'analyse : ${res.error || 'Analyse impossible.'}`, type: 'bad' });
+      } else if (res) {
         finishScan(res.threats || 0, res.threatList || [], res.aiReport || '');
       }
     } catch (err: any) {
@@ -318,6 +325,8 @@ export default function SecurityTab() {
   };
 
   const finishScan = (threatCount: number, list: any[], aiReport: string) => {
+    if (scanFinishedRef.current) return;
+    scanFinishedRef.current = true;
     clearInterval(timerRef.current);
     setScanning(false);
     setDriveIndex(99);

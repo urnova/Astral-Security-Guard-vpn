@@ -145,6 +145,17 @@ pub fn verify(employee_id: &str, code: &str) -> Value {
     if let Ok(s) = serde_json::to_string_pretty(&sess) {
         let _ = fs::write(session_path(), s);
     }
+    crate::profile::save_profile_patch(&json!({
+        "previewChannel": true,
+        "updateChannel": "beta"
+    }));
+    crate::desktop_notifier::notify(
+        "updater",
+        "success",
+        "Canal Bêta déverrouillé",
+        &format!("Session Employé Astral validée pour {} ({}).", sess.display_name, sess.employee_id),
+        Some("settings"),
+    );
 
     json!({
         "success": true,

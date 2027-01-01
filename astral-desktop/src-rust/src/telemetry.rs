@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use sysinfo::{Disks, System};
 
 static SYS: OnceLock<Mutex<System>> = OnceLock::new();
+static LAST_CPU_SAMPLE: OnceLock<Mutex<(std::time::Instant, u32)>> = OnceLock::new();
 static HW_CACHE: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 static DISKS_CACHE: OnceLock<Mutex<Option<(i64, f64, f64, f64, Vec<Value>)>>> = OnceLock::new();
 static GPU_UTIL: AtomicI32 = AtomicI32::new(-1);
@@ -49,7 +50,14 @@ fn sys_mutex() -> &'static Mutex<System> {
     SYS.get_or_init(|| {
         let mut s = System::new_all();
         s.refresh_cpu_usage();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        s.refresh_cpu_usage();
         s.refresh_memory();
+        let initial_cpu = s.global_cpu_usage().clamp(0.0, 100.0).round() as u32;
+        let cell = LAST_CPU_SAMPLE.get_or_init(|| Mutex::new((std::time::Instant::now(), initial_cpu)));
+        if let Ok(mut g) = cell.lock() {
+            *g = (std::time::Instant::now(), initial_cpu);
+        }
         Mutex::new(s)
     })
 }
@@ -59,10 +67,20 @@ pub fn get_metrics() -> Value {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
-    sys.refresh_cpu_usage();
+    let cpu_cell = LAST_CPU_SAMPLE.get_or_init(|| Mutex::new((std::time::Instant::now(), 0)));
+    let cpu_percent = {
+        let mut last = cpu_cell.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0.elapsed() >= std::time::Duration::from_millis(400) {
+            sys.refresh_cpu_usage();
+            let val = sys.global_cpu_usage().clamp(0.0, 100.0).round() as u32;
+            *last = (std::time::Instant::now(), val);
+            val
+        } else {
+            last.1
+        }
+    };
     sys.refresh_memory();
 
-    let cpu_percent = sys.global_cpu_usage().clamp(0.0, 100.0).round() as u32;
     let ram_total = sys.total_memory();
     let ram_used = sys.used_memory();
     let ram_percent = if ram_total > 0 {
@@ -226,8 +244,13 @@ pub fn kill_process(pid: u32) -> Value {
     json!({ "success": false, "error": format!("Impossible d'arrêter le processus {pid}.") })
 }
 
-/// Libère la mémoire inactive (EmptyWorkingSet) en excluant les processus système critiques.
+/// Libère la mémoire inactive (EmptyWorkingSet) en excluant les processus système critiques
+/// et, optionnellement, le PID du jeu actif afin d'éviter tout stutter.
 pub fn empty_working_sets() -> Value {
+    empty_working_sets_excluding(None)
+}
+
+pub fn empty_working_sets_excluding(skip_pid: Option<u32>) -> Value {
     let before = get_metrics();
     let before_mb = before["data"]["ramUsedBytes"].as_u64().unwrap_or(0) / 1_048_576;
 
@@ -268,7 +291,7 @@ pub fn empty_working_sets() -> Value {
             OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
         };
         for (pid, name) in pids {
-            if pid <= 4 || excluded.iter().any(|e| name.contains(e)) {
+            if pid <= 4 || skip_pid == Some(pid) || excluded.iter().any(|e| name.contains(e)) {
                 continue;
             }
             if let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid) {
@@ -611,7 +634,14 @@ pub fn download_gpu_driver<F: Fn(Value)>(download_url: &str, version: &str, emit
                     let pct = ((dl as f64 / total as f64) * 100.0).min(100.0) as u8;
                     if pct >= last + 2 || pct == 100 {
                         last = pct;
-                        emit_progress(json!({ "percent": pct, "version": version }));
+                        let transferred_mb = (dl as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+                        let total_mb = (total as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+                        emit_progress(json!({
+                            "percent": pct,
+                            "version": version,
+                            "transferredMB": transferred_mb,
+                            "totalMB": total_mb
+                        }));
                     }
                 }
             }

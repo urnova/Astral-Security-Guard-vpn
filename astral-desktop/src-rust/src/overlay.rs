@@ -35,28 +35,30 @@ pub fn status_json() -> Value {
 
 pub fn apply_overlay_exstyle(hwnd_raw: *mut std::ffi::c_void, click_through: bool) {
     unsafe {
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{COLORREF, HWND};
         use windows::Win32::Graphics::Dwm::{
             DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
             DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
-            ShowWindow, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, LWA_ALPHA, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow,
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT,
         };
         let hwnd = HWND(hwnd_raw);
         let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        // CRITICAL: NE PAS poser WS_EX_LAYERED ni WS_EX_APPWINDOW (alpha=0 invisible / icône séparée barre des tâches).
-        ex &= !(WS_EX_LAYERED.0 | WS_EX_APPWINDOW.0);
-        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
+        // HUD translucide (83%) discret en jeu : TOUJOURS appeler SetLayeredWindowAttributes immédiatement !
+        ex &= !WS_EX_APPWINDOW.0;
+        ex |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0 | WS_EX_LAYERED.0;
         if click_through {
             ex |= WS_EX_TRANSPARENT.0;
         } else {
             ex &= !WS_EX_TRANSPARENT.0;
         }
         SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 212, LWA_ALPHA);
         let dark: i32 = 1;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -108,13 +110,15 @@ mod tests {
     }
 
     #[test]
-    fn overlay_style_has_no_layered_and_is_visible_topmost() {
+    fn overlay_style_has_layered_alpha_and_is_visible_topmost() {
         unsafe {
+            use windows::Win32::Foundation::COLORREF;
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongW, IsWindowVisible,
-                RegisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetLayeredWindowAttributes,
+                GetWindowLongW, IsWindowVisible, LWA_ALPHA, RegisterClassW, WNDCLASSW,
+                WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             };
             use windows_core::w;
 
@@ -134,8 +138,8 @@ mod tests {
                 WS_POPUP,
                 32,
                 32,
-                410,
-                42,
+                316,
+                28,
                 None,
                 None,
                 Some(hinst.into()),
@@ -145,11 +149,17 @@ mod tests {
 
             apply_overlay_exstyle(hwnd.0, false);
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            assert_eq!(ex & WS_EX_LAYERED.0, 0, "WS_EX_LAYERED must NOT be set without SetLayeredWindowAttributes");
             assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "WS_EX_APPWINDOW must NOT be set");
+            assert_ne!(ex & WS_EX_LAYERED.0, 0, "WS_EX_LAYERED must be set with explicit LWA_ALPHA=212");
             assert_ne!(ex & WS_EX_TOPMOST.0, 0);
             assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
             assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
+            let mut key = COLORREF(0);
+            let mut alpha = 0u8;
+            let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            assert!(GetLayeredWindowAttributes(hwnd, Some(&mut key), Some(&mut alpha), Some(&mut flags)).is_ok());
+            assert_eq!(alpha, 212);
+            assert_eq!(flags, LWA_ALPHA);
             assert!(IsWindowVisible(hwnd).as_bool(), "Overlay window must be visible");
 
             let _ = DestroyWindow(hwnd);

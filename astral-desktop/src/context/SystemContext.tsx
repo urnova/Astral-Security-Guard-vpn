@@ -151,7 +151,9 @@ export function SystemProvider({ children }: { children: React.ReactNode }) {
           cpuFreq: d.cpuFreq || prev.cpuFreq,
           ramUsed: d.ramUsed ? Number(d.ramUsed.toFixed(1)) : prev.ramUsed,
           ramTotal: d.ramTotal ? Number(d.ramTotal.toFixed(1)) : prev.ramTotal,
-          ramPercent: (d.ramTotal && d.ramTotal > 0) ? Math.round((d.ramUsed / d.ramTotal) * 100) : prev.ramPercent,
+          ramPercent: typeof d.ramPercent === 'number'
+            ? Math.round(d.ramPercent)
+            : (d.ramTotal && d.ramTotal > 0 ? Math.round((d.ramUsed / d.ramTotal) * 100) : prev.ramPercent),
           gpuName: d.gpuName || prev.gpuName,
           diskUsedGB: d.diskUsedGB ? Math.round(d.diskUsedGB) : prev.diskUsedGB,
           diskFreeGB: d.diskFreeGB ? Math.round(d.diskFreeGB) : prev.diskFreeGB,
@@ -167,9 +169,33 @@ export function SystemProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     refreshTelemetry();
     refreshSecurity();
-    const metricsInterval = setInterval(() => {
-      if (document.visibilityState === 'visible') refreshTelemetry();
-    }, 2000);
+    let lastEventAt = 0;
+    // Écoute directe de perf:metrics-update (émis toutes les 2 s par Rust) pour éviter le double polling CPU
+    const cleanupMetrics = api?.on?.('perf:metrics-update', (d: any) => {
+      if (!d) return;
+      lastEventAt = Date.now();
+      setMetrics((prev) => ({
+        ...prev,
+        cpuModel: d.cpuModel || prev.cpuModel,
+        cpuCores: d.cpuCores || prev.cpuCores,
+        cpuPercent: typeof d.cpuPercent === 'number' ? Math.round(d.cpuPercent) : prev.cpuPercent,
+        cpuFreq: d.cpuFreq || prev.cpuFreq,
+        ramUsed: typeof d.ramUsed === 'number' ? Number(d.ramUsed.toFixed(1)) : prev.ramUsed,
+        ramTotal: typeof d.ramTotal === 'number' ? Number(d.ramTotal.toFixed(1)) : prev.ramTotal,
+        ramPercent: typeof d.ramPercent === 'number'
+          ? Math.round(d.ramPercent)
+          : (d.ramTotal && d.ramTotal > 0 ? Math.round((d.ramUsed / d.ramTotal) * 100) : prev.ramPercent),
+        gpuName: d.gpuName || prev.gpuName,
+        diskUsedGB: typeof d.diskUsedGB === 'number' ? Math.round(d.diskUsedGB) : prev.diskUsedGB,
+        diskFreeGB: typeof d.diskFreeGB === 'number' ? Math.round(d.diskFreeGB) : prev.diskFreeGB,
+        uptimeHours: typeof d.uptimeHours === 'number' ? Number(d.uptimeHours.toFixed(1)) : prev.uptimeHours,
+      }));
+    });
+    const metricsFallback = setInterval(() => {
+      if (document.visibilityState === 'visible' && Date.now() - lastEventAt > 6000) {
+        refreshTelemetry();
+      }
+    }, 10000);
     const securityInterval = setInterval(() => {
       if (document.visibilityState === 'visible') refreshSecurity();
     }, 20000);
@@ -227,9 +253,10 @@ export function SystemProvider({ children }: { children: React.ReactNode }) {
     });
 
     return () => {
-      clearInterval(metricsInterval);
+      clearInterval(metricsFallback);
       clearInterval(securityInterval);
       document.removeEventListener('visibilitychange', onVisChange);
+      if (typeof cleanupMetrics === 'function') cleanupMetrics();
       if (typeof cleanupSec === 'function') cleanupSec();
       if (typeof cleanupVpnState === 'function') cleanupVpnState();
       if (typeof cleanupVpnQuick === 'function') cleanupVpnQuick();

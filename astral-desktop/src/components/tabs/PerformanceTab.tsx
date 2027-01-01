@@ -551,7 +551,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
       let anySuccess = false;
       let anyPartial = false;
 
-      const totalSteps = selectedDriveLetters.length + (selectedDriveLetters.includes(bootLetter) ? 1 : 0);
+      const totalSteps = selectedDriveLetters.length;
       let completedSteps = 0;
 
       if (selectedDriveLetters.includes(bootLetter)) {
@@ -574,7 +574,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
         }
       }
 
-      for (const letter of selectedDriveLetters) {
+      // Ne pas re-nettoyer C: une deuxième fois si runCleanup vient déjà de traiter le disque système
+      for (const letter of selectedDriveLetters.filter((l) => l !== bootLetter)) {
         setCleanMsg(`Nettoyage du lecteur ${letter}…`);
         const dRes = await api.cleanDiskJunk?.(letter, { emptyRecycleBin: includeRecycleBin });
         completedSteps += 1;

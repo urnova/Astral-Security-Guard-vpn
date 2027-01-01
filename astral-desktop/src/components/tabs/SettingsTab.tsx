@@ -521,7 +521,7 @@ export default function SettingsTab({
     // 1. Defender Antivirus
     try {
       const def = await api.getDefenderStatus?.();
-      const isActive = def?.data?.realTimeProtection ?? def?.antivirusEnabled ?? false;
+      const isActive = def?.data?.RealTimeProtectionEnabled ?? def?.data?.realTimeProtection ?? def?.antivirusEnabled ?? false;
       items.push({
         name: 'Protection Microsoft Defender',
         status: isActive ? 'Protection temps réel active' : 'Service arrêté ou non détecté',
