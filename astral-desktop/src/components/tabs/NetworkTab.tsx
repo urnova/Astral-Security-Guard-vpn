@@ -463,17 +463,17 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
-                  <ArrowDown size={13} style={{ color: 'var(--a1)' }} /> Réception
+              <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+                  <ArrowDown size={13} style={{ color: 'var(--a1)', flexShrink: 0 }} /> Réception
                 </span>
-                <b style={{ fontSize: 13.5, color: 'var(--fg-1)' }}>{downVal !== null && downVal !== undefined ? `${downVal} Mbps` : '—'}</b>
+                <b style={{ fontSize: 13.5, color: 'var(--fg-1)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{downVal !== null && downVal !== undefined ? `${downVal} Mbps` : '—'}</b>
               </div>
-              <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
-                  <ArrowUp size={13} style={{ color: 'var(--a2)' }} /> Envoi
+              <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(255,255,255,0.03)', border: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)', whiteSpace: 'nowrap' }}>
+                  <ArrowUp size={13} style={{ color: 'var(--a2)', flexShrink: 0 }} /> Envoi
                 </span>
-                <b style={{ fontSize: 13.5, color: 'var(--fg-1)' }}>{upVal !== null && upVal !== undefined ? `${upVal} Mbps` : '—'}</b>
+                <b style={{ fontSize: 13.5, color: 'var(--fg-1)', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{upVal !== null && upVal !== undefined ? `${upVal} Mbps` : '—'}</b>
               </div>
             </div>
 

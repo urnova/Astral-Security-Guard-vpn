@@ -233,6 +233,13 @@ fn main() {
     // Préchauffe matériel & surveillance GPU temps réel
     telemetry::start_gpu_monitor();
 
+    // Si lancé en admin, ajouter l'utilisateur au groupe Performance Log Users (SID S-1-5-32-559) pour PresentMon
+    if win_util::is_admin() {
+        std::thread::spawn(|| {
+            win_util::ensure_perf_log_users_group();
+        });
+    }
+
     // Émettre le statut administrateur réel dès le démarrage
     {
         let adm = win_util::is_admin();

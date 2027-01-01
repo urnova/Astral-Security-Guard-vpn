@@ -338,18 +338,8 @@ pub fn evaluate_and_enqueue(
         });
     }
 
-    let sound_enabled = prefs
-        .get("soundEnabled")
-        .or_else(|| prefs.get("sound"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
-        && !profile_dnd;
-    let vol_pct = prefs
-        .get("soundVolume")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(70.0)
-        .clamp(0.0, 100.0);
-    let volume = (vol_pct / 100.0) as f32;
+    let sound_enabled = resolve_sound_enabled(&prof) && !profile_dnd;
+    let volume = resolve_sound_volume(&prof);
     let duration_ms = if norm_sev == "critical" || norm_sev == "alert" {
         10_000
     } else {
@@ -378,6 +368,33 @@ pub fn evaluate_and_enqueue(
         "reason": Value::Null,
         "notification": stored
     })
+}
+
+/// Résout l'état audio en donnant priorité à `notificationPrefs.soundEnabled`, puis à la clé racine
+/// `soundEnabled` (compatibilité immédiate avec les anciens profils où `notificationPrefs.sound` valait `false`).
+pub fn resolve_sound_enabled(prof: &Value) -> bool {
+    let prefs = prof.get("notificationPrefs");
+    if let Some(b) = prefs.and_then(|p| p.get("soundEnabled")).and_then(|v| v.as_bool()) {
+        return b;
+    }
+    if let Some(b) = prof.get("soundEnabled").and_then(|v| v.as_bool()) {
+        return b;
+    }
+    if let Some(b) = prefs.and_then(|p| p.get("sound")).and_then(|v| v.as_bool()) {
+        return b;
+    }
+    true
+}
+
+pub fn resolve_sound_volume(prof: &Value) -> f32 {
+    let prefs = prof.get("notificationPrefs");
+    let pct = prefs
+        .and_then(|p| p.get("soundVolume"))
+        .or_else(|| prof.get("soundVolume"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(70.0)
+        .clamp(0.0, 100.0);
+    (pct / 100.0) as f32
 }
 
 /// Raccourci ergonomique pour les modules backend Rust.
@@ -757,11 +774,13 @@ pub fn synthesize_tone_wav(kind: &str, volume: f32) -> Vec<u8> {
 #[cfg(target_os = "windows")]
 mod native_audio {
     use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
     use std::sync::{Mutex, OnceLock};
 
     const SND_ASYNC: u32 = 0x0001;
     const SND_NODEFAULT: u32 = 0x0002;
     const SND_MEMORY: u32 = 0x0004;
+    const SND_FILENAME: u32 = 0x0002_0000;
 
     #[link(name = "winmm")]
     unsafe extern "system" {
@@ -773,18 +792,31 @@ mod native_audio {
         BUF.get_or_init(|| Mutex::new(Vec::new()))
     }
 
-    pub fn play_wav_async(bytes: Vec<u8>) {
+    pub fn play_wav_async(bytes: Vec<u8>) -> bool {
         if bytes.len() <= 44 {
-            return;
+            return false;
         }
         if let Ok(mut guard) = buf().lock() {
             unsafe {
                 let _ = PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
                 *guard = bytes;
                 let ptr = guard.as_ptr() as *const u16;
-                let _ = PlaySoundW(ptr, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                if PlaySoundW(ptr, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) != 0 {
+                    return true;
+                }
+                // Fallback fichier temporaire si SND_MEMORY échoue sur certains pilotes audio Windows
+                let tmp = std::env::temp_dir().join("vanguard-notif-tone.wav");
+                if std::fs::write(&tmp, &*guard).is_ok() {
+                    let wide: Vec<u16> = tmp
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    return PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != 0;
+                }
             }
         }
+        false
     }
 
     pub fn stop() {
@@ -1097,6 +1129,30 @@ mod tests {
             let has_signal = wav[44..].chunks_exact(2).any(|c| i16::from_le_bytes([c[0], c[1]]).abs() > 200);
             assert!(has_signal, "WAV silence detected for {kind}");
         }
+    }
+
+    #[test]
+    fn resolves_top_level_sound_enabled_over_stale_legacy_sound_false() {
+        let legacy_profile = json!({
+            "soundEnabled": true,
+            "notificationPrefs": { "sound": false }
+        });
+        assert!(resolve_sound_enabled(&legacy_profile));
+
+        let explicit_off = json!({
+            "soundEnabled": true,
+            "notificationPrefs": { "sound": false, "soundEnabled": false }
+        });
+        assert!(!resolve_sound_enabled(&explicit_off));
+
+        let explicit_on = json!({
+            "soundEnabled": false,
+            "notificationPrefs": { "sound": false, "soundEnabled": true }
+        });
+        assert!(resolve_sound_enabled(&explicit_on));
+
+        let legacy_vol = json!({ "soundVolume": 55 });
+        assert!((resolve_sound_volume(&legacy_vol) - 0.55).abs() < 0.001);
     }
 
     #[cfg(target_os = "windows")]

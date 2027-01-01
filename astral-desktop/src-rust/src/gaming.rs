@@ -588,10 +588,23 @@ pub fn suspend_browsers(suspend: bool) -> Value {
     }
 }
 
+fn presentmon_session_name() -> String {
+    format!("VanguardFPS_{}", std::process::id())
+}
+
 pub fn stop_presentmon() {
     if let Some(mut child) = presentmon_cell().lock().ok().and_then(|mut g| g.take()) {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    let exe = win_util::bin_dir().join("PresentMon-x64.exe");
+    if exe.exists() {
+        let own_sess = presentmon_session_name();
+        for sess in [own_sess.as_str(), "VanguardFPS"] {
+            let _ = win_util::cmd_hidden(&exe.to_string_lossy())
+                .args(["--session_name", sess, "--terminate_existing_session"])
+                .output();
+        }
     }
     LAST_FPS.store(0, Ordering::Relaxed);
     if let Ok(mut st) = presentmon_state().lock() {
@@ -635,11 +648,11 @@ pub fn start_presentmon_for_pid(pid: u32) {
         return;
     }
 
-    // Toujours capturer en mode global sur une session ETW dédiée (VanguardFPS) :
-    // --process_id manque les sous-processus DX12 enfants et la session par défaut entre en collision.
+    // Toujours capturer en mode global sur une session ETW unique par PID (zéro collision ni session orpheline).
+    let sess_name = presentmon_session_name();
     let mut cmd = win_util::cmd_hidden(&exe.to_string_lossy());
     for excl in [
-        "Vanguard Core.exe", "vanguard-core.exe", "dwm.exe", "PresentMon-x64.exe",
+        "vanguard-core.exe", "dwm.exe", "PresentMon-x64.exe",
         "explorer.exe", "SearchHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
         "ApplicationFrameHost.exe", "TextInputHost.exe", "EpicGamesLauncher.exe",
         "EpicWebHelper.exe", "steamwebhelper.exe", "chrome.exe", "msedge.exe",
@@ -649,7 +662,7 @@ pub fn start_presentmon_for_pid(pid: u32) {
     }
     cmd.args([
         "--session_name",
-        "VanguardFPS",
+        &sess_name,
         "--output_stdout",
         "--stop_existing_session",
         "--no_console_stats",
@@ -675,21 +688,35 @@ pub fn start_presentmon_for_pid(pid: u32) {
             if let Some(stderr) = ch.stderr.take() {
                 std::thread::spawn(move || {
                     use std::io::{BufRead, BufReader};
+                    let mut diag_lines = Vec::new();
                     for line in BufReader::new(stderr).lines().flatten() {
+                        if diag_lines.len() < 10 {
+                            diag_lines.push(line.clone());
+                        }
                         let lc = line.to_lowercase();
                         if lc.contains("access denied")
                             || lc.contains("failed to start trace session")
                             || lc.contains("invalid argument")
+                            || lc.contains("unrecognized option")
                             || (lc.contains("error") && (lc.contains("privilege") || lc.contains("admin") || lc.contains("0x5")))
                         {
+                            let detail = if !win_util::is_admin() {
+                                "Exécutez en administrateur pour capturer les FPS".to_string()
+                            } else {
+                                line.trim().to_string()
+                            };
                             if let Ok(mut st) = presentmon_state().lock() {
                                 st.status = "Capture refusée".into();
-                                st.status_message = "Exécutez en administrateur pour capturer les FPS".into();
+                                st.status_message = detail;
                                 st.is_capturing = false;
                                 st.reset_samples();
                             }
                             LAST_FPS.store(0, Ordering::Relaxed);
                         }
+                    }
+                    if !diag_lines.is_empty() {
+                        let log_path = win_util::app_data_dir().join("presentmon-diag.log");
+                        let _ = fs::write(log_path, diag_lines.join("\n"));
                     }
                 });
             }

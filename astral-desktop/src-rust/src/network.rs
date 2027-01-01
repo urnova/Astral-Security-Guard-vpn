@@ -314,60 +314,126 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
         0.0
     };
 
-    // Phase 2 : téléchargement streaming avec progression temps réel
-    let agent = win_util::http_agent(25);
-    let start = Instant::now();
-    let mut last_emit = Instant::now();
-    let mut down_mbps = 0.0f64;
-    if let Ok(mut resp) = agent
-        .get("https://speed.cloudflare.com/__down?bytes=20000000")
-        .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
-        .call()
-    {
-        let mut buf = [0u8; 65536];
-        let mut total = 0u64;
-        let mut r = resp.body_mut().as_reader();
-        while let Ok(n) = r.read(&mut buf) {
-            if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
-                emit("network-event", json!({ "type": "speedtest-cancelled" }));
-                return json!({ "success": false, "cancelled": true });
+    // Phase 2 : téléchargement multi-flux (6 connexions parallèles, ~6 s, chauffe TCP/TLS 600 ms exclue)
+    let dl_start = Instant::now();
+    let dl_warmup = Duration::from_millis(600);
+    let dl_duration = Duration::from_secs(6);
+    let dl_done = std::sync::Arc::new(AtomicBool::new(false));
+    let dl_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut dl_handles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let done = dl_done.clone();
+        let bytes = dl_bytes.clone();
+        let t0 = dl_start;
+        dl_handles.push(std::thread::spawn(move || {
+            let local_agent = win_util::http_agent(15);
+            let mut buf = [0u8; 128 * 1024];
+            while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                let Ok(mut resp) = local_agent
+                    .get("https://speed.cloudflare.com/__down?bytes=100000000")
+                    .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
+                    .call()
+                else {
+                    break;
+                };
+                let mut r = resp.body_mut().as_reader();
+                while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if t0.elapsed() >= dl_warmup {
+                                bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            let secs = start.elapsed().as_secs_f64().max(0.05);
-            down_mbps = ((total as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
-            if last_emit.elapsed() >= Duration::from_millis(180) {
-                last_emit = Instant::now();
-                emit("network-event", json!({ "type": "speedtest-progress", "phase": "download", "currentMbps": down_mbps }));
-            }
-        }
+        }));
     }
-    emit("network-event", json!({ "type": "speedtest-progress", "phase": "download-complete", "finalDownMbps": down_mbps }));
-
-    // Phase 3 : envoi en 4 blocs de 1.5 Mo
-    let mut up_mbps = 0.0f64;
-    let payload = vec![0u8; 1_500_000];
-    let mut up_total = 0u64;
-    let up_start = Instant::now();
-    for _ in 0..4 {
+    let mut down_mbps = 0.0f64;
+    while dl_start.elapsed() < dl_duration {
         if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+            dl_done.store(true, Ordering::SeqCst);
+            for h in dl_handles { let _ = h.join(); }
             emit("network-event", json!({ "type": "speedtest-cancelled" }));
             return json!({ "success": false, "cancelled": true });
         }
-        if agent
-            .post("https://speed.cloudflare.com/__up")
-            .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
-            .header("Content-Type", "application/octet-stream")
-            .send(&payload[..])
-            .is_ok()
-        {
-            up_total += payload.len() as u64;
-            let secs = up_start.elapsed().as_secs_f64().max(0.05);
-            up_mbps = ((up_total as f64 * 8.0) / secs / 1_000_000.0 * 10.0).round() / 10.0;
-            emit("network-event", json!({ "type": "speedtest-progress", "phase": "upload", "finalDownMbps": down_mbps, "currentMbps": up_mbps }));
+        std::thread::sleep(Duration::from_millis(150));
+        let elapsed = dl_start.elapsed();
+        if elapsed > dl_warmup {
+            let meas_s = (elapsed - dl_warmup).as_secs_f64().max(0.1);
+            let total = dl_bytes.load(Ordering::Relaxed);
+            down_mbps = ((total as f64 * 8.0) / meas_s / 1_000_000.0 * 10.0).round() / 10.0;
+            emit("network-event", json!({ "type": "speedtest-progress", "phase": "download", "currentMbps": down_mbps }));
         }
+    }
+    let dl_meas_s = dl_start.elapsed().saturating_sub(dl_warmup).as_secs_f64().max(0.1);
+    dl_done.store(true, Ordering::SeqCst);
+    for h in dl_handles { let _ = h.join(); }
+    let dl_total = dl_bytes.load(Ordering::Relaxed);
+    if dl_total > 0 {
+        down_mbps = ((dl_total as f64 * 8.0) / dl_meas_s / 1_000_000.0 * 10.0).round() / 10.0;
+    }
+    emit("network-event", json!({ "type": "speedtest-progress", "phase": "download-complete", "finalDownMbps": down_mbps }));
+
+    // Phase 3 : envoi multi-flux (4 connexions parallèles, ~5 s, blocs de 4 Mo, chauffe 500 ms exclue)
+    let up_start = Instant::now();
+    let up_warmup = Duration::from_millis(500);
+    let up_duration = Duration::from_secs(5);
+    let up_done = std::sync::Arc::new(AtomicBool::new(false));
+    let up_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let payload = std::sync::Arc::new(vec![0u8; 4_000_000]);
+    let mut up_handles = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let done = up_done.clone();
+        let bytes = up_bytes.clone();
+        let data = payload.clone();
+        let t0 = up_start;
+        up_handles.push(std::thread::spawn(move || {
+            let local_agent = win_util::http_agent(15);
+            while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                if local_agent
+                    .post("https://speed.cloudflare.com/__up")
+                    .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
+                    .header("Content-Type", "application/octet-stream")
+                    .send(&data[..])
+                    .is_ok()
+                {
+                    if t0.elapsed() >= up_warmup {
+                        bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }));
+    }
+    let mut up_mbps = 0.0f64;
+    while up_start.elapsed() < up_duration {
+        if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+            up_done.store(true, Ordering::SeqCst);
+            for h in up_handles { let _ = h.join(); }
+            emit("network-event", json!({ "type": "speedtest-cancelled" }));
+            return json!({ "success": false, "cancelled": true });
+        }
+        std::thread::sleep(Duration::from_millis(180));
+        let elapsed = up_start.elapsed();
+        if elapsed > up_warmup {
+            let meas_s = (elapsed - up_warmup).as_secs_f64().max(0.1);
+            let total = up_bytes.load(Ordering::Relaxed);
+            if total > 0 {
+                up_mbps = ((total as f64 * 8.0) / meas_s / 1_000_000.0 * 10.0).round() / 10.0;
+                emit("network-event", json!({ "type": "speedtest-progress", "phase": "upload", "finalDownMbps": down_mbps, "currentMbps": up_mbps }));
+            }
+        }
+    }
+    let up_meas_s = up_start.elapsed().saturating_sub(up_warmup).as_secs_f64().max(0.1);
+    up_done.store(true, Ordering::SeqCst);
+    for h in up_handles { let _ = h.join(); }
+    let up_total = up_bytes.load(Ordering::Relaxed);
+    if up_total > 0 {
+        up_mbps = ((up_total as f64 * 8.0) / up_meas_s / 1_000_000.0 * 10.0).round() / 10.0;
     }
 
     let grade = if down_mbps >= 300.0 && ping > 0 && ping <= 25 {

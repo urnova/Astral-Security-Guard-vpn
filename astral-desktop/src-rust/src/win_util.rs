@@ -144,6 +144,28 @@ pub fn relaunch_elevated() -> Result<(), String> {
     Ok(())
 }
 
+/// Ajoute l'utilisateur courant au groupe Windows `Performance Log Users` (SID universel S-1-5-32-559)
+/// lorsque l'application tourne en administrateur, permettant à PresentMon de lire l'ETW même sans élévation.
+pub fn ensure_perf_log_users_group() {
+    if !is_admin() {
+        return;
+    }
+    let ps = r#"
+try {
+  $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-559')
+  $grp = $sid.Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+  $user = $env:USERNAME
+  if ($grp -and $user) {
+    $members = (Get-LocalGroupMember -Group $grp -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ' '
+    if ($members -notmatch [regex]::Escape($user)) {
+      Add-LocalGroupMember -Group $grp -Member $user -ErrorAction SilentlyContinue
+    }
+  }
+} catch {}
+"#;
+    let _ = run_ps(ps);
+}
+
 /// Ouvre une URL externe (strictement `http://` ou `https://`).
 pub fn open_external(url: &str) -> Result<(), String> {
     let trimmed = url.trim();

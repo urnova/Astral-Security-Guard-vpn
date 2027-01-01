@@ -185,7 +185,7 @@ export default function OverlayHUD() {
   };
 
   const handleDragStart = (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement)?.closest('button')) return;
+    if ((e.target as HTMLElement)?.closest('button, [data-no-drag]')) return;
     api?.dragOverlay?.();
   };
 
@@ -235,15 +235,25 @@ export default function OverlayHUD() {
       {showFps && (
         <>
           <div
-            style={{ display: 'flex', alignItems: 'baseline', gap: 3, flexShrink: 0 }}
+            data-no-drag={isDenied ? 'true' : undefined}
+            onClick={isDenied ? (e) => { e.stopPropagation(); api?.relaunchElevated?.(); } : undefined}
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              gap: 3,
+              flexShrink: 0,
+              cursor: isDenied ? 'pointer' : 'inherit',
+            }}
             title={
               hasFps
                 ? `${presentmon.gameProcessName || 'Jeu'} · 1% Low: ${presentmon.onePercentLowFps ?? '—'} · Frametime: ${presentmon.frametimeMs ?? '—'} ms`
-                : (presentmon.statusMessage || 'En attente de trames 3D…')
+                : isDenied
+                  ? 'Cliquez pour relancer Vanguard Core en Administrateur et activer les FPS'
+                  : (presentmon.statusMessage || 'En attente de trames 3D…')
             }
           >
             <span style={LABEL_STYLE}>FPS</span>
-            <span style={{ ...VALUE_STYLE, color: isDenied ? '#f59e0b' : getFpsColor(presentmon.fps) }}>
+            <span style={{ ...VALUE_STYLE, color: isDenied ? '#f59e0b' : getFpsColor(presentmon.fps), textDecoration: isDenied ? 'underline dotted rgba(245,158,11,0.5)' : 'none' }}>
               {hasFps ? presentmon.fps : isDenied ? 'Admin' : '—'}
             </span>
           </div>

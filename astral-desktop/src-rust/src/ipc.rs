@@ -201,7 +201,43 @@ pub fn dispatch(
             p
         }
         "profile:save" => {
-            let patch = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let mut patch = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            // Synchroniser les clés racine audio/notifications vers notificationPrefs pour zéro divergence UI/backend
+            let has_sync = ["soundEnabled", "notificationsEnabled", "dndEnabled", "soundVolume"]
+                .iter()
+                .any(|k| patch.get(*k).is_some());
+            if has_sync {
+                let mut cur_prefs = profile::load_profile()
+                    .get("notificationPrefs")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if let Some(np) = patch.get("notificationPrefs").and_then(|v| v.as_object()) {
+                    if let Some(dst) = cur_prefs.as_object_mut() {
+                        for (k, v) in np {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                if let Some(dst) = cur_prefs.as_object_mut() {
+                    if let Some(v) = patch.get("soundEnabled").cloned() {
+                        dst.insert("soundEnabled".into(), v.clone());
+                        dst.insert("sound".into(), v);
+                    }
+                    if let Some(v) = patch.get("notificationsEnabled").cloned() {
+                        dst.insert("notificationsEnabled".into(), v.clone());
+                        dst.insert("enabled".into(), v);
+                    }
+                    if let Some(v) = patch.get("dndEnabled").cloned() {
+                        dst.insert("dndEnabled".into(), v);
+                    }
+                    if let Some(v) = patch.get("soundVolume").cloned() {
+                        dst.insert("soundVolume".into(), v);
+                    }
+                }
+                if let Some(obj) = patch.as_object_mut() {
+                    obj.insert("notificationPrefs".into(), cur_prefs);
+                }
+            }
             let updated = profile::save_profile_patch(&patch);
             emit("profile:updated", updated.clone());
             if let Some(t) = patch.get("theme").and_then(|v| v.as_str()) {
@@ -1027,14 +1063,40 @@ pub fn dispatch(
             json!({ "success": true })
         }
         "notifications:get-prefs" => {
-            profile::load_profile().get("notificationPrefs").cloned().unwrap_or_else(|| json!({
+            let prof = profile::load_profile();
+            let mut prefs = prof.get("notificationPrefs").cloned().unwrap_or_else(|| json!({
                 "enabled": true,
                 "notificationsEnabled": true,
                 "dndEnabled": false,
                 "sound": true,
                 "soundEnabled": true,
                 "soundVolume": 70
-            }))
+            }));
+            if let Some(obj) = prefs.as_object_mut() {
+                if obj.get("soundEnabled").is_none() {
+                    let v = desktop_notifier::resolve_sound_enabled(&prof);
+                    obj.insert("soundEnabled".into(), json!(v));
+                    obj.insert("sound".into(), json!(v));
+                }
+                if obj.get("soundVolume").is_none() {
+                    let vol = (desktop_notifier::resolve_sound_volume(&prof) * 100.0).round() as u32;
+                    obj.insert("soundVolume".into(), json!(vol));
+                }
+                if obj.get("notificationsEnabled").is_none() {
+                    let en = obj
+                        .get("enabled")
+                        .or_else(|| prof.get("notificationsEnabled"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    obj.insert("notificationsEnabled".into(), json!(en));
+                    obj.insert("enabled".into(), json!(en));
+                }
+                if obj.get("dndEnabled").is_none() {
+                    let dnd = prof.get("dndEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    obj.insert("dndEnabled".into(), json!(dnd));
+                }
+            }
+            prefs
         }
         "notifications:save-prefs" => {
             let patch = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
