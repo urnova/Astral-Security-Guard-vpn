@@ -32,20 +32,29 @@ export default function Sidebar({
   const navRef  = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!navRef.current || !pillRef.current) return;
-    const buttons = navRef.current.querySelectorAll('button[data-id]');
-    let matched = false;
-    buttons.forEach(btn => {
-      if ((btn as HTMLElement).dataset.id === activeTab) {
-        matched = true;
-        const top = (btn as HTMLElement).offsetTop;
-        pillRef.current!.style.transform = `translateY(${top}px)`;
-        pillRef.current!.style.opacity = '1';
+    const updatePill = () => {
+      if (!navRef.current || !pillRef.current) return;
+      const buttons = navRef.current.querySelectorAll('button[data-id]');
+      let matched = false;
+      buttons.forEach(btn => {
+        if ((btn as HTMLElement).dataset.id === activeTab) {
+          matched = true;
+          const top = (btn as HTMLElement).offsetTop;
+          pillRef.current!.style.transform = `translateY(${top}px)`;
+          pillRef.current!.style.opacity = '1';
+        }
+      });
+      if (!matched) {
+        pillRef.current!.style.opacity = '0';
       }
-    });
-    if (!matched) {
-      pillRef.current!.style.opacity = '0';
-    }
+    };
+    const raf = requestAnimationFrame(updatePill);
+    const ro = navRef.current ? new ResizeObserver(updatePill) : null;
+    if (ro && navRef.current) ro.observe(navRef.current);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
   }, [activeTab]);
 
   const initials = `${firstName?.[0] ?? ''}${lastName?.[0] ?? ''}`.toUpperCase() || '?';

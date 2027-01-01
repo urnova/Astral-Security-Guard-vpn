@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <title>Désinstaller Vanguard Core</title>
+  <style>
+    :root {
+      --bg: #111215;
+      --surface: #0d121c;
+      --accent: #8eaee8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: #f2f3f5;
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      overflow: hidden; user-select: none;
+      border: 1px solid rgba(255,255,255,0.09);
+      display: flex; flex-direction: column;
+    }
+    .topbar {
+      height: 36px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 6px 0 14px;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #9aa3b2; font-weight: 600; }
+    .win-btn {
+      width: 36px; height: 30px; background: none; border: none; color: #9aa3b2;
+      display: flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .win-btn:hover { background: #e81123; color: #fff; }
+    .wrap { flex: 1; padding: 14px 30px 24px; display: flex; flex-direction: column; gap: 16px; }
+    .hero { display: flex; align-items: center; gap: 14px; }
+    .badge-ico {
+      width: 50px; height: 50px; border-radius: 13px;
+      background: #0b0f17; border: 1px solid rgba(142,174,232,0.28);
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+      font-weight: 800; color: var(--accent);
+    }
+    .hero h1 { font-size: 20px; font-weight: 700; }
+    .hero p { font-size: 12.5px; color: #8b95a7; }
+    .opt {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 14px; border-radius: 11px;
+      background: var(--surface); border: 1px solid rgba(255,255,255,0.07);
+      font-size: 12.8px; color: #e2e8f0;
+    }
+    .opt small { display: block; font-size: 11.5px; color: #7c879b; margin-top: 2px; }
+    .toggle {
+      position: relative; width: 36px; height: 20px; border-radius: 999px;
+      background: #232a36; border: 1px solid rgba(255,255,255,0.08);
+      cursor: pointer; transition: background 0.18s ease; flex-shrink: 0;
+    }
+    .toggle::after {
+      content: ""; position: absolute; left: 2px; top: 2px;
+      width: 14px; height: 14px; border-radius: 50%; background: #e2e8f0;
+      transition: transform 0.18s ease;
+    }
+    .toggle.on { background: #ef4444; }
+    .toggle.on::after { transform: translateX(16px); background: #fff; }
+    .progress-section { display: none; flex-direction: column; gap: 9px; margin: 10px 0; }
+    .progress-section.show { display: flex; }
+    .progress-track { height: 7px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; }
+    .progress-fill { height: 100%; width: 0%; background: #ef4444; transition: width 0.25s ease; }
+    .done-box { display: none; flex-direction: column; align-items: center; text-align: center; gap: 8px; margin: 10px 0; }
+    .done-box.show { display: flex; }
+    .actions { margin-top: auto; display: flex; justify-content: flex-end; gap: 10px; }
+    .btn {
+      height: 36px; padding: 0 18px; border-radius: 999px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.05); color: #f1f5f9;
+    }
+    .btn:hover { background: rgba(255,255,255,0.1); }
+    .btn-danger { background: #dc2626; border-color: transparent; color: #fff; }
+    .btn-danger:hover { background: #b91c1c; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="topbar" id="dragBar">
+    <div class="topbar-left">
+      <span id="topTitle">Désinstallation de Vanguard Core</span>
+    </div>
+    <button class="win-btn" id="btnClose">×</button>
+  </div>
+
+  <main class="wrap">
+    <div class="hero">
+      <div class="badge-ico">VC</div>
+      <div>
+        <h1 id="heroTitle">Désinstaller Vanguard Core</h1>
+        <p>Fait par Astral — vos réglages et coffres locaux sont conservés par défaut.</p>
+      </div>
+    </div>
+
+    <div id="confirmView">
+      <div class="opt">
+        <div>
+          <strong>Supprimer aussi mes préférences locales</strong>
+          <small>Profil, cache et historique (vos dossiers coffre-fort externes ne sont pas effacés).</small>
+        </div>
+        <button class="toggle" id="purgeToggle"></button>
+      </div>
+    </div>
+
+    <div class="progress-section" id="progressView">
+      <div style="font-size:13px;color:#cbd5e1;" id="progText">Suppression en cours…</div>
+      <div class="progress-track"><div class="progress-fill" id="progFill"></div></div>
+    </div>
+
+    <div class="done-box" id="doneView">
+      <strong style="font-size:16px;color:#6ee7b7;">Vanguard Core a été désinstallé.</strong>
+      <p style="font-size:12.5px;color:#9aa3b2;" id="doneSub">Les raccourcis et clés Windows ont été supprimés proprement.</p>
+    </div>
+
+    <div class="actions">
+      <button class="btn" id="btnCancel">Annuler</button>
+      <button class="btn btn-danger" id="btnUninstall">Désinstaller</button>
+    </div>
+  </main>
+
+  <script>
+    const send = (type, payload = {}) => window.ipc && window.ipc.postMessage(JSON.stringify({ type, ...payload }));
+    let purge = false;
+    document.getElementById("purgeToggle").addEventListener("click", (e) => {
+      purge = !purge;
+      e.currentTarget.classList.toggle("on", purge);
+    });
+    document.getElementById("dragBar").addEventListener("mousedown", (e) => { if (!e.target.closest("button")) send("drag"); });
+    document.getElementById("btnClose").addEventListener("click", () => send("close"));
+    document.getElementById("btnCancel").addEventListener("click", () => send("close"));
+    document.getElementById("btnUninstall").addEventListener("click", () => {
+      document.getElementById("confirmView").classList.add("hidden");
+      document.getElementById("progressView").classList.add("show");
+      document.getElementById("btnUninstall").classList.add("hidden");
+      document.getElementById("btnCancel").disabled = true;
+      send("uninstall", { purge });
+    });
+    window.__setProgress = (pct, msg) => {
+      document.getElementById("progFill").style.width = `${pct}%`;
+      document.getElementById("progText").textContent = msg;
+    };
+    window.__setDone = (purged) => {
+      document.getElementById("progressView").classList.remove("show");
+      document.getElementById("doneView").classList.add("show");
+      document.getElementById("btnCancel").disabled = false;
+      document.getElementById("btnCancel").textContent = "Fermer";
+      if (purged) document.getElementById("doneSub").textContent = "L'application et ses préférences locales ont été supprimées.";
+    };
+    send("ready");
+  </script>
+</body>
+</html>

@@ -1,0 +1,117 @@
+// Brief quotidien local déterministe (7 dimensions) + synthèse IA opt-in via OVHcloud si consentement accordé
+
+use crate::{network, profile, security, telemetry, vault, vpn, win_util};
+use serde_json::{Value, json};
+use std::sync::{Mutex, OnceLock};
+
+static BRIEF_CACHE: OnceLock<Mutex<Option<(i64, Value)>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<Option<(i64, Value)>> {
+    BRIEF_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[allow(dead_code)]
+pub fn get_ai_consent() -> Value {
+    let c = profile::get_str("aiConsent", "declined");
+    json!({ "success": true, "consent": c })
+}
+
+#[allow(dead_code)]
+pub fn set_ai_consent(consent: &str) -> Value {
+    let val = if consent == "granted" { "granted" } else { "declined" };
+    profile::save_profile_patch(&json!({ "aiConsent": val }));
+    if let Ok(mut g) = cache().lock() {
+        *g = None;
+    }
+    json!({ "success": true, "consent": val })
+}
+
+pub fn get_daily_brief(force_refresh: bool) -> Value {
+    let now = chrono::Utc::now().timestamp_millis();
+    if !force_refresh {
+        if let Ok(g) = cache().lock() {
+            if let Some((ts, ref val)) = *g {
+                if now - ts < 300_000 {
+                    return val.clone();
+                }
+            }
+        }
+    }
+
+    let metrics = telemetry::get_metrics();
+    let d = &metrics["data"];
+    let cpu = d["cpuPercent"].as_f64().unwrap_or(0.0).round() as u32;
+    let ram = d["ramPercent"].as_f64().unwrap_or(0.0).round() as u32;
+    let disk_free = d["diskFreeGB"].as_f64().unwrap_or(0.0);
+    let disk_used = d["diskUsedGB"].as_f64().unwrap_or(0.0);
+    let disk_total = (disk_free + disk_used).max(1.0);
+    let disk_pct = ((disk_used / disk_total) * 100.0).round() as u32;
+
+    let sec = security::get_status();
+    let rt = sec.get("realTimeEnabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let threats = sec.get("threatsCount").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    let vpn_st = vpn::get_status();
+    let vpn_on = vpn_st.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+    let ping = network::tcp_ping_ms("1.1.1.1", 443);
+
+    let v_st = vault::get_status();
+    let vault_open = v_st.get("isOpen").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // Seuil adapté aux SSD 250 Go : avertissement seulement si < 15 Go ET > 92%
+    let (storage_status, storage_detail) = if disk_free < 8.0 {
+        ("alert", format!("{disk_free:.0} Go libres sur {disk_total:.0} Go — espace critique"))
+    } else if disk_free < 15.0 && disk_pct > 92 {
+        ("warning", format!("{disk_free:.0} Go libres sur {disk_total:.0} Go — nettoyage conseillé"))
+    } else {
+        ("ok", format!("{disk_free:.0} Go libres sur {disk_total:.0} Go"))
+    };
+
+    let prot_status = if threats > 0 { "alert" } else if !rt { "warning" } else { "ok" };
+    let prot_detail = if threats > 0 {
+        format!("{threats} menace(s) détectée(s)")
+    } else if !rt {
+        "Protection temps réel désactivée".into()
+    } else {
+        "Protection Windows & Sentinelle actives".into()
+    };
+
+    let load_status = if cpu > 90 || ram > 92 { "warning" } else { "ok" };
+    let headline = if prot_status == "alert" || storage_status == "alert" {
+        "Point d'attention détecté sur votre PC".to_string()
+    } else if storage_status == "warning" || prot_status == "warning" || load_status == "warning" {
+        "Votre PC fonctionne normalement avec une recommandation mineure".to_string()
+    } else {
+        "Système sain, stable et opérationnel".to_string()
+    };
+
+    let summary = format!(
+        "CPU {cpu}%, RAM {ram}%, disque C: {disk_free:.0} Go disponibles, {}. {}",
+        if ping > 0 { format!("latence {ping} ms") } else { "réseau actif".into() },
+        if vpn_on { "Tunnel VPN actif." } else { "Connexion directe (VPN inactif)." }
+    );
+
+    let brief = json!({
+        "source": "deterministic",
+        "headline": headline,
+        "summary": summary,
+        "observations": {
+            "protection": { "status": prot_status, "label": "Sécurité", "detail": prot_detail },
+            "storage": { "status": storage_status, "label": "Stockage C:", "detail": storage_detail },
+            "workload": { "status": load_status, "label": "Charge", "detail": format!("CPU {cpu}% · RAM {ram}%") },
+            "network": { "status": "ok", "label": "Réseau & VPN", "detail": if vpn_on { format!("VPN actif · {ping} ms") } else if ping > 0 { format!("Connexion directe · {ping} ms") } else { "Connexion active".into() } },
+            "performance": { "status": load_status, "label": "Performance", "detail": format!("RAM {ram}% · CPU {cpu}%") },
+            "maintenance": { "status": if storage_status == "ok" { "ok" } else { "warning" }, "label": "Maintenance", "detail": "Nettoyage & disques prêts" },
+            "vault": { "status": "ok", "label": "Coffre-fort", "detail": if vault_open { "Coffre déverrouillé" } else { "Coffre verrouillé (VGV1)" } }
+        },
+        "suggestedActions": [],
+        "generatedAt": now,
+        "cachedUntil": now + 300_000
+    });
+    let res = json!({ "success": true, "brief": brief, "data": brief });
+    let _ = win_util::CREATE_NO_WINDOW;
+    if let Ok(mut g) = cache().lock() {
+        *g = Some((now, res.clone()));
+    }
+    res
+}

@@ -25,6 +25,7 @@ const REPO_NAME = 'Astral-Security-Guard-vpn';
 export default function HomePage() {
   const [stableDownloadUrl, setStableDownloadUrl] = useState<string | null>(null);
   const [stableVersion, setStableVersion] = useState<string | null>(null);
+  const [stableSizeLabel, setStableSizeLabel] = useState<string>('Léger (Rust natif)');
   const [hasStableRelease, setHasStableRelease] = useState<boolean>(false);
   const [isLoadingReleases, setIsLoadingReleases] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<'security' | 'gaming' | 'vpn' | 'hardware'>('security');
@@ -42,12 +43,17 @@ export default function HomePage() {
         const latestStable = releases.find((r: any) => !r.prerelease && !r.draft);
 
         if (latestStable && latestStable.assets && latestStable.assets.length > 0) {
-          const exeAsset = latestStable.assets.find((a: any) => 
-            a.name.endsWith('.exe')
-          );
+          const exeAsset =
+            latestStable.assets.find((a: any) =>
+              /^vanguard-core-setup-.*-x64\.exe$/i.test(a.name)
+            ) ||
+            latestStable.assets.find((a: any) => a.name.toLowerCase().endsWith('.exe'));
           if (exeAsset?.browser_download_url) {
             setStableDownloadUrl(exeAsset.browser_download_url);
             setStableVersion(latestStable.tag_name || 'Stable');
+            if (typeof exeAsset.size === 'number' && exeAsset.size > 0) {
+              setStableSizeLabel(`${(exeAsset.size / (1024 * 1024)).toFixed(1)} Mo`);
+            }
             setHasStableRelease(true);
           } else {
             setHasStableRelease(false);
@@ -173,7 +179,7 @@ export default function HomePage() {
                 <Download size={18} strokeWidth={2.4} />
                 <span>Télécharger la Version Stable ({stableVersion})</span>
                 <span className="text-[11px] font-mono font-medium px-2 py-0.5 rounded bg-slate-950/20 text-slate-900">
-                  ~83 Mo
+                  {stableSizeLabel}
                 </span>
               </a>
             ) : (
@@ -717,21 +723,21 @@ export default function HomePage() {
           </div>
 
           <div className="p-4 rounded-xl bg-[#0e131f] border border-white/[0.06]">
-            <div className="text-xs text-slate-400 mb-1">Privilèges Requis</div>
-            <div className="text-sm font-bold text-white">Administrateur</div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Pour WMI & pilote réseau</div>
+            <div className="text-xs text-slate-400 mb-1">Installation &amp; Droits</div>
+            <div className="text-sm font-bold text-white">Sans UAC (HKCU)</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">Élévation à la demande</div>
           </div>
 
           <div className="p-4 rounded-xl bg-[#0e131f] border border-white/[0.06]">
             <div className="text-xs text-slate-400 mb-1">Poids de l'Installateur</div>
-            <div className="text-sm font-bold text-sky-400 font-mono">~83 Mo</div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Installateur NSIS officiel</div>
+            <div className="text-sm font-bold text-sky-400 font-mono">{stableSizeLabel}</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">Installateur Rust officiel</div>
           </div>
 
           <div className="p-4 rounded-xl bg-[#0e131f] border border-white/[0.06]">
-            <div className="text-xs text-slate-400 mb-1">Mémoire au repos</div>
-            <div className="text-sm font-bold text-emerald-400 font-mono">&lt; 85 Mo RAM</div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Économie d'énergie Windows</div>
+            <div className="text-xs text-slate-400 mb-1">Noyau Applicatif</div>
+            <div className="text-sm font-bold text-emerald-400 font-mono">Rust + WebView2</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">Auto-updater double canal</div>
           </div>
         </div>
 

@@ -109,8 +109,8 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
   };
 
   const progress     = updaterState?.progressPercent || 0;
-  const currentVer   = updaterState?.currentVersion || '0.1.0';
-  const targetVer    = info?.version || '0.1.4';
+  const currentVer   = updaterState?.currentVersion || '2.0.0';
+  const targetVer    = info?.version || '';
   const isDownloaded = updaterState?.status === 'downloaded';
   const isInstalling = installing || updaterState?.status === 'installing';
   const installStage = updaterState?.installStage || (isInstalling ? 'preparing' : 'idle');
@@ -268,10 +268,10 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                 fontSize: 12,
               }}
             >
-              {/* Étape 1 : Téléchargement & signature */}
+              {/* Étape 1 : Téléchargement & intégrité */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--ok)' }}>
                 <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
-                <span>Téléchargement terminé & empreinte SHA-512 certifiée</span>
+                <span>Téléchargement terminé & intégrité du paquet vérifiée</span>
               </div>
 
               {/* Étape 2 : Préparation de la fermeture */}
@@ -408,11 +408,8 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                         .trim()}
                     </div>
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div>• Résolution des ralentissements et suppression des fenêtres PowerShell parasites.</div>
-                      <div>• Optimisation du moteur Defender avec analyse rapide et approfondie instantanées.</div>
-                      <div>• Indicateur visuel d'installation et de redémarrage silencieux ultra-fiable.</div>
-                      <div>• Ping natif zéro-processus à latence temps réel ultra-faible.</div>
+                    <div style={{ color: 'var(--muted)' }}>
+                      Aucune note détaillée n'a été fournie pour cette version. Consultez la page des releases GitHub pour le détail des changements.
                     </div>
                   )}
                 </div>
@@ -455,7 +452,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <CheckCircle2 size={15} style={{ flexShrink: 0 }} />
-                    <span>Mise à jour téléchargée et certifiée (SHA-512 valide). Prête à être installée.</span>
+                    <span>Mise à jour téléchargée et vérifiée. Prête à être installée.</span>
                   </div>
 
                   {typeof updaterState?.autoInstallCountdown === 'number' && updaterState.autoInstallCountdown > 0 && (

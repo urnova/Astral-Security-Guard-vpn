@@ -1,0 +1,334 @@
+// Télémétrie système native Rust (sysinfo + Win32) — zéro boucle PowerShell.
+
+use crate::win_util;
+use serde_json::{Value, json};
+use std::sync::{Mutex, OnceLock};
+use sysinfo::{Disks, System};
+
+static SYS: OnceLock<Mutex<System>> = OnceLock::new();
+static HW_CACHE: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
+
+fn sys_mutex() -> &'static Mutex<System> {
+    SYS.get_or_init(|| {
+        let mut s = System::new_all();
+        s.refresh_cpu_usage();
+        s.refresh_memory();
+        Mutex::new(s)
+    })
+}
+
+pub fn get_metrics() -> Value {
+    let mut sys = match sys_mutex().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+
+    let cpu_percent = sys.global_cpu_usage().clamp(0.0, 100.0).round() as u32;
+    let ram_total = sys.total_memory();
+    let ram_used = sys.used_memory();
+    let ram_percent = if ram_total > 0 {
+        ((ram_used as f64 / ram_total as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+    let cpu_cores = sys.cpus().len();
+    let cpu_name = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Processeur Windows".into());
+
+    let disks = Disks::new_with_refreshed_list();
+    let mut disk_used_gb = 0.0f64;
+    let mut disk_free_gb = 0.0f64;
+    let mut disk_total_gb = 0.0f64;
+    let mut all_disks = Vec::new();
+    for d in disks.list() {
+        let mount = d.mount_point().to_string_lossy().to_string();
+        let total = d.total_space();
+        let avail = d.available_space();
+        let used = total.saturating_sub(avail);
+        let t_gb = total as f64 / 1_073_741_824.0;
+        let f_gb = avail as f64 / 1_073_741_824.0;
+        let u_gb = used as f64 / 1_073_741_824.0;
+        let pct = if total > 0 {
+            ((used as f64 / total as f64) * 100.0).round() as u32
+        } else {
+            0
+        };
+        if mount.to_uppercase().starts_with("C:") {
+            disk_total_gb = t_gb;
+            disk_free_gb = f_gb;
+            disk_used_gb = u_gb;
+        }
+        all_disks.push(json!({
+            "letter": mount.trim_end_matches('\\'),
+            "label": d.name().to_string_lossy().to_string(),
+            "totalGB": (t_gb * 10.0).round() / 10.0,
+            "freeGB": (f_gb * 10.0).round() / 10.0,
+            "usedGB": (u_gb * 10.0).round() / 10.0,
+            "usedPercent": pct,
+            "fs": d.file_system().to_string_lossy().to_string()
+        }));
+    }
+
+    let ram_total_gb = (ram_total as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
+    let ram_used_gb = (ram_used as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
+    let d_used_r = (disk_used_gb * 10.0).round() / 10.0;
+    let d_free_r = (disk_free_gb * 10.0).round() / 10.0;
+    let d_total_r = (disk_total_gb * 10.0).round() / 10.0;
+    let disk_percent = if disk_total_gb > 0.0 {
+        ((disk_used_gb / disk_total_gb) * 100.0).round() as u32
+    } else {
+        0
+    };
+
+    json!({
+        "success": true,
+        "data": {
+            "cpuPercent": cpu_percent,
+            "cpuCores": cpu_cores,
+            "cpuName": cpu_name,
+            "ramPercent": ram_percent,
+            "ramUsed": ram_used,
+            "ramTotal": ram_total,
+            "ramUsedGB": ram_used_gb,
+            "ramTotalGB": ram_total_gb,
+            "diskUsedGB": d_used_r,
+            "diskFreeGB": d_free_r,
+            "diskTotalGB": d_total_r,
+            "diskPercent": disk_percent,
+            "disks": all_disks,
+            "uptimeSec": System::uptime()
+        },
+        "cpuPercent": cpu_percent,
+        "ramPercent": ram_percent,
+        "ramUsedGB": ram_used_gb,
+        "ramTotalGB": ram_total_gb,
+        "diskFreeGB": d_free_r,
+        "diskUsedGB": d_used_r,
+        "diskTotalGB": d_total_r
+    })
+}
+
+pub fn top_processes(limit: usize) -> Vec<Value> {
+    let mut sys = match sys_mutex().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut list: Vec<_> = sys.processes().iter().collect();
+    list.sort_by(|a, b| b.1.memory().cmp(&a.1.memory()));
+    list.into_iter()
+        .take(limit)
+        .map(|(pid, p)| {
+            json!({
+                "pid": pid.as_u32(),
+                "name": p.name().to_string_lossy().to_string(),
+                "memoryMB": (p.memory() as f64 / 1_048_576.0).round() as u64,
+                "cpu": (p.cpu_usage() * 10.0).round() / 10.0,
+            })
+        })
+        .collect()
+}
+
+pub fn kill_process(pid: u32) -> Value {
+    let mut sys = match sys_mutex().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let target = sysinfo::Pid::from_u32(pid);
+    if let Some(p) = sys.process(target) {
+        let name = p.name().to_string_lossy().to_string();
+        if p.kill() {
+            return json!({ "success": true, "pid": pid, "name": name });
+        }
+    }
+    json!({ "success": false, "error": format!("Impossible d'arrêter le processus {pid}.") })
+}
+
+/// Libère la mémoire inactive (EmptyWorkingSet) en excluant les processus système critiques.
+pub fn empty_working_sets() -> Value {
+    let before = get_metrics();
+    let before_mb = before["data"]["ramUsed"].as_u64().unwrap_or(0) / 1_048_576;
+
+    let excluded = [
+        "system",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "winlogon.exe",
+        "dwm.exe",
+        "vanguard-core.exe",
+        "msedgewebview2.exe",
+        "easyanticheat",
+        "battleye",
+        "vgk.sys",
+    ];
+
+    let mut trimmed = 0u32;
+    let mut sys = match sys_mutex().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let pids: Vec<(u32, String)> = sys
+        .processes()
+        .iter()
+        .map(|(pid, p)| (pid.as_u32(), p.name().to_string_lossy().to_lowercase()))
+        .collect();
+    drop(sys);
+
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+        };
+        for (pid, name) in pids {
+            if pid <= 4 || excluded.iter().any(|e| name.contains(e)) {
+                continue;
+            }
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid) {
+                if K32EmptyWorkingSet(handle).as_bool() {
+                    trimmed += 1;
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    let after = get_metrics();
+    let after_mb = after["data"]["ramUsed"].as_u64().unwrap_or(0) / 1_048_576;
+    let freed_mb = before_mb.saturating_sub(after_mb);
+
+    json!({
+        "success": true,
+        "freedMB": freed_mb,
+        "trimmedProcesses": trimmed,
+        "beforeMB": before_mb,
+        "afterMB": after_mb,
+        "message": if freed_mb > 0 {
+            format!("{freed_mb} Mo libérés sur {trimmed} processus.")
+        } else {
+            format!("Mémoire déjà optimisée ({trimmed} processus vérifiés).")
+        }
+    })
+}
+
+pub fn get_hardware_info() -> Value {
+    let cell = HW_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+
+    let mut sys = match sys_mutex().lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    sys.refresh_cpu_all();
+    sys.refresh_memory();
+    let cpu_name = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .unwrap_or_else(|| "Processeur Windows".into());
+    let cpu_cores = sys.cpus().len();
+    let ram_total_gb = (sys.total_memory() as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
+    let os_name = System::long_os_version().unwrap_or_else(|| "Windows".into());
+    drop(sys);
+
+    // Détection GPU + BIOS + RAM rapide en un seul appel PowerShell caché
+    let ps = r#"
+$gpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 Name, DriverVersion, AdapterRAM
+$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1 SMBIOSBIOSVersion, Manufacturer
+$board = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 Product, Manufacturer
+$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 EstimatedChargeRemaining
+@{
+  gpuName = if($gpu){$gpu.Name}else{''}
+  gpuDriver = if($gpu){$gpu.DriverVersion}else{''}
+  gpuVramGB = if($gpu -and $gpu.AdapterRAM){[math]::Round($gpu.AdapterRAM/1GB,1)}else{0}
+  biosVersion = if($bios){$bios.SMBIOSBIOSVersion}else{''}
+  motherboard = if($board){"$($board.Manufacturer) $($board.Product)".Trim()}else{''}
+  isLaptop = [bool]($null -ne $bat)
+} | ConvertTo-Json -Compress
+"#;
+    let extra: Value = win_util::run_ps(ps)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+
+    let is_laptop = extra.get("isLaptop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let info = json!({
+        "success": true,
+        "cpu": cpu_name,
+        "cpuName": cpu_name,
+        "cpuCores": cpu_cores,
+        "ramTotalGB": ram_total_gb,
+        "os": os_name,
+        "gpu": extra.get("gpuName").and_then(|v| v.as_str()).unwrap_or(""),
+        "gpuName": extra.get("gpuName").and_then(|v| v.as_str()).unwrap_or(""),
+        "gpuDriver": extra.get("gpuDriver").and_then(|v| v.as_str()).unwrap_or(""),
+        "gpuVramGB": extra.get("gpuVramGB").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        "biosVersion": extra.get("biosVersion").and_then(|v| v.as_str()).unwrap_or(""),
+        "motherboard": extra.get("motherboard").and_then(|v| v.as_str()).unwrap_or(""),
+        "isLaptop": is_laptop
+    });
+
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(info.clone());
+    }
+    info
+}
+
+pub fn get_power_plans() -> Value {
+    let hw = get_hardware_info();
+    let is_laptop = hw.get("isLaptop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let Ok(out) = win_util::run_output("powercfg", &["/list"]) else {
+        return json!({ "success": false, "isLaptop": is_laptop, "plans": [] });
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut plans = Vec::new();
+    for line in text.lines() {
+        if let Some(pos) = line.find("GUID:") {
+            let rest = line[pos + 5..].trim();
+            let parts: Vec<&str> = rest.splitn(2, ' ').collect();
+            if parts.len() == 2 {
+                let guid = parts[0].trim().to_string();
+                let name = parts[1]
+                    .trim()
+                    .trim_end_matches('*')
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .to_string();
+                let active = line.trim_end().ends_with('*');
+                plans.push(json!({ "guid": guid, "name": name, "active": active }));
+            }
+        }
+    }
+    json!({ "success": true, "isLaptop": is_laptop, "plans": plans })
+}
+
+pub fn set_power_plan(guid: &str) -> Value {
+    let clean: String = guid
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == '-')
+        .collect();
+    if clean.len() < 32 {
+        return json!({ "success": false, "error": "GUID de plan invalide." });
+    }
+    match win_util::run_output("powercfg", &["/setactive", &clean]) {
+        Ok(o) if o.status.success() => json!({ "success": true, "guid": clean }),
+        _ => json!({ "success": false, "error": "Échec d'activation du plan d'alimentation." }),
+    }
+}

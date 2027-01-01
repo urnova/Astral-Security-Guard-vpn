@@ -861,7 +861,6 @@ export default function SettingsTab({
                     <div className="setting-title">Langue de l'interface</div>
                     <div className="setting-desc">Français (système)</div>
                   </div>
-                  <span className="chip idle">FR</span>
                 </div>
               </div>
             </div>
@@ -1566,6 +1565,36 @@ export default function SettingsTab({
                   ))}
                 </div>
               )}
+              <div
+                style={{
+                  borderTop: '1px solid var(--line)',
+                  paddingTop: 16,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>Support & signalement</div>
+                <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.5 }}>
+                  Signalez un bug ou contactez l'équipe Astral Technologie. Aucun diagnostic n'est envoyé sans votre action explicite.
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => api?.openExternal?.('https://vanguardcore.astraltechnologie.fr/')}
+                  >
+                    Site officiel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => api?.openExternal?.('https://www.astraltechnologie.fr/')}
+                  >
+                    Centre Support Astral
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -1724,7 +1753,7 @@ export default function SettingsTab({
                   color: 'var(--dim)',
                 }}
               >
-                <span>Moteur : Windows Security API</span>
+                <span>Noyau : Rust natif · WebView2</span>
                 <span>·</span>
                 <span>Pilote : Wintun x64</span>
                 <span>·</span>

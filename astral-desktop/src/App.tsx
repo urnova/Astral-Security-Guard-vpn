@@ -14,7 +14,6 @@ import AppTitlebar from './components/AppTitlebar';
 import OnboardingWizard, { OnboardingData } from './components/OnboardingWizard';
 import UpdateModal from './components/UpdateModal';
 import DownloadScanModal from './components/DownloadScanModal';
-import { ShieldAlert } from 'lucide-react';
 import { SystemProvider } from './context/SystemContext';
 
 const api = (window as any).vanguard;

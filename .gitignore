@@ -3,6 +3,9 @@
 # compiled output
 dist
 dist-electron
+dist-release
+astral-desktop/src-rust/target/
+astral-desktop/dist-release/
 release
 build
 !astral-desktop/build/

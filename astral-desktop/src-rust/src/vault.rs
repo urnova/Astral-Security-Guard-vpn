@@ -1,0 +1,1099 @@
+// Vanguard Vault — Implémentation Rust compatible bit-à-bit avec le format binaire VGV1 (libsodium).
+// - En-tête : 'VGV1' | ver(2B BE) | vaultId(16B) | flags(1B) | reserved(9B) | Slot(s) 99B
+// - KDF : Argon2id v1.3 + séparation de domaine BLAKE2b (crypto_kdf_derive_from_key)
+// - Enveloppe clé maîtresse : XChaCha20-Poly1305-IETF
+// - Flux fichiers & index : crypto_secretstream_xchacha20poly1305 (exact libsodium)
+
+use crate::{profile, win_util};
+use argon2::{Algorithm, Argon2, Params, Version};
+use blake2::digest::Mac;
+use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::{ChaCha20, hchacha};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use poly1305::Poly1305;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use zeroize::Zeroize;
+
+pub const MAGIC_BYTES: &[u8; 4] = b"VGV1";
+pub const FORMAT_VERSION: u16 = 1;
+pub const HEADER_PREFIX_SIZE: usize = 32;
+#[allow(dead_code)]
+pub const SLOT_METADATA_SIZE: usize = 27;
+pub const SLOT_SIZE: usize = 99;
+pub const SLOT_TYPE_PASSWORD: u8 = 0x01;
+pub const SLOT_TYPE_RECOVERY: u8 = 0x02;
+pub const KDF_ALG_ARGON2ID: u8 = 0x02;
+pub const AEAD_ALG_XCHACHA20_POLY1305: u8 = 0x01;
+
+pub const STREAM_HEADER_BYTES: usize = 24;
+pub const STREAM_ABYTES: usize = 17;
+pub const STREAM_CHUNK_SIZE: usize = 65536;
+pub const TAG_MESSAGE: u8 = 0;
+pub const TAG_REKEY: u8 = 2;
+pub const TAG_FINAL: u8 = 3;
+pub const OBJECT_TYPE_PAYLOAD: u8 = 0x01;
+pub const OBJECT_TYPE_INDEX: u8 = 0x02;
+
+const MIN_OPSLIMIT: u32 = 1;
+const MAX_OPSLIMIT: u32 = 5;
+const MIN_MEMLIMIT: u32 = 8192;
+const MAX_MEMLIMIT: u32 = 256 * 1024 * 1024;
+const DEFAULT_OPSLIMIT: u32 = 2;
+const DEFAULT_MEMLIMIT: u32 = 64 * 1024 * 1024;
+
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+#[derive(Debug, Clone)]
+pub struct VaultSlot {
+    pub slot_type: u8,
+    pub kdf_alg: u8,
+    pub opslimit: u32,
+    pub memlimit: u32,
+    pub salt: [u8; 16],
+    pub aead_alg: u8,
+    pub nonce: [u8; 24],
+    pub wrapped_key: [u8; 48],
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultHeader {
+    pub format_version: u16,
+    pub vault_id: [u8; 16],
+    pub flags: u8,
+    pub password_slot: VaultSlot,
+    pub recovery_slot: Option<VaultSlot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileEntry {
+    pub id: String,
+    pub virtual_path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub created_at: String,
+    pub modified_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultIndexData {
+    pub format_version: u32,
+    pub vault_id: String,
+    pub generation: u64,
+    pub last_tx_id: String,
+    pub updated_at: String,
+    pub files: Vec<VaultFileEntry>,
+}
+
+struct ActiveSession {
+    vault_root: PathBuf,
+    vault_id: String,
+    vault_id_bytes: [u8; 16],
+    header: VaultHeader,
+    master_key: [u8; 32],
+    meta_key: [u8; 32],
+    data_key: [u8; 32],
+    index: VaultIndexData,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+        self.meta_key.zeroize();
+        self.data_key.zeroize();
+    }
+}
+
+static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
+
+fn validate_kdf(opslimit: u32, memlimit: u32) -> Result<(), String> {
+    if !(MIN_OPSLIMIT..=MAX_OPSLIMIT).contains(&opslimit) {
+        return Err(format!("opslimit hors bornes : {opslimit}"));
+    }
+    if !(MIN_MEMLIMIT..=MAX_MEMLIMIT).contains(&memlimit) {
+        return Err(format!("memlimit hors bornes : {memlimit}"));
+    }
+    Ok(())
+}
+
+pub fn derive_argon2id(secret: &[u8], salt: &[u8; 16], opslimit: u32, memlimit: u32) -> Result<[u8; 32], String> {
+    validate_kdf(opslimit, memlimit)?;
+    let m_kib = (memlimit / 1024).max(8);
+    let params = Params::new(m_kib, opslimit, 1, Some(32)).map_err(|e| e.to_string())?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon
+        .hash_password_into(secret, salt, &mut out)
+        .map_err(|e| format!("Échec Argon2id : {e}"))?;
+    Ok(out)
+}
+
+/// Compatible exact libsodium `crypto_kdf_derive_from_key(32, subkey_id, context, master_key)`
+/// via BLAKE2b-256 keyed avec salt=[subkey_id_le(8),0..0] et personal=[context(8),0..0].
+pub fn derive_subkey(master_key: &[u8; 32], subkey_id: u64, context: &[u8; 8]) -> [u8; 32] {
+    type Blake2bMac256 = blake2::Blake2bMac<blake2::digest::consts::U32>;
+
+    let mut salt = [0u8; 16];
+    salt[..8].copy_from_slice(&subkey_id.to_le_bytes());
+    let mut personal = [0u8; 16];
+    personal[..8].copy_from_slice(context);
+
+    let mac = Blake2bMac256::new_with_salt_and_personal(master_key, &salt, &personal)
+        .expect("BLAKE2b KDF params");
+    let res = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&res);
+    out
+}
+
+pub fn build_header_prefix(vault_id: &[u8; 16], flags: u8, version: u16) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(MAGIC_BYTES);
+    p[4..6].copy_from_slice(&version.to_be_bytes());
+    p[6..22].copy_from_slice(vault_id);
+    p[22] = flags;
+    p
+}
+
+pub fn build_slot_aad(vault_id: &[u8; 16], slot: &VaultSlot, version: u16) -> [u8; 59] {
+    let mut aad = [0u8; 59];
+    aad[0..4].copy_from_slice(MAGIC_BYTES);
+    aad[4..6].copy_from_slice(&version.to_be_bytes());
+    aad[6..22].copy_from_slice(vault_id);
+    // bytes 22..32 restent à 0x00 (découplage flags)
+    let mut o = 32;
+    aad[o] = slot.slot_type; o += 1;
+    aad[o] = slot.kdf_alg; o += 1;
+    aad[o..o + 4].copy_from_slice(&slot.opslimit.to_be_bytes()); o += 4;
+    aad[o..o + 4].copy_from_slice(&slot.memlimit.to_be_bytes()); o += 4;
+    aad[o..o + 16].copy_from_slice(&slot.salt); o += 16;
+    aad[o] = slot.aead_alg;
+    aad
+}
+
+fn serialize_slot(s: &VaultSlot) -> [u8; SLOT_SIZE] {
+    let mut b = [0u8; SLOT_SIZE];
+    let mut o = 0;
+    b[o] = s.slot_type; o += 1;
+    b[o] = s.kdf_alg; o += 1;
+    b[o..o + 4].copy_from_slice(&s.opslimit.to_be_bytes()); o += 4;
+    b[o..o + 4].copy_from_slice(&s.memlimit.to_be_bytes()); o += 4;
+    b[o..o + 16].copy_from_slice(&s.salt); o += 16;
+    b[o] = s.aead_alg; o += 1;
+    b[o..o + 24].copy_from_slice(&s.nonce); o += 24;
+    b[o..o + 48].copy_from_slice(&s.wrapped_key);
+    b
+}
+
+pub fn serialize_header(h: &VaultHeader) -> Vec<u8> {
+    let has_rec = h.recovery_slot.is_some();
+    let flags = (h.flags & 0xFC) | 0x01 | if has_rec { 0x02 } else { 0x00 };
+    let mut out = Vec::with_capacity(32 + SLOT_SIZE * if has_rec { 2 } else { 1 });
+    out.extend_from_slice(&build_header_prefix(&h.vault_id, flags, h.format_version));
+    out.extend_from_slice(&serialize_slot(&h.password_slot));
+    if let Some(ref rec) = h.recovery_slot {
+        out.extend_from_slice(&serialize_slot(rec));
+    }
+    out
+}
+
+fn parse_slot(buf: &[u8], expected: u8) -> Result<VaultSlot, String> {
+    if buf.len() != SLOT_SIZE {
+        return Err("Taille de slot invalide.".into());
+    }
+    if buf[0] != expected {
+        return Err(format!("Type de slot inattendu : {}", buf[0]));
+    }
+    if buf[1] != KDF_ALG_ARGON2ID {
+        return Err(format!("KDF non supporté : {}", buf[1]));
+    }
+    let opslimit = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
+    let memlimit = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&buf[10..26]);
+    if buf[26] != AEAD_ALG_XCHACHA20_POLY1305 {
+        return Err("AEAD non supporté.".into());
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&buf[27..51]);
+    let mut wrapped_key = [0u8; 48];
+    wrapped_key.copy_from_slice(&buf[51..99]);
+    Ok(VaultSlot {
+        slot_type: buf[0],
+        kdf_alg: buf[1],
+        opslimit,
+        memlimit,
+        salt,
+        aead_alg: buf[26],
+        nonce,
+        wrapped_key,
+    })
+}
+
+pub fn deserialize_header(raw: &[u8]) -> Result<VaultHeader, String> {
+    if raw.len() < HEADER_PREFIX_SIZE + SLOT_SIZE {
+        return Err("En-tête VGV1 tronqué ou corrompu.".into());
+    }
+    if &raw[0..4] != MAGIC_BYTES {
+        return Err("Signature magique VGV1 invalide.".into());
+    }
+    let version = u16::from_be_bytes([raw[4], raw[5]]);
+    if version != FORMAT_VERSION {
+        return Err(format!("Version de format non supportée : {version}"));
+    }
+    let mut vault_id = [0u8; 16];
+    vault_id.copy_from_slice(&raw[6..22]);
+    let flags = raw[22];
+    if flags & 0x01 == 0 {
+        return Err("Slot mot de passe manquant.".into());
+    }
+    let password_slot = parse_slot(&raw[32..32 + SLOT_SIZE], SLOT_TYPE_PASSWORD)?;
+    let recovery_slot = if flags & 0x02 != 0 {
+        if raw.len() < 32 + SLOT_SIZE * 2 {
+            return Err("Slot de récupération tronqué.".into());
+        }
+        Some(parse_slot(&raw[32 + SLOT_SIZE..32 + SLOT_SIZE * 2], SLOT_TYPE_RECOVERY)?)
+    } else {
+        None
+    };
+    Ok(VaultHeader {
+        format_version: version,
+        vault_id,
+        flags,
+        password_slot,
+        recovery_slot,
+    })
+}
+
+pub fn wrap_master_key(master_key: &[u8; 32], kek: &[u8; 32], nonce: &[u8; 24], aad: &[u8]) -> Result<[u8; 48], String> {
+    let cipher = XChaCha20Poly1305::new(kek.into());
+    let ct = cipher
+        .encrypt(XNonce::from_slice(nonce), Payload { msg: master_key, aad })
+        .map_err(|_| "Échec chiffrement enveloppe.".to_string())?;
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&ct);
+    Ok(out)
+}
+
+pub fn unwrap_master_key(wrapped: &[u8; 48], kek: &[u8; 32], nonce: &[u8; 24], aad: &[u8]) -> Result<[u8; 32], String> {
+    let cipher = XChaCha20Poly1305::new(kek.into());
+    let pt = cipher
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: wrapped, aad })
+        .map_err(|_| "Mot de passe incorrect ou en-tête altéré.".to_string())?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&pt);
+    Ok(out)
+}
+
+pub fn build_stream_aad(vault_id: &[u8; 16], file_id: &[u8; 16], object_type: u8, version: u16) -> [u8; 35] {
+    let mut aad = [0u8; 35];
+    aad[0..16].copy_from_slice(vault_id);
+    aad[16..32].copy_from_slice(file_id);
+    aad[32] = object_type;
+    aad[33..35].copy_from_slice(&version.to_be_bytes());
+    aad
+}
+
+// ── Implémentation exacte libsodium crypto_secretstream_xchacha20poly1305 ──
+struct SecretStreamState {
+    key: [u8; 32],
+    nonce: [u8; 12], // [counter_le(4), inonce(8)]
+}
+
+impl Drop for SecretStreamState {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.nonce.zeroize();
+    }
+}
+
+impl SecretStreamState {
+    fn init(master_subkey: &[u8; 32], header: &[u8; 24]) -> Self {
+        let k_arr = chacha20::Key::from_slice(master_subkey);
+        let n16 = chacha20::XNonce::from_slice(&[0u8; 24]);
+        let mut h_in = [0u8; 16];
+        h_in.copy_from_slice(&header[..16]);
+        let _ = n16;
+        let subkey = hchacha::<chacha20::cipher::consts::U10>(k_arr, h_in.as_slice().into());
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&subkey);
+        let mut nonce = [0u8; 12];
+        nonce[0..4].copy_from_slice(&1u32.to_le_bytes());
+        nonce[4..12].copy_from_slice(&header[16..24]);
+        Self { key, nonce }
+    }
+
+    fn pad16(len: usize) -> &'static [u8] {
+        static ZEROS: [u8; 16] = [0u8; 16];
+        let rem = len % 16;
+        if rem == 0 { &[] } else { &ZEROS[..16 - rem] }
+    }
+
+    fn pad_libsodium_ct(mlen: usize) -> &'static [u8] {
+        // Libsodium historical formula: (0x10 - 64 + mlen) & 0x0f == mlen & 0x0f
+        static ZEROS: [u8; 16] = [0u8; 16];
+        &ZEROS[..(mlen & 0x0f)]
+    }
+
+    fn rekey(&mut self) {
+        let mut buf = [0u8; 40];
+        buf[..32].copy_from_slice(&self.key);
+        buf[32..40].copy_from_slice(&self.nonce[4..12]);
+        let mut c = ChaCha20::new(self.key.as_slice().into(), self.nonce.as_slice().into());
+        c.apply_keystream(&mut buf);
+        self.key.copy_from_slice(&buf[..32]);
+        self.nonce[4..12].copy_from_slice(&buf[32..40]);
+        self.nonce[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf.zeroize();
+    }
+
+    fn push_chunk(&mut self, msg: &[u8], ad: &[u8], tag: u8) -> Vec<u8> {
+        let mut c = ChaCha20::new(self.key.as_slice().into(), self.nonce.as_slice().into());
+        let mut poly_key = [0u8; 32];
+        c.apply_keystream(&mut poly_key);
+        c.seek(64u32);
+
+        let mut tag_block = [0u8; 64];
+        tag_block[0] = tag;
+        c.apply_keystream(&mut tag_block);
+
+        let mut ct = vec![0u8; 1 + msg.len() + 16];
+        ct[0] = tag_block[0];
+        let m_end = 1 + msg.len();
+        ct[1..m_end].copy_from_slice(msg);
+        c.apply_keystream(&mut ct[1..m_end]);
+
+        let mut acc = Vec::with_capacity(ad.len() + 16 + 64 + msg.len() + 16 + 16);
+        acc.extend_from_slice(ad);
+        acc.extend_from_slice(Self::pad16(ad.len()));
+        acc.extend_from_slice(&tag_block);
+        acc.extend_from_slice(&ct[1..m_end]);
+        acc.extend_from_slice(Self::pad_libsodium_ct(msg.len()));
+        acc.extend_from_slice(&(ad.len() as u64).to_le_bytes());
+        acc.extend_from_slice(&((64 + msg.len()) as u64).to_le_bytes());
+        let mac = Poly1305::new(poly_key.as_slice().into()).compute_unpadded(&acc);
+        ct[m_end..m_end + 16].copy_from_slice(&mac);
+
+        for i in 0..8 {
+            self.nonce[4 + i] ^= mac[i];
+        }
+        let ctr = u32::from_le_bytes([self.nonce[0], self.nonce[1], self.nonce[2], self.nonce[3]]);
+        let next_ctr = ctr.wrapping_add(1);
+        self.nonce[0..4].copy_from_slice(&next_ctr.to_le_bytes());
+        if (tag & TAG_REKEY) != 0 || next_ctr == 0 {
+            self.rekey();
+        }
+        poly_key.zeroize();
+        ct
+    }
+
+    fn pull_chunk(&mut self, ct: &[u8], ad: &[u8]) -> Result<(Vec<u8>, u8), String> {
+        if ct.len() < STREAM_ABYTES {
+            return Err("Bloc secretstream trop court.".into());
+        }
+        let m_len = ct.len() - STREAM_ABYTES;
+        let mac_in = &ct[ct.len() - 16..];
+
+        let mut c = ChaCha20::new(self.key.as_slice().into(), self.nonce.as_slice().into());
+        let mut poly_key = [0u8; 32];
+        c.apply_keystream(&mut poly_key);
+        c.seek(64u32);
+
+        let mut tag_block = [0u8; 64];
+        tag_block[0] = ct[0];
+        let mut pad_ks = [0u8; 64];
+        c.apply_keystream(&mut pad_ks);
+        let tag = ct[0] ^ pad_ks[0];
+        tag_block[1..64].copy_from_slice(&pad_ks[1..64]);
+
+        let mut acc = Vec::with_capacity(ad.len() + 16 + 64 + m_len + 16 + 16);
+        acc.extend_from_slice(ad);
+        acc.extend_from_slice(Self::pad16(ad.len()));
+        acc.extend_from_slice(&tag_block);
+        acc.extend_from_slice(&ct[1..1 + m_len]);
+        acc.extend_from_slice(Self::pad_libsodium_ct(m_len));
+        acc.extend_from_slice(&(ad.len() as u64).to_le_bytes());
+        acc.extend_from_slice(&((64 + m_len) as u64).to_le_bytes());
+        let mac = Poly1305::new(poly_key.as_slice().into()).compute_unpadded(&acc);
+        if mac.as_slice() != mac_in {
+            poly_key.zeroize();
+            return Err("Échec d'authentification Secretstream (MAC invalide).".into());
+        }
+
+        let mut msg = ct[1..1 + m_len].to_vec();
+        c.apply_keystream(&mut msg);
+
+        for i in 0..8 {
+            self.nonce[4 + i] ^= mac[i];
+        }
+        let ctr = u32::from_le_bytes([self.nonce[0], self.nonce[1], self.nonce[2], self.nonce[3]]);
+        let next_ctr = ctr.wrapping_add(1);
+        self.nonce[0..4].copy_from_slice(&next_ctr.to_le_bytes());
+        if (tag & TAG_REKEY) != 0 || next_ctr == 0 {
+            self.rekey();
+        }
+        poly_key.zeroize();
+        Ok((msg, tag))
+    }
+}
+
+pub fn encrypt_buffer_stream(plaintext: &[u8], subkey: &[u8; 32], aad: &[u8; 35]) -> Vec<u8> {
+    let mut header = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut header);
+    let mut st = SecretStreamState::init(subkey, &header);
+    let mut out = Vec::with_capacity(24 + plaintext.len() + 32);
+    out.extend_from_slice(&header);
+
+    if plaintext.is_empty() {
+        let ct = st.push_chunk(&[], aad, TAG_FINAL);
+        out.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+        out.extend_from_slice(&ct);
+        return out;
+    }
+
+    let total = plaintext.len();
+    let mut off = 0;
+    while off < total {
+        let end = (off + STREAM_CHUNK_SIZE).min(total);
+        let tag = if end >= total { TAG_FINAL } else { TAG_MESSAGE };
+        let ct = st.push_chunk(&plaintext[off..end], aad, tag);
+        out.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+        out.extend_from_slice(&ct);
+        off = end;
+    }
+    out
+}
+
+pub fn decrypt_buffer_stream(ciphertext: &[u8], subkey: &[u8; 32], aad: &[u8; 35]) -> Result<Vec<u8>, String> {
+    if ciphertext.len() < STREAM_HEADER_BYTES + 4 + STREAM_ABYTES {
+        return Err("Flux chiffré trop court.".into());
+    }
+    let mut header = [0u8; 24];
+    header.copy_from_slice(&ciphertext[..24]);
+    let mut st = SecretStreamState::init(subkey, &header);
+
+    let mut off = 24usize;
+    let mut out = Vec::new();
+    let mut saw_final = false;
+    while off < ciphertext.len() {
+        if saw_final {
+            return Err("Données surnuméraires après TAG_FINAL.".into());
+        }
+        if off + 4 > ciphertext.len() {
+            return Err("Longueur de trame tronquée.".into());
+        }
+        let len = u32::from_be_bytes([ciphertext[off], ciphertext[off + 1], ciphertext[off + 2], ciphertext[off + 3]]) as usize;
+        off += 4;
+        if !(STREAM_ABYTES..=STREAM_CHUNK_SIZE + STREAM_ABYTES).contains(&len) || off + len > ciphertext.len() {
+            return Err("Trame secretstream invalide.".into());
+        }
+        let (pt, tag) = st.pull_chunk(&ciphertext[off..off + len], aad)?;
+        off += len;
+        out.extend_from_slice(&pt);
+        if tag == TAG_FINAL {
+            saw_final = true;
+        } else if tag != TAG_MESSAGE && tag != TAG_REKEY {
+            return Err(format!("Tag secretstream non supporté : {tag}"));
+        }
+    }
+    if !saw_final {
+        return Err("Flux tronqué : TAG_FINAL manquant.".into());
+    }
+    Ok(out)
+}
+
+fn crc32_ieee(buf: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in buf {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+pub fn encode_recovery_key(key: &[u8; 32]) -> String {
+    let mut bits = 0u32;
+    let mut bit_count = 0u32;
+    let mut payload = String::with_capacity(56);
+    for &b in key {
+        bits = (bits << 8) | b as u32;
+        bit_count += 8;
+        while bit_count >= 5 {
+            bit_count -= 5;
+            payload.push(CROCKFORD[((bits >> bit_count) & 0x1F) as usize] as char);
+        }
+    }
+    if bit_count > 0 {
+        payload.push(CROCKFORD[((bits << (5 - bit_count)) & 0x1F) as usize] as char);
+    }
+    let crc20 = (crc32_ieee(key) >> 12) & 0xFFFFF;
+    for shift in [15, 10, 5, 0] {
+        payload.push(CROCKFORD[((crc20 >> shift) & 0x1F) as usize] as char);
+    }
+    payload
+        .as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+pub fn decode_recovery_key(formatted: &str) -> Result<[u8; 32], String> {
+    let norm: String = formatted
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            x => x,
+        })
+        .collect();
+    if norm.len() != 56 {
+        return Err("Longueur de clé de secours invalide (56 caractères attendus).".into());
+    }
+    let pos = |c: char| CROCKFORD.iter().position(|&x| x as char == c);
+    let mut bits = 0u32;
+    let mut bit_count = 0u32;
+    let mut raw = Vec::with_capacity(32);
+    for c in norm[..52].chars() {
+        let v = pos(c).ok_or_else(|| format!("Caractère invalide : {c}"))? as u32;
+        bits = (bits << 5) | v;
+        bit_count += 5;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            raw.push(((bits >> bit_count) & 0xFF) as u8);
+        }
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw[..32]);
+    let mut chk = 0u32;
+    for c in norm[52..56].chars() {
+        let v = pos(c).ok_or_else(|| format!("Caractère checksum invalide : {c}"))? as u32;
+        chk = (chk << 5) | v;
+    }
+    let expected = (crc32_ieee(&key) >> 12) & 0xFFFFF;
+    if chk != expected {
+        return Err("Somme de contrôle de la clé de secours invalide.".into());
+    }
+    Ok(key)
+}
+
+fn uuid_to_bytes(s: &str) -> Result<[u8; 16], String> {
+    let clean: String = s.chars().filter(|c| *c != '-').collect();
+    let v = hex::decode(clean).map_err(|_| "UUID invalide.")?;
+    if v.len() != 16 {
+        return Err("UUID invalide.".into());
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&v);
+    Ok(out)
+}
+
+fn bytes_to_uuid(b: &[u8; 16]) -> String {
+    let h = hex::encode(b);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+fn default_vault_dir() -> PathBuf {
+    let docs = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Documents")
+        .join("VanguardVault");
+    docs
+}
+
+pub fn get_default_path() -> Value {
+    json!({ "success": true, "path": default_vault_dir().to_string_lossy().to_string() })
+}
+
+pub fn get_known_vaults() -> Value {
+    let p = profile::load_profile();
+    let list = p.get("knownVaults").cloned().unwrap_or_else(|| json!([]));
+    json!({ "success": true, "vaults": list })
+}
+
+fn remember_vault(path: &str, vault_id: &str) {
+    let p = profile::load_profile();
+    let mut arr = p.get("knownVaults").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    arr.retain(|v| v["path"].as_str() != Some(path));
+    arr.insert(0, json!({ "path": path, "vaultId": vault_id, "lastOpened": chrono::Utc::now().to_rfc3339() }));
+    arr.truncate(10);
+    profile::save_profile_patch(&json!({ "knownVaults": arr }));
+}
+
+pub fn get_status() -> Value {
+    let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some(s) => json!({
+            "success": true,
+            "isOpen": true,
+            "unlocked": true,
+            "vaultRoot": s.vault_root.to_string_lossy().to_string(),
+            "vaultId": s.vault_id,
+            "hasRecoveryKey": s.header.recovery_slot.is_some(),
+            "files": s.index.files,
+            "fileCount": s.index.files.len()
+        }),
+        None => json!({
+            "success": true,
+            "isOpen": false,
+            "unlocked": false,
+            "vaultRoot": Value::Null,
+            "files": [],
+            "fileCount": 0
+        }),
+    }
+}
+
+pub fn create_vault(vault_root: &str, password: &str, with_recovery: bool) -> Value {
+    let root = PathBuf::from(vault_root);
+    if root.exists() {
+        if let Ok(mut rd) = fs::read_dir(&root) {
+            if rd.next().is_some() {
+                return json!({ "success": false, "error": "Le dossier cible n'est pas vide." });
+            }
+        }
+    } else if let Err(e) = fs::create_dir_all(&root) {
+        return json!({ "success": false, "error": e.to_string() });
+    }
+
+    let mut vault_id = [0u8; 16];
+    let mut master_key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut vault_id);
+    rand::thread_rng().fill_bytes(&mut master_key);
+
+    let mut salt_p = [0u8; 16];
+    let mut nonce_p = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut salt_p);
+    rand::thread_rng().fill_bytes(&mut nonce_p);
+    let kek_p = match derive_argon2id(password.as_bytes(), &salt_p, DEFAULT_OPSLIMIT, DEFAULT_MEMLIMIT) {
+        Ok(k) => k,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+    let mut pw_slot = VaultSlot {
+        slot_type: SLOT_TYPE_PASSWORD,
+        kdf_alg: KDF_ALG_ARGON2ID,
+        opslimit: DEFAULT_OPSLIMIT,
+        memlimit: DEFAULT_MEMLIMIT,
+        salt: salt_p,
+        aead_alg: AEAD_ALG_XCHACHA20_POLY1305,
+        nonce: nonce_p,
+        wrapped_key: [0u8; 48],
+    };
+    let aad_p = build_slot_aad(&vault_id, &pw_slot, FORMAT_VERSION);
+    pw_slot.wrapped_key = match wrap_master_key(&master_key, &kek_p, &nonce_p, &aad_p) {
+        Ok(w) => w,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+
+    let mut recovery_formatted = None;
+    let rec_slot = if with_recovery {
+        let mut rec_raw = [0u8; 32];
+        let mut salt_r = [0u8; 16];
+        let mut nonce_r = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut rec_raw);
+        rand::thread_rng().fill_bytes(&mut salt_r);
+        rand::thread_rng().fill_bytes(&mut nonce_r);
+        let kek_r = match derive_argon2id(&rec_raw, &salt_r, DEFAULT_OPSLIMIT, DEFAULT_MEMLIMIT) {
+            Ok(k) => k,
+            Err(e) => return json!({ "success": false, "error": e }),
+        };
+        let mut rs = VaultSlot {
+            slot_type: SLOT_TYPE_RECOVERY,
+            kdf_alg: KDF_ALG_ARGON2ID,
+            opslimit: DEFAULT_OPSLIMIT,
+            memlimit: DEFAULT_MEMLIMIT,
+            salt: salt_r,
+            aead_alg: AEAD_ALG_XCHACHA20_POLY1305,
+            nonce: nonce_r,
+            wrapped_key: [0u8; 48],
+        };
+        let aad_r = build_slot_aad(&vault_id, &rs, FORMAT_VERSION);
+        rs.wrapped_key = match wrap_master_key(&master_key, &kek_r, &nonce_r, &aad_r) {
+            Ok(w) => w,
+            Err(e) => return json!({ "success": false, "error": e }),
+        };
+        recovery_formatted = Some(encode_recovery_key(&rec_raw));
+        Some(rs)
+    } else {
+        None
+    };
+
+    let flags = 0x01 | if rec_slot.is_some() { 0x02 } else { 0x00 };
+    let header = VaultHeader {
+        format_version: FORMAT_VERSION,
+        vault_id,
+        flags,
+        password_slot: pw_slot,
+        recovery_slot: rec_slot,
+    };
+    let h_bytes = serialize_header(&header);
+    let _ = fs::write(root.join("vault.header"), &h_bytes);
+    let _ = fs::write(root.join("vault.header.bak"), &h_bytes);
+    let _ = fs::create_dir_all(root.join("blobs"));
+    let _ = fs::create_dir_all(root.join("staging"));
+    let _ = fs::write(root.join("journal.log"), b"");
+
+    let meta_key = derive_subkey(&master_key, 1, b"vgv_meta");
+    let vault_id_str = bytes_to_uuid(&vault_id);
+    let index = VaultIndexData {
+        format_version: 1,
+        vault_id: vault_id_str.clone(),
+        generation: 1,
+        last_tx_id: uuid::Uuid::new_v4().to_string(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        files: vec![],
+    };
+    let idx_aad = build_stream_aad(&vault_id, &vault_id, OBJECT_TYPE_INDEX, 1);
+    let idx_enc = encrypt_buffer_stream(&serde_json::to_vec(&index).unwrap_or_default(), &meta_key, &idx_aad);
+    let _ = fs::write(root.join("index.enc"), &idx_enc);
+    let _ = fs::write(root.join("index.enc.bak"), &idx_enc);
+    master_key.zeroize();
+    remember_vault(vault_root, &vault_id_str);
+
+    json!({
+        "success": true,
+        "vaultId": vault_id_str,
+        "recoveryKeyFormatted": recovery_formatted
+    })
+}
+
+pub fn open_vault(vault_root: &str, password: Option<&str>, recovery_key: Option<&str>) -> Value {
+    let root = PathBuf::from(vault_root);
+    let raw = fs::read(root.join("vault.header"))
+        .or_else(|_| fs::read(root.join("vault.header.bak")));
+    let Ok(raw_bytes) = raw else {
+        return json!({ "success": false, "error": "Coffre introuvable (vault.header manquant)." });
+    };
+    let header = match deserialize_header(&raw_bytes) {
+        Ok(h) => h,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+
+    let master_key = if let Some(pw) = password {
+        if pw.is_empty() {
+            return json!({ "success": false, "error": "Mot de passe requis." });
+        }
+        let s = &header.password_slot;
+        let kek = match derive_argon2id(pw.as_bytes(), &s.salt, s.opslimit, s.memlimit) {
+            Ok(k) => k,
+            Err(e) => return json!({ "success": false, "error": e }),
+        };
+        let aad = build_slot_aad(&header.vault_id, s, header.format_version);
+        match unwrap_master_key(&s.wrapped_key, &kek, &s.nonce, &aad) {
+            Ok(mk) => mk,
+            Err(e) => return json!({ "success": false, "error": e }),
+        }
+    } else if let Some(rk_str) = recovery_key {
+        let Some(ref s) = header.recovery_slot else {
+            return json!({ "success": false, "error": "Aucune clé de secours configurée sur ce coffre." });
+        };
+        let rk_raw = match decode_recovery_key(rk_str) {
+            Ok(r) => r,
+            Err(e) => return json!({ "success": false, "error": e }),
+        };
+        let kek = match derive_argon2id(&rk_raw, &s.salt, s.opslimit, s.memlimit) {
+            Ok(k) => k,
+            Err(e) => return json!({ "success": false, "error": e }),
+        };
+        let aad = build_slot_aad(&header.vault_id, s, header.format_version);
+        match unwrap_master_key(&s.wrapped_key, &kek, &s.nonce, &aad) {
+            Ok(mk) => mk,
+            Err(e) => return json!({ "success": false, "error": e }),
+        }
+    } else {
+        return json!({ "success": false, "error": "Mot de passe ou clé de secours requis." });
+    };
+
+    let meta_key = derive_subkey(&master_key, 1, b"vgv_meta");
+    let data_key = derive_subkey(&master_key, 1, b"vgv_data");
+    let idx_aad = build_stream_aad(&header.vault_id, &header.vault_id, OBJECT_TYPE_INDEX, 1);
+    let idx_enc = fs::read(root.join("index.enc"))
+        .or_else(|_| fs::read(root.join("index.enc.bak")));
+    let Ok(idx_bytes) = idx_enc else {
+        return json!({ "success": false, "error": "Index du coffre introuvable." });
+    };
+    let idx_plain = match decrypt_buffer_stream(&idx_bytes, &meta_key, &idx_aad) {
+        Ok(p) => p,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+    let index: VaultIndexData = match serde_json::from_slice(&idx_plain) {
+        Ok(i) => i,
+        Err(e) => return json!({ "success": false, "error": format!("Index corrompu : {e}") }),
+    };
+    let vid = bytes_to_uuid(&header.vault_id);
+    remember_vault(vault_root, &vid);
+
+    {
+        let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(ActiveSession {
+            vault_root: root,
+            vault_id: vid,
+            vault_id_bytes: header.vault_id,
+            header,
+            master_key,
+            meta_key,
+            data_key,
+            index,
+        });
+    }
+    get_status()
+}
+
+pub fn lock_vault() -> Value {
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None; // Drop zeroizes keys
+    json!({ "success": true, "isOpen": false, "unlocked": false })
+}
+
+fn persist_index(s: &mut ActiveSession) -> Result<(), String> {
+    s.index.generation += 1;
+    s.index.last_tx_id = uuid::Uuid::new_v4().to_string();
+    s.index.updated_at = chrono::Utc::now().to_rfc3339();
+    let idx_aad = build_stream_aad(&s.vault_id_bytes, &s.vault_id_bytes, OBJECT_TYPE_INDEX, 1);
+    let enc = encrypt_buffer_stream(&serde_json::to_vec(&s.index).map_err(|e| e.to_string())?, &s.meta_key, &idx_aad);
+    let idx_path = s.vault_root.join("index.enc");
+    let bak_path = s.vault_root.join("index.enc.bak");
+    let tmp_path = s.vault_root.join("staging").join("index.enc.tmp");
+    let _ = fs::create_dir_all(s.vault_root.join("staging"));
+    fs::write(&tmp_path, &enc).map_err(|e| e.to_string())?;
+    if idx_path.exists() {
+        let _ = fs::copy(&idx_path, &bak_path);
+    }
+    fs::rename(&tmp_path, &idx_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn import_files(paths: &[String]) -> Value {
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_mut() else {
+        return json!({ "success": false, "error": "Coffre verrouillé." });
+    };
+    let mut imported = Vec::new();
+    for p_str in paths {
+        let p = Path::new(p_str);
+        let Ok(raw) = fs::read(p) else { continue };
+        let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+        let sha = hex::encode(Sha256::digest(&raw));
+        let mut blob_id = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut blob_id);
+        let blob_hex = hex::encode(blob_id);
+        let sub_dir = s.vault_root.join("blobs").join(&blob_hex[..2]);
+        let _ = fs::create_dir_all(&sub_dir);
+        let aad = build_stream_aad(&s.vault_id_bytes, &blob_id, OBJECT_TYPE_PAYLOAD, 1);
+        let enc = encrypt_buffer_stream(&raw, &s.data_key, &aad);
+        if fs::write(sub_dir.join(format!("{blob_hex}.enc")), enc).is_err() {
+            continue;
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = VaultFileEntry {
+            id: blob_hex,
+            virtual_path: fname,
+            size: raw.len() as u64,
+            sha256: sha,
+            created_at: now.clone(),
+            modified_at: now,
+        };
+        imported.push(entry.clone());
+        s.index.files.push(entry);
+    }
+    if let Err(e) = persist_index(s) {
+        return json!({ "success": false, "error": e });
+    }
+    json!({ "success": true, "imported": imported, "files": s.index.files })
+}
+
+pub fn extract_file(virtual_path: &str, dest_path: &str) -> Value {
+    let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_ref() else {
+        return json!({ "success": false, "error": "Coffre verrouillé." });
+    };
+    let Some(entry) = s.index.files.iter().find(|f| f.virtual_path == virtual_path) else {
+        return json!({ "success": false, "error": "Fichier introuvable dans le coffre." });
+    };
+    let Ok(blob_id) = uuid_to_bytes(&entry.id) else {
+        return json!({ "success": false, "error": "Identifiant de blob invalide." });
+    };
+    let blob_path = s.vault_root.join("blobs").join(&entry.id[..2]).join(format!("{}.enc", entry.id));
+    let Ok(enc) = fs::read(blob_path) else {
+        return json!({ "success": false, "error": "Blob chiffré introuvable." });
+    };
+    let aad = build_stream_aad(&s.vault_id_bytes, &blob_id, OBJECT_TYPE_PAYLOAD, 1);
+    let plain = match decrypt_buffer_stream(&enc, &s.data_key, &aad) {
+        Ok(p) => p,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+    let sha = hex::encode(Sha256::digest(&plain));
+    if let Err(e) = fs::write(dest_path, &plain) {
+        return json!({ "success": false, "error": e.to_string() });
+    }
+    json!({ "success": true, "bytesExtracted": plain.len(), "sha256Verified": sha == entry.sha256 })
+}
+
+pub fn preview_file(virtual_path: &str) -> Value {
+    let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_ref() else {
+        return json!({ "success": false, "error": "Coffre verrouillé." });
+    };
+    let Some(entry) = s.index.files.iter().find(|f| f.virtual_path == virtual_path) else {
+        return json!({ "success": false, "error": "Fichier introuvable." });
+    };
+    let Ok(blob_id) = uuid_to_bytes(&entry.id) else {
+        return json!({ "success": false, "error": "ID invalide." });
+    };
+    let blob_path = s.vault_root.join("blobs").join(&entry.id[..2]).join(format!("{}.enc", entry.id));
+    let Ok(enc) = fs::read(blob_path) else {
+        return json!({ "success": false, "error": "Blob manquant." });
+    };
+    let aad = build_stream_aad(&s.vault_id_bytes, &blob_id, OBJECT_TYPE_PAYLOAD, 1);
+    let plain = match decrypt_buffer_stream(&enc, &s.data_key, &aad) {
+        Ok(p) => p,
+        Err(e) => return json!({ "success": false, "error": e }),
+    };
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&plain);
+    let mime = mime_guess::from_path(&entry.virtual_path).first_or_octet_stream().to_string();
+    json!({
+        "success": true,
+        "mimeType": mime,
+        "dataUrl": format!("data:{mime};base64,{b64}"),
+        "size": plain.len(),
+        "name": entry.virtual_path
+    })
+}
+
+pub fn open_file_temp(virtual_path: &str) -> Value {
+    let temp_dir = std::env::temp_dir().join("vanguard-vault-preview");
+    let _ = fs::create_dir_all(&temp_dir);
+    let dest = temp_dir.join(Path::new(virtual_path).file_name().unwrap_or_default());
+    let res = extract_file(virtual_path, &dest.to_string_lossy());
+    if res["success"].as_bool().unwrap_or(false) {
+        let _ = win_util::cmd_hidden("explorer.exe").arg(&dest).spawn();
+    }
+    res
+}
+
+pub fn delete_file(virtual_path: &str) -> Value {
+    let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_mut() else {
+        return json!({ "success": false, "error": "Coffre verrouillé." });
+    };
+    let Some(pos) = s.index.files.iter().position(|f| f.virtual_path == virtual_path) else {
+        return json!({ "success": false, "error": "Fichier introuvable." });
+    };
+    let entry = s.index.files.remove(pos);
+    let blob_path = s.vault_root.join("blobs").join(&entry.id[..2]).join(format!("{}.enc", entry.id));
+    let _ = fs::remove_file(blob_path);
+    if let Err(e) = persist_index(s) {
+        return json!({ "success": false, "error": e });
+    }
+    json!({ "success": true, "files": s.index.files })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vgv1_header_roundtrip() {
+        let mut vid = [0u8; 16];
+        vid.copy_from_slice(&[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+        let h = VaultHeader {
+            format_version: 1,
+            vault_id: vid,
+            flags: 0x01,
+            password_slot: VaultSlot {
+                slot_type: SLOT_TYPE_PASSWORD,
+                kdf_alg: KDF_ALG_ARGON2ID,
+                opslimit: 2,
+                memlimit: 64 * 1024 * 1024,
+                salt: [7u8; 16],
+                aead_alg: AEAD_ALG_XCHACHA20_POLY1305,
+                nonce: [9u8; 24],
+                wrapped_key: [3u8; 48],
+            },
+            recovery_slot: None,
+        };
+        let bytes = serialize_header(&h);
+        assert_eq!(bytes.len(), 32 + 99);
+        let parsed = deserialize_header(&bytes).unwrap();
+        assert_eq!(parsed.vault_id, vid);
+        assert_eq!(parsed.password_slot.salt, [7u8; 16]);
+    }
+
+    #[test]
+    fn secretstream_roundtrip_empty_and_multichunk() {
+        let key = [42u8; 32];
+        let aad = build_stream_aad(&[1u8; 16], &[2u8; 16], OBJECT_TYPE_PAYLOAD, 1);
+
+        let ct_empty = encrypt_buffer_stream(&[], &key, &aad);
+        let pt_empty = decrypt_buffer_stream(&ct_empty, &key, &aad).unwrap();
+        assert!(pt_empty.is_empty());
+
+        let data = vec![0xABu8; STREAM_CHUNK_SIZE * 2 + 123];
+        let ct = encrypt_buffer_stream(&data, &key, &aad);
+        let pt = decrypt_buffer_stream(&ct, &key, &aad).unwrap();
+        assert_eq!(pt, data);
+
+        let mut bad_aad = aad;
+        bad_aad[0] ^= 1;
+        assert!(decrypt_buffer_stream(&ct, &key, &aad).is_ok());
+        assert!(decrypt_buffer_stream(&ct, &key, &bad_aad).is_err());
+    }
+
+    #[test]
+    fn recovery_key_roundtrip() {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let encoded = encode_recovery_key(&key);
+        assert_eq!(encoded.replace('-', "").len(), 56);
+        let decoded = decode_recovery_key(&encoded).unwrap();
+        assert_eq!(decoded, key);
+    }
+
+    #[test]
+    fn cross_compat_with_libsodium_vgv1() {
+        let mk = [0x11u8; 32];
+        let sub = derive_subkey(&mk, 1, b"vgv_meta");
+        assert_eq!(
+            hex::encode(sub),
+            "164b0de1f759506239b62f07b5006ddf3b4be46b7fe8d0bcb2984e2f254941e6",
+            "BLAKE2b crypto_kdf_derive_from_key mismatch!"
+        );
+
+        let salt = [0x22u8; 16];
+        let pwh = derive_argon2id(b"testpass", &salt, 2, 65536 * 1024).unwrap();
+        assert_eq!(
+            hex::encode(pwh),
+            "b345e17e6ec46b1b5694c0da5403fd2a02c38366ecd0603ba5b2a91ef0bfee8f",
+            "Argon2id crypto_pwhash mismatch!"
+        );
+
+        let header = hex::decode("c68b5d75a697ca25ca3f5af2b27fb38351322a6b59c7648f").unwrap();
+        let ct = hex::decode("20f514b90983a66e9131f78e3be658bdda2c53a4c1ae6d4d29903b19557d320d05f51a386f7d8b6d9499c9").unwrap();
+        let aad_vec = hex::decode("3333333333333333333333333333333333333333333333333333333333333333333333").unwrap();
+        let mut aad = [0u8; 35];
+        aad.copy_from_slice(&aad_vec);
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&header);
+        framed.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&ct);
+
+        let pt = decrypt_buffer_stream(&framed, &sub, &aad).expect("libsodium secretstream decrypt failed!");
+        assert_eq!(String::from_utf8(pt).unwrap(), "Hello Vanguard Vault VGV1!");
+    }
+}

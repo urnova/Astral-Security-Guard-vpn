@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useId } from 'react';
 import {
   Shield, ShieldCheck, Cpu, HardDrive, Wifi, Search, Zap,
   Lock, ArrowUpRight, Clock, CheckCircle2, AlertTriangle,
@@ -10,24 +10,26 @@ const api = (window as any).vanguard;
 
 interface SparklineProps { data: number[]; color?: string; }
 function Sparkline({ data, color = 'var(--a1)' }: SparklineProps) {
+  const uid = useId().replace(/:/g, '');
   if (!data.length) return null;
   const h = 46, w = 200;
   const max = Math.max(...data, 1);
   const pts = data.map((v, i) => [
-    Math.round((i / (data.length - 1)) * w),
+    Math.round((i / Math.max(data.length - 1, 1)) * w),
     Math.round(h - (v / max) * (h - 4) - 2)
   ]);
   const line = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0]} ${p[1]}`).join(' ');
   const area = `${line} L${pts[pts.length - 1][0]} ${h} L0 ${h} Z`;
+  const gradId = `sg-${uid}`;
   return (
     <svg className="spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" aria-hidden>
       <defs>
-        <linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" stopColor={color} stopOpacity=".5" />
           <stop offset="1" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path className="a" d={area} fill="url(#sg)" />
+      <path className="a" d={area} fill={`url(#${gradId})`} />
       <path className="l" d={line} stroke={color} />
     </svg>
   );
@@ -450,11 +452,13 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
               <div className={`ico ${hasAlert ? 'bad' : hasWarning ? 'warn' : 'acc'}`}>
                 {hasAlert ? <AlertTriangle size={16} /> : <ShieldCheck size={16} />}
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text)' }}>
                   État de votre ordinateur
                 </span>
-                {getSourceBadge()}
+                <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                  {brief?.source === 'generated' ? 'Synthèse en ligne' : brief?.source === 'unavailable' ? 'Mode hors ligne' : 'Analyse locale'}
+                </span>
               </div>
             </div>
 

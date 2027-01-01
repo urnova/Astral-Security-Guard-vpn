@@ -309,7 +309,7 @@ button.win-btn.close:hover,
   background: rgba(255,255,255,.06);
   border: 1px solid rgba(255,255,255,.08);
   border-radius: var(--r-sm);
-  transition: transform var(--dur-std) var(--ease);
+  transition: transform var(--dur-std) var(--ease), opacity var(--dur-fast) ease;
   pointer-events: none;
 }
 .sidebar-pill::before {
@@ -707,7 +707,6 @@ button.win-btn.close:hover,
   border-radius: 50%;
   animation: spin 1s linear infinite;
 }
-@keyframes spin { to { transform: rotate(360deg); } }
 
 /* ══════════════════════════════════════════════════════════════════════════
    PROGRESS BARS
@@ -962,8 +961,21 @@ button.win-btn.close:hover,
 .vpn-btn svg { display: block; margin: 0 auto 12px; }
 .vpn-btn:hover { border-color: var(--a1); color: var(--text); }
 .vpn-btn.connected { color: var(--ok); border-color: rgba(104,184,148,.55); background: rgba(104,184,148,.05); }
-.vpn-btn.loading   { border-top-color: var(--warn); color: var(--warn); animation: spin 1s linear infinite; }
-.vpn-btn.loading > * { animation: spin 1s linear infinite reverse; }
+.vpn-btn.loading   {
+  position: relative;
+  border-color: rgba(214,173,104,.28);
+  color: var(--warn);
+}
+.vpn-btn.loading::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  border-top-color: var(--warn);
+  animation: spin .95s linear infinite;
+  pointer-events: none;
+}
 
 /* ══════════════════════════════════════════════════════════════════════════
    VPN COUNTRY LIST
@@ -1227,15 +1239,6 @@ button.win-btn.close:hover,
   font-size: 12px; color: var(--muted);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, ::before, ::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
 :focus-visible, button:focus-visible, input:focus-visible {
   outline: 2px solid var(--a1);
   outline-offset: 2px;
@@ -1254,6 +1257,12 @@ button.win-btn.close:hover,
 }
 .spinner-sm { width: 12px; height: 12px; border-width: 1.5px; }
 .animate-spin { animation: spin .7s linear infinite; }
+.animate-fade-in { animation: fadeIn 180ms var(--ease) both; }
+
+@keyframes tabReveal {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
 
 /* ══════════════════════════════════════════════════════════════════════════
    SETTING ROW

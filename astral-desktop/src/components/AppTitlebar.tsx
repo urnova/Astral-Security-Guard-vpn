@@ -24,7 +24,20 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
   }, []);
 
   return (
-    <div className="app-titlebar">
+    <div
+      className="app-titlebar"
+      onMouseDown={(e) => {
+        if (e.button !== 0) return;
+        const target = e.target as HTMLElement;
+        if (target.closest('button, a, input, [data-no-drag]')) return;
+        api?.dragWindow?.();
+      }}
+      onDoubleClick={(e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest('button, a, input, [data-no-drag]')) return;
+        api?.maximizeWindow?.();
+      }}
+    >
       {/* Brand & Logo */}
       <div className="tb-brand" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         <VanguardLogo size={25} glow={false} />
@@ -32,9 +45,9 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
           Vanguard Core
         </span>
         <span className="tb-ver" style={{ fontSize: 10, color: 'var(--dim)', background: 'rgba(255,255,255,0.05)', padding: '2px 6px', borderRadius: '4px', border: '1px solid var(--line)' }}>
-          v{appVersion || '1.0.0'}
+          v{appVersion || '2.0.0'}
         </span>
-        {Boolean(appVersion && (appVersion.includes('-') || appVersion.startsWith('0.'))) && (
+        {Boolean(appVersion && appVersion.includes('-')) && (
           <span
             style={{
               fontSize: 9.5,
@@ -48,14 +61,14 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
               textTransform: 'uppercase',
             }}
           >
-            BÊTA PRÉ-RELEASE
+            BÊTA
           </span>
         )}
       </div>
 
       <span className="tb-spacer" />
 
-      {/* Status Chip */}
+      {/* Dynamic Status Chips — displayed only when a live state requires attention */}
       <div className="tb-status-wrap" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         {updaterState && ['available', 'downloading', 'downloaded', 'installing'].includes(updaterState.status) && updaterState.updateInfo && (
           <button
@@ -63,11 +76,12 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
             className={`chip ${updaterState.pausedForGame ? 'warn' : 'acc'}`}
             onClick={() => onRestoreUpdate?.()}
             title="Afficher la fenêtre de mise à jour"
+            data-no-drag="true"
             style={{ WebkitAppRegion: 'no-drag', cursor: 'pointer', border: '1px solid rgba(var(--a1r), 0.35)' } as any}
           >
             <span className="dot" />
             {updaterState.pausedForGame
-              ? `MAJ v${updaterState.updateInfo.version} en pause (jeu)`
+              ? `MAJ v${updaterState.updateInfo.version} en pause`
               : updaterState.status === 'downloading'
               ? `MAJ ${Math.round(updaterState.progressPercent || 0)}%`
               : updaterState.status === 'downloaded'
@@ -75,15 +89,10 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
               : 'Installation…'}
           </button>
         )}
-        {gamingActive ? (
-          <span className="chip warn" style={{ WebkitAppRegion: 'no-drag' } as any}>
+        {gamingActive && (
+          <span className="chip warn" data-no-drag="true" style={{ WebkitAppRegion: 'no-drag' } as any}>
             <span className="dot" />
             {currentGame ? `Jeu : ${currentGame}` : 'Mode Gaming actif'}
-          </span>
-        ) : (
-          <span className="chip" style={{ WebkitAppRegion: 'no-drag' } as any}>
-            <span className="dot" />
-            Système protégé
           </span>
         )}
       </div>
