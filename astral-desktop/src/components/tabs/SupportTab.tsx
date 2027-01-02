@@ -373,7 +373,7 @@ export default function SupportTab() {
 
   return (
     <div className="page-scroll">
-      <div className="page" style={{ paddingBottom: 40 }}>
+      <div className="page" style={{ paddingBottom: 56 }}>
         {/* En-tête */}
         <div className="page-header" style={{ marginBottom: 16 }}>
           <div>
@@ -657,7 +657,7 @@ export default function SupportTab() {
             <div style={{ paddingBottom: 12, borderBottom: '1px solid var(--line)' }}>
               <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--text)' }}>Ouvrir un ticket auprès de l’équipe Astral</div>
               <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
-                Un jeton de suivi privé vous permettra de consulter et répondre directement depuis « Mes tickets ».
+                Votre demande sera visible dans « Mes tickets » pour suivre les réponses de l’équipe.
               </div>
             </div>
 
@@ -719,9 +719,14 @@ export default function SupportTab() {
               />
             </div>
 
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 9, fontSize: 12, color: 'var(--muted)', cursor: 'pointer' }}>
-              <input type="checkbox" className="cb" checked={includeDiag} onChange={(e) => setIncludeDiag(e.target.checked)} />
-              <span>Joindre uniquement la version de Vanguard Core et la plateforme Windows (aucun fichier personnel ni secret).</span>
+            <label style={{ display: 'inline-flex', alignItems: 'flex-start', gap: 10, fontSize: 12.2, color: 'var(--text)', cursor: 'pointer', lineHeight: 1.45 }}>
+              <input type="checkbox" className="cb" style={{ marginTop: 2 }} checked={includeDiag} onChange={(e) => setIncludeDiag(e.target.checked)} />
+              <span>
+                Partager les infos techniques de base (version de Vanguard et de Windows)
+                <span style={{ display: 'block', fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>
+                  Aide l’équipe à identifier le problème plus vite — aucun fichier ni donnée personnelle n’est envoyé.
+                </span>
+              </span>
             </label>
 
             {ticketResult && (

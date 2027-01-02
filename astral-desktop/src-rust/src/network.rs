@@ -9,10 +9,65 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const DOWNLOAD_ENDPOINTS: &[(&str, &str)] = &[
+    ("Scaleway Paris", "https://scaleway.testdebit.info/1G.iso"),
+    ("Hetzner Falkenstein", "https://fsn1-speed.hetzner.com/100MB.bin"),
+    ("Hetzner Nuremberg", "https://nbg1-speed.hetzner.com/100MB.bin"),
+    ("Hetzner Helsinki", "https://hel1-speed.hetzner.com/100MB.bin"),
     ("Cloudflare Edge", "https://speed.cloudflare.com/__down?bytes=25000000"),
-    ("OVH France", "https://proof.ovh.net/files/100Mb.dat"),
-    ("Hetzner DE", "https://fsn1-speed.hetzner.com/100MB.bin"),
 ];
+
+const UPLOAD_ENDPOINTS: &[(&str, &str)] = &[
+    ("Scaleway Paris", "https://scaleway.testdebit.info/"),
+    ("Cloudflare Edge", "https://speed.cloudflare.com/__up"),
+];
+
+fn speedtest_agent(connect_secs: u64, resp_secs: u64, body_secs: u64) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(resp_secs)))
+        .timeout_recv_body(Some(Duration::from_secs(body_secs)))
+        .build()
+        .new_agent()
+}
+
+fn select_healthy_download_endpoints() -> Vec<(&'static str, &'static str)> {
+    let mut handles = Vec::with_capacity(DOWNLOAD_ENDPOINTS.len());
+    for &(name, url) in DOWNLOAD_ENDPOINTS {
+        handles.push(std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let agent = speedtest_agent(2, 2, 2);
+            let mut resp = agent
+                .get(url)
+                .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
+                .header("Range", "bytes=0-65535")
+                .call()
+                .ok()?;
+            let mut buf = [0u8; 4096];
+            let n = resp.body_mut().as_reader().read(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            Some((t0.elapsed(), name, url))
+        }));
+    }
+    let mut healthy = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.join() {
+            healthy.push(item);
+        }
+    }
+    healthy.sort_by_key(|(lat, _, _)| *lat);
+    if healthy.is_empty() {
+        DOWNLOAD_ENDPOINTS.to_vec()
+    } else {
+        healthy.into_iter().map(|(_, name, url)| (name, url)).collect()
+    }
+}
 
 static ADAPTER_CACHE: OnceLock<Mutex<Option<(i64, Value)>>> = OnceLock::new();
 static SPEEDTEST_CANCEL: AtomicBool = AtomicBool::new(false);
@@ -297,6 +352,10 @@ fn run_download_phase(
     dl_warmup: Duration,
     emit: &(dyn Fn(&str, Value) + Send + Sync),
 ) -> Option<(f64, &'static str)> {
+    let endpoints = Arc::new(select_healthy_download_endpoints());
+    if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+        return None;
+    }
     let dl_start = Instant::now();
     let dl_done = Arc::new(AtomicBool::new(false));
     let dl_bytes = Arc::new(AtomicU64::new(0));
@@ -306,15 +365,16 @@ fn run_download_phase(
         let done = dl_done.clone();
         let bytes = dl_bytes.clone();
         let active_ep = active_endpoint.clone();
+        let eps = endpoints.clone();
         let t0 = dl_start;
         dl_handles.push(std::thread::spawn(move || {
-            let local_agent = win_util::http_agent(10);
+            let local_agent = speedtest_agent(2, 3, 12);
             let mut buf = [0u8; 128 * 1024];
             let mut endpoint_idx = 0usize;
             let mut consecutive_failures = 0usize;
-            let ep_count = DOWNLOAD_ENDPOINTS.len();
+            let ep_count = eps.len();
             while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
-                let (_, url) = DOWNLOAD_ENDPOINTS[endpoint_idx];
+                let (_, url) = eps[endpoint_idx];
                 let mut resp = match local_agent
                     .get(url)
                     .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
@@ -400,10 +460,10 @@ fn run_download_phase(
         down_mbps = ((dl_total as f64 * 8.0) / dl_meas_s / 1_000_000.0 * 10.0).round() / 10.0;
     }
     let ep_idx = active_endpoint.load(Ordering::Relaxed);
-    let server_name = DOWNLOAD_ENDPOINTS
+    let server_name = endpoints
         .get(ep_idx)
         .map(|(name, _)| *name)
-        .unwrap_or("Cloudflare Edge");
+        .unwrap_or(endpoints[0].0);
     Some((down_mbps, server_name))
 }
 
@@ -460,11 +520,14 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
         let data = payload.clone();
         let t0 = up_start;
         up_handles.push(std::thread::spawn(move || {
-            let local_agent = win_util::http_agent(15);
+            let local_agent = speedtest_agent(2, 5, 10);
+            let mut ep_idx = 0usize;
             let mut consecutive_failures = 0usize;
+            let ep_count = UPLOAD_ENDPOINTS.len();
             while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                let (_, url) = UPLOAD_ENDPOINTS[ep_idx];
                 if local_agent
-                    .post("https://speed.cloudflare.com/__up")
+                    .post(url)
                     .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
                     .header("Content-Type", "application/octet-stream")
                     .send(&data[..])
@@ -475,11 +538,12 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
                         bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                     }
                 } else {
+                    ep_idx = (ep_idx + 1) % ep_count;
                     consecutive_failures += 1;
-                    if consecutive_failures >= 2 {
+                    if consecutive_failures >= ep_count * 2 {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(150));
+                    std::thread::sleep(Duration::from_millis(120));
                 }
             }
         }));
@@ -724,14 +788,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn download_endpoints_are_valid_and_avoid_100mb_cf_block() {
-        assert!(DOWNLOAD_ENDPOINTS.len() >= 3);
-        for (name, url) in DOWNLOAD_ENDPOINTS {
+    fn download_endpoints_are_valid_and_avoid_slow_or_blocked_urls() {
+        assert!(DOWNLOAD_ENDPOINTS.len() >= 4);
+        assert!(UPLOAD_ENDPOINTS.len() >= 2);
+        for (name, url) in DOWNLOAD_ENDPOINTS.iter().chain(UPLOAD_ENDPOINTS.iter()) {
             assert!(!name.is_empty());
             assert!(url.starts_with("https://"), "URL must use HTTPS: {url}");
             assert!(
                 !url.contains("bytes=100000000"),
                 "Cloudflare blocks 100 MB single __down requests with HTTP 403"
+            );
+            assert!(
+                !url.contains("proof.ovh.net"),
+                "proof.ovh.net hangs >10s and starves the speedtest window"
             );
         }
     }
@@ -739,14 +808,19 @@ mod tests {
     #[test]
     #[ignore]
     fn live_speedtest_download_check() {
-        SPEEDTEST_CANCEL.store(false, Ordering::SeqCst);
-        let res = run_download_phase(
-            Duration::from_secs(3),
-            Duration::from_millis(500),
-            &|_, _| {},
-        );
-        let (down_mbps, server) = res.expect("download phase should not be cancelled");
-        println!("live_speedtest_download_check: server={server} download={down_mbps:.1} Mbps");
-        assert!(down_mbps > 5.0, "expected > 5 Mbps download, got {down_mbps:.1} Mbps");
+        for run in 1..=2 {
+            SPEEDTEST_CANCEL.store(false, Ordering::SeqCst);
+            let res = run_download_phase(
+                Duration::from_secs(3),
+                Duration::from_millis(500),
+                &|_, _| {},
+            );
+            let (down_mbps, server) = res.expect("download phase should not be cancelled");
+            println!("live_speedtest_download_check run #{run}: server={server} download={down_mbps:.1} Mbps");
+            assert!(
+                down_mbps > 50.0,
+                "run #{run}: expected > 50 Mbps download, got {down_mbps:.1} Mbps"
+            );
+        }
     }
 }

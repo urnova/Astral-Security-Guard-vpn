@@ -425,9 +425,11 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
                   <Wifi size={15} style={{ color: 'var(--a1)' }} />
                   <span>Test de vitesse de connexion</span>
                 </div>
-                <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Mesure exacte de votre débit réel</span>
+                <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                  Mesure exacte de votre débit réel{!testing && speedResult?.server ? ` · ${speedResult.server}` : ''}
+                </span>
               </div>
-              {overallGrade && (
+              {!testing && overallGrade && (
                 <span className="chip ok">Note : {overallGrade}</span>
               )}
             </div>
