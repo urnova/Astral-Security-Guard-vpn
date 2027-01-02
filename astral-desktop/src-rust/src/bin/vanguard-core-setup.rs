@@ -33,7 +33,6 @@ const LOGO_PNG: &[u8] = include_bytes!("../../../src/assets/vanguard-logo.png");
 const APP_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/vanguard-core.exe"));
 const UNINSTALL_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/vanguard-core-uninstall.exe"));
 const HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../bin/astral-helper.exe"));
-const PRESENTMON_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../bin/PresentMon-x64.exe"));
 
 enum SetupEvent {
     Ipc(String),
@@ -266,10 +265,6 @@ fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -
         .args(["/F", "/IM", APP_BIN])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", "PresentMon-x64.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
     let (legacy_run, legacy_admin) = detect_and_clean_legacy_run_and_admin();
     let profile_autostart = read_profile_bool("openAtLogin");
     let profile_admin = read_profile_bool("preferAdmin");
@@ -287,7 +282,9 @@ fn perform_install<F: Fn(u8, &str)>(desktop: bool, startup: bool, progress: F) -
 
     progress(64, "Installation des composants auxiliaires…");
     let _ = write_binary_replacing(&bin_sub.join("astral-helper.exe"), HELPER_BYTES);
-    write_binary_replacing(&bin_sub.join("PresentMon-x64.exe"), PRESENTMON_BYTES)?;
+    // Nettoyage silencieux de l'ancien binaire externe PresentMon (remplacé par le moteur ETW natif Rust v2.1.0)
+    let _ = fs::remove_file(bin_sub.join("PresentMon-x64.exe"));
+    let _ = fs::remove_file(bin_sub.join("PresentMon-x64.exe.old"));
 
     progress(82, "Migration des privilèges & registre Windows…");
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);

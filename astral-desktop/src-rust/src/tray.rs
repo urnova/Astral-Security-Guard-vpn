@@ -1,5 +1,6 @@
 // Icône de notification Windows native (Shell_NotifyIconW + UIPI TaskbarCreated + vraie icône embarquée).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -11,10 +12,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING,
-    MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON,
+    MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXICON,
     SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -41,6 +42,22 @@ pub enum TrayAction {
 static mut TRAY_TX: Option<Sender<TrayAction>> = None;
 static mut WM_TASKBAR_CREATED: u32 = 0;
 static mut TRAY_NID: Option<NOTIFYICONDATAW> = None;
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+pub fn remove_tray_icon() {
+    let raw = TRAY_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(raw as *mut std::ffi::c_void),
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
 
 fn dispatch_action(action: TrayAction) {
     unsafe {
@@ -180,6 +197,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             None,
                         );
                         let _ = DestroyMenu(menu);
+                        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                         match cmd.0 as u32 {
                             ID_OPEN => dispatch_action(TrayAction::Show),
                             ID_DASHBOARD => dispatch_action(TrayAction::Navigate("dashboard")),
@@ -266,6 +284,7 @@ pub fn spawn_tray<F: Fn(TrayAction) + Send + 'static>(on_action: F) {
         let len = utf16.len().min(nid.szTip.len() - 1);
         nid.szTip[..len].copy_from_slice(&utf16[..len]);
         TRAY_NID = Some(nid);
+        TRAY_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
         let _ = add_tray_icon_with_retry(&nid);
 
         let mut msg = MSG::default();

@@ -2,7 +2,7 @@
 
 use crate::win_util;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{Disks, System};
 
@@ -11,17 +11,35 @@ static LAST_CPU_SAMPLE: OnceLock<Mutex<(std::time::Instant, u32)>> = OnceLock::n
 static HW_CACHE: OnceLock<Mutex<Option<Value>>> = OnceLock::new();
 static DISKS_CACHE: OnceLock<Mutex<Option<(i64, f64, f64, f64, Vec<Value>)>>> = OnceLock::new();
 static GPU_UTIL: AtomicI32 = AtomicI32::new(-1);
+static MAIN_VISIBLE: AtomicBool = AtomicBool::new(true);
+static HAS_NVIDIA_SMI: OnceLock<bool> = OnceLock::new();
+
+pub fn set_main_visible(visible: bool) {
+    MAIN_VISIBLE.store(visible, Ordering::SeqCst);
+}
+
+fn has_nvidia_smi() -> bool {
+    *HAS_NVIDIA_SMI.get_or_init(|| {
+        win_util::cmd_hidden("nvidia-smi")
+            .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
 
 fn sample_gpu_utilization() -> Option<i32> {
-    if let Ok(out) = win_util::cmd_hidden("nvidia-smi")
-        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(first) = txt.lines().next() {
-                if let Ok(v) = first.trim().parse::<f64>() {
-                    return Some(v.round().clamp(0.0, 100.0) as i32);
+    if has_nvidia_smi() {
+        if let Ok(out) = win_util::cmd_hidden("nvidia-smi")
+            .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if let Some(first) = txt.lines().next() {
+                    if let Ok(v) = first.trim().parse::<f64>() {
+                        return Some(v.round().clamp(0.0, 100.0) as i32);
+                    }
                 }
             }
         }
@@ -38,8 +56,10 @@ pub fn start_gpu_monitor() {
         // Préchauffe du cache matériel en arrière-plan pour ouverture instantanée des onglets
         let _ = get_hardware_info();
         loop {
-            if let Some(v) = sample_gpu_utilization() {
-                GPU_UTIL.store(v, Ordering::Relaxed);
+            if MAIN_VISIBLE.load(Ordering::Relaxed) || crate::overlay::is_visible() {
+                if let Some(v) = sample_gpu_utilization() {
+                    GPU_UTIL.store(v, Ordering::Relaxed);
+                }
             }
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
@@ -534,6 +554,24 @@ pub fn set_power_plan(guid: &str) -> Value {
     }
 }
 
+/// Normalise une version WDDM NVIDIA (`32.0.15.6636` -> `566.36`) pour comparaison exacte.
+fn normalize_nvidia_driver_version(raw: &str) -> String {
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    if parts.len() == 4 {
+        let p2 = parts[2];
+        let p3 = parts[3];
+        if p3.len() == 4 && p2.chars().all(|c| c.is_ascii_digit()) && p3.chars().all(|c| c.is_ascii_digit()) {
+            let major_tail = p2.chars().last().unwrap_or('0');
+            let combined = format!("{major_tail}{p3}");
+            if combined.len() == 5 {
+                let (int_part, frac_part) = combined.split_at(3);
+                return format!("{int_part}.{frac_part}");
+            }
+        }
+    }
+    raw.trim().to_string()
+}
+
 pub fn check_gpu_driver_update(gpu_info: Option<&Value>) -> Value {
     let hw = get_hardware_info();
     let gpu_name = gpu_info
@@ -567,12 +605,19 @@ pub fn check_gpu_driver_update(gpu_info: Option<&Value>) -> Value {
                     let latest = info["Version"].as_str().unwrap_or("").to_string();
                     let dl = info["DownloadURL"].as_str().unwrap_or("").to_string();
                     let rel = info["ReleaseDateTime"].as_str().unwrap_or("").to_string();
-                    let update_avail = !latest.is_empty() && !current.contains(&latest);
+                    let norm_cur = normalize_nvidia_driver_version(current);
+                    let cur_num = norm_cur.parse::<f64>().ok();
+                    let lat_num = latest.parse::<f64>().ok();
+                    let update_avail = match (cur_num, lat_num) {
+                        (Some(c), Some(l)) => l > c + 0.001,
+                        _ => !latest.is_empty() && !norm_cur.contains(&latest),
+                    };
                     return json!({
                         "success": true,
                         "vendor": vendor,
                         "gpuName": gpu_name,
-                        "currentVersion": current,
+                        "currentVersion": norm_cur,
+                        "rawCurrentVersion": current,
                         "latestVersion": latest,
                         "releaseDate": rel,
                         "downloadUrl": dl,
@@ -608,8 +653,17 @@ pub fn download_gpu_driver<F: Fn(Value)>(download_url: &str, version: &str, emit
     let safe_ver: String = version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
     let dest = dir.join(format!("gpu-driver-{safe_ver}.exe"));
     let part = dir.join(format!("gpu-driver-{safe_ver}.exe.part"));
-    let agent = win_util::http_agent(60);
-    let Ok(mut resp) = agent.get(download_url).header("User-Agent", "Vanguard-Core/2.0.1").call() else {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(45)))
+        .build()
+        .new_agent();
+    let Ok(mut resp) = agent.get(download_url).header("User-Agent", concat!("VanguardCore/", env!("CARGO_PKG_VERSION"))).call() else {
         return json!({ "success": false, "error": "Échec de téléchargement du pilote GPU." });
     };
     let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -668,6 +722,18 @@ pub fn launch_gpu_driver_installer(file_path: &str) -> Value {
     match win_util::cmd_hidden(file_path).spawn() {
         Ok(_) => json!({ "success": true }),
         Err(e) => json!({ "success": false, "error": e.to_string() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_nvidia_wddm_driver_version() {
+        assert_eq!(normalize_nvidia_driver_version("32.0.15.6636"), "566.36");
+        assert_eq!(normalize_nvidia_driver_version("31.0.15.5186"), "551.86");
+        assert_eq!(normalize_nvidia_driver_version("566.36"), "566.36");
     }
 }
 

@@ -955,9 +955,17 @@ pub fn open_vault(vault_root: &str, password: Option<&str>, recovery_key: Option
     get_status()
 }
 
+pub fn cleanup_preview_temp() {
+    let temp_dir = std::env::temp_dir().join("vanguard-vault-preview");
+    if temp_dir.exists() {
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}
+
 pub fn lock_vault() -> Value {
     let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     *g = None; // Drop zeroizes keys
+    cleanup_preview_temp();
     json!({ "success": true, "isOpen": false, "unlocked": false })
 }
 
@@ -1001,6 +1009,12 @@ pub fn import_files(paths: &[String]) -> Value {
             continue;
         }
         let now = chrono::Utc::now().to_rfc3339();
+        // Remplacer proprement une entrée existante portant le même virtual_path (et supprimer l'ancien blob)
+        if let Some(pos) = s.index.files.iter().position(|f| f.virtual_path == fname) {
+            let old = s.index.files.remove(pos);
+            let old_blob = s.vault_root.join("blobs").join(&old.id[..2]).join(format!("{}.enc", old.id));
+            let _ = fs::remove_file(old_blob);
+        }
         let entry = VaultFileEntry {
             id: blob_hex,
             virtual_path: fname,
@@ -1167,19 +1181,19 @@ pub fn set_autolock_delay(minutes: u64) -> Value {
 }
 
 pub fn check_autolock() -> bool {
-    let mins = profile::load_profile()
-        .get("vaultAutoLockMin")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(|| AUTOLOCK_MINUTES.load(std::sync::atomic::Ordering::SeqCst));
-    if mins == 0 {
+    let is_open = SESSION.lock().ok().and_then(|g| g.as_ref().map(|_| true)).unwrap_or(false);
+    if !is_open {
         return false;
     }
     let last = LAST_ACTIVITY_MS.load(std::sync::atomic::Ordering::SeqCst);
     if last == 0 {
         return false;
     }
-    let is_open = SESSION.lock().ok().and_then(|g| g.as_ref().map(|_| true)).unwrap_or(false);
-    if !is_open {
+    let mins = profile::load_profile()
+        .get("vaultAutoLockMin")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| AUTOLOCK_MINUTES.load(std::sync::atomic::Ordering::SeqCst));
+    if mins == 0 {
         return false;
     }
     let elapsed_ms = chrono::Utc::now().timestamp_millis().saturating_sub(last);

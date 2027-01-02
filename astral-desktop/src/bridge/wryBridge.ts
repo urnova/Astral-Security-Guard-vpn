@@ -159,7 +159,7 @@ function installWryBridge() {
     setMinimizeToTray: (enabled: boolean) => invoke('settings:set-minimize-tray', enabled),
 
     // Auto-Updater
-    checkUpdate: () => invoke('updater:check'),
+    checkUpdate: (opts?: { manual?: boolean }) => invoke('updater:check', opts),
     downloadUpdate: () => invoke('updater:download'),
     installUpdate: (opts?: { forceDuringGame?: boolean }) => invoke('updater:install', opts),
     deferUpdate: () => invoke('updater:defer'),

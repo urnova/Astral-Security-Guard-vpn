@@ -2,15 +2,18 @@
 
 use crate::{
     astral_auth, daily_brief, desktop_notifier, download_scanner, gaming, maintenance, network,
-    overlay, profile, rollback, security, telemetry, updater, vault, vpn, win_util, yara,
+    overlay, profile, rollback, security, telemetry, tray, updater, vault, vpn, win_util, yara,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 pub struct SharedUpdater {
     pub state: updater::UpdaterState,
     pub deferred: bool,
+    pub deferred_version: Option<String>,
+    pub notified_versions: HashSet<String>,
     pub paused_for_game: bool,
     pub countdown: Option<u32>,
 }
@@ -22,10 +25,21 @@ pub fn updater_store() -> &'static Mutex<SharedUpdater> {
         Mutex::new(SharedUpdater {
             state: updater::UpdaterState::Idle,
             deferred: false,
+            deferred_version: None,
+            notified_versions: HashSet::new(),
             paused_for_game: false,
             countdown: None,
         })
     })
+}
+
+fn state_version(st: &updater::UpdaterState) -> Option<String> {
+    match st {
+        updater::UpdaterState::Available { version, .. }
+        | updater::UpdaterState::Downloading { version, .. }
+        | updater::UpdaterState::Ready { version, .. } => Some(version.clone()),
+        _ => None,
+    }
 }
 
 pub fn current_updater_json() -> Value {
@@ -453,33 +467,72 @@ pub fn dispatch(
         // Auto-Updater (Standard Astral double canal)
         "updater:get-state" => current_updater_json(),
         "updater:check" => {
-            {
+            let manual = arg(args, 0)
+                .and_then(|v| v.get("manual"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let prev_state = {
                 let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
-                g.state = updater::UpdaterState::Checking;
+                let prev = g.state.clone();
+                if !manual && matches!(prev, updater::UpdaterState::Downloading { .. } | updater::UpdaterState::Ready { .. }) {
+                    let out = prev.to_ui_json(env!("CARGO_PKG_VERSION"), g.deferred, g.paused_for_game, g.countdown);
+                    return json!({
+                        "success": true,
+                        "status": out["status"],
+                        "updateInfo": out["updateInfo"],
+                        "error": Value::Null,
+                        "state": out
+                    });
+                }
+                if manual {
+                    g.state = updater::UpdaterState::Checking;
+                }
+                prev
+            };
+            if manual {
+                emit("updater:state-changed", current_updater_json());
             }
-            emit("updater:state-changed", current_updater_json());
             let ch = current_channel();
             let res = updater::check_latest_release(env!("CARGO_PKG_VERSION"), &ch);
             let game_running = gaming::is_game_active();
+            let mut should_notify_avail: Option<String> = None;
             {
                 let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
-                let keep_existing = match &res {
+                match &res {
                     updater::UpdaterState::Available { version, .. } => {
-                        !updater::should_start_download(&g.state, version)
+                        let is_deferred_same = !manual && g.deferred_version.as_deref() == Some(version.as_str());
+                        if !updater::should_start_download(&prev_state, version) {
+                            g.state = prev_state;
+                        } else {
+                            g.state = res.clone();
+                            if is_deferred_same {
+                                g.deferred = true;
+                                g.countdown = None;
+                            } else {
+                                g.deferred = false;
+                                if manual {
+                                    g.deferred_version = None;
+                                }
+                            }
+                        }
+                        if game_running {
+                            g.paused_for_game = true;
+                        }
+                        let auto_dl = profile::get_bool("autoUpdateEnabled", true);
+                        // Notification unique par version/session : si auto-update actif et vérif silencieuse,
+                        // laisser updater:download émettre l'unique toast une fois prêt.
+                        if !is_deferred_same && (!auto_dl || manual) && g.notified_versions.insert(format!("avail:{version}")) {
+                            should_notify_avail = Some(version.clone());
+                        }
                     }
-                    _ => false,
-                };
-                if !keep_existing {
-                    g.state = res.clone();
-                    g.deferred = false;
-                }
-                if matches!(res, updater::UpdaterState::Available { .. }) && game_running {
-                    g.paused_for_game = true;
+                    _ => {
+                        g.state = res.clone();
+                    }
                 }
             }
             let out = current_updater_json();
             emit("updater:state-changed", out.clone());
-            if let updater::UpdaterState::Available { ref version, .. } = res {
+            if let Some(version) = should_notify_avail {
                 desktop_notifier::notify_dedup(
                     "updater",
                     "info",
@@ -503,20 +556,22 @@ pub fn dispatch(
             })
         }
         "updater:download" => {
-            let (already_ready, target) = {
+            let (already_ready, is_deferred, target) = {
                 let g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                 match &g.state {
                     updater::UpdaterState::Ready { installer_path, .. } => {
-                        (Some(installer_path.clone()), None)
+                        (Some(installer_path.clone()), g.deferred, None)
                     }
                     updater::UpdaterState::Available { version, notes, download_url, asset_name, .. } => {
-                        (None, Some((version.clone(), notes.clone(), download_url.clone(), asset_name.clone())))
+                        (None, g.deferred, Some((version.clone(), notes.clone(), download_url.clone(), asset_name.clone())))
                     }
-                    _ => (None, None),
+                    _ => (None, g.deferred, None),
                 }
             };
             if let Some(existing_path) = already_ready {
-                start_auto_install_countdown(emit);
+                if !is_deferred && !gaming::is_game_active() {
+                    start_auto_install_countdown(emit);
+                }
                 let out = current_updater_json();
                 emit("updater:state-changed", out.clone());
                 return json!({ "success": true, "path": existing_path, "state": out });
@@ -540,27 +595,34 @@ pub fn dispatch(
             });
             match res {
                 Ok(dest) => {
-                    {
+                    let (should_notify, should_countdown) = {
                         let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
                         g.state = updater::UpdaterState::Ready {
                             version: ver.clone(),
                             installer_path: dest.to_string_lossy().to_string(),
                             notes: notes.clone(),
                         };
+                        let notify = g.notified_versions.insert(format!("ready:{ver}"));
+                        let cd = !g.deferred && g.deferred_version.as_deref() != Some(ver.as_str()) && !gaming::is_game_active();
+                        (notify, cd)
+                    };
+                    if should_notify {
+                        desktop_notifier::notify_dedup(
+                            "updater",
+                            "success",
+                            &format!("Mise à jour v{ver} prête"),
+                            if gaming::is_game_active() {
+                                "Téléchargement terminé. Installation en pause pendant votre jeu."
+                            } else {
+                                "Téléchargement terminé. Cliquez pour installer et redémarrer."
+                            },
+                            &format!("upd-ready:{ver}"),
+                            Some("settings"),
+                        );
                     }
-                    desktop_notifier::notify_dedup(
-                        "updater",
-                        "success",
-                        &format!("Mise à jour v{ver} prête"),
-                        if gaming::is_game_active() {
-                            "Téléchargement terminé. Installation en pause pendant votre jeu."
-                        } else {
-                            "Téléchargement terminé. Cliquez pour installer et redémarrer."
-                        },
-                        &format!("upd-ready:{ver}"),
-                        Some("settings"),
-                    );
-                    start_auto_install_countdown(emit);
+                    if should_countdown {
+                        start_auto_install_countdown(emit);
+                    }
                     let out = current_updater_json();
                     emit("updater:state-changed", out.clone());
                     json!({ "success": true, "path": dest.to_string_lossy(), "state": out })
@@ -600,7 +662,9 @@ pub fn dispatch(
             };
             let _ = vault::lock_vault();
             let _ = vpn::disconnect();
+            gaming::stop_presentmon();
             let _ = gaming::restore_system_state();
+            tray::remove_tray_icon();
             match updater::launch_update_installer(Path::new(&p)) {
                 Ok(_) => {
                     std::thread::spawn(|| {
@@ -615,13 +679,15 @@ pub fn dispatch(
         "updater:defer" => {
             let mut g = updater_store().lock().unwrap_or_else(|e| e.into_inner());
             g.deferred = true;
+            g.deferred_version = state_version(&g.state);
             g.countdown = None;
             drop(g);
-            desktop_notifier::notify(
+            desktop_notifier::notify_dedup(
                 "updater",
                 "info",
                 "Mise à jour reportée",
                 "Vous pourrez relancer l'installation à tout moment depuis Paramètres → Mises à jour.",
+                "upd-deferred",
                 Some("settings"),
             );
             emit("updater:state-changed", current_updater_json());
@@ -838,18 +904,22 @@ pub fn dispatch(
             let loc = p.get("location").and_then(|v| v.as_str()).unwrap_or("HKCU");
             maintenance::set_startup_app_at_location(name, en, loc)
         }
-        "perf:disable-startup" => maintenance::set_startup_app(arg_str(args, 0), false),
+        "perf:disable-startup" => {
+            let loc = arg_str(args, 1);
+            maintenance::set_startup_app_at_location(arg_str(args, 0), false, if loc.is_empty() { "HKCU" } else { loc })
+        }
         "perf:get-maintenance-schedule" => maintenance::get_maintenance_schedule(),
         "perf:save-maintenance-schedule" => maintenance::save_maintenance_schedule(arg(args, 0).cloned().unwrap_or_else(|| json!({}))),
         "perf:empty-working-set" | "perf:clean-ram" => {
             let res = telemetry::empty_working_sets();
             if res["success"].as_bool().unwrap_or(false) {
                 let freed = res["freedFormatted"].as_str().unwrap_or("0 Mo");
+                let cnt = res["trimmedProcesses"].as_u64().or_else(|| res["trimmedCount"].as_u64()).unwrap_or(0);
                 desktop_notifier::notify(
                     "maintenance",
                     "success",
                     "Mémoire vive optimisée",
-                    &format!("{freed} libérés ({} processus allégés).", res["trimmedCount"].as_u64().unwrap_or(0)),
+                    &format!("{freed} libérés ({cnt} processus allégés)."),
                     Some("gaming"),
                 );
             }
@@ -858,8 +928,16 @@ pub fn dispatch(
         "perf:kill-process" => telemetry::kill_process(arg(args, 0).and_then(|v| v.as_u64()).unwrap_or(0) as u32),
         "perf:get-power-plans" => telemetry::get_power_plans(),
         "perf:set-power-plan" => telemetry::set_power_plan(arg_str(args, 0)),
-        "perf:gaming-mode-on" => gaming::toggle_gaming(Some(true)),
-        "perf:gaming-mode-off" => gaming::toggle_gaming(Some(false)),
+        "perf:gaming-mode-on" => {
+            let res = gaming::toggle_gaming(Some(true));
+            emit("gaming:game-started", json!({ "gameName": res["currentGame"].as_str().unwrap_or("Boost manuel") }));
+            res
+        }
+        "perf:gaming-mode-off" => {
+            let res = gaming::toggle_gaming(Some(false));
+            emit("gaming:game-stopped", json!({}));
+            res
+        }
         "perf:check-gpu-driver-update" => telemetry::check_gpu_driver_update(arg(args, 0)),
         "perf:download-gpu-driver" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
@@ -1004,6 +1082,11 @@ pub fn dispatch(
             let res = gaming::toggle_gaming(arg(args, 0).and_then(|v| v.as_bool()));
             let act = res["active"].as_bool().unwrap_or(false);
             let game = res.get("currentGame").cloned().unwrap_or(Value::Null);
+            if act {
+                emit("gaming:game-started", json!({ "gameName": game.as_str().unwrap_or("Boost manuel") }));
+            } else {
+                emit("gaming:game-stopped", json!({}));
+            }
             emit("gaming-event", json!({ "type": "mode-changed", "state": if act { "active" } else { "finished" }, "active": act, "game": game }));
             res
         }
@@ -1011,6 +1094,11 @@ pub fn dispatch(
             let en = arg(args, 0).and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
             let res = gaming::toggle_gaming(Some(en));
             let game = res.get("currentGame").cloned().unwrap_or(Value::Null);
+            if en {
+                emit("gaming:game-started", json!({ "gameName": game.as_str().unwrap_or("Boost manuel") }));
+            } else {
+                emit("gaming:game-stopped", json!({}));
+            }
             emit("gaming-event", json!({ "type": "mode-changed", "state": if en { "active" } else { "finished" }, "active": en, "game": game }));
             res
         }

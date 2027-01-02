@@ -488,14 +488,18 @@ pub fn get_startup_items() -> Value {
     let approved_hkcu = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")
         .ok();
+    let approved_hklm = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")
+        .ok();
 
     for (hive, subkey, loc) in sources {
         let root = RegKey::predef(hive);
+        let approved_ref = if loc == "HKLM" { &approved_hklm } else { &approved_hkcu };
         if let Ok(key) = root.open_subkey(subkey) {
             for (name, val) in key.enum_values().flatten() {
                 let cmd = val.to_string();
                 let mut enabled = true;
-                if let Some(ref ak) = approved_hkcu {
+                if let Some(ak) = approved_ref {
                     if let Ok(raw) = ak.get_raw_value(&name) {
                         if let Some(first) = raw.bytes.first() {
                             if *first == 0x03 || *first == 0x01 {
@@ -529,10 +533,6 @@ pub fn get_startup_items() -> Value {
     }
 
     json!({ "success": true, "items": items })
-}
-
-pub fn set_startup_app(name: &str, enabled: bool) -> Value {
-    set_startup_app_at_location(name, enabled, "HKCU")
 }
 
 pub fn set_startup_app_at_location(name: &str, enabled: bool, location: &str) -> Value {

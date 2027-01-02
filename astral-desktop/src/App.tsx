@@ -107,17 +107,13 @@ export default function App() {
         s?.status === 'downloading' ||
         (s?.status === 'downloaded' && !s?.isDeferred);
       if (activeStatus && s?.updateInfo && ver) {
-        if (shownUpdateVerRef.current !== ver) {
+        if (shownUpdateVerRef.current !== ver && !s?.isDeferred) {
           shownUpdateVerRef.current = ver;
           setUpdateInfo(s.updateInfo);
           setUpdateModalMinimized(false);
         } else {
           setUpdateInfo((prev: any) => prev || s.updateInfo);
         }
-      }
-      if (s?.status === 'downloaded' && !s?.isDeferred && !s?.pausedForGame) {
-        setUpdateModalMinimized(false);
-        if (s.updateInfo) setUpdateInfo(s.updateInfo);
       }
     };
 

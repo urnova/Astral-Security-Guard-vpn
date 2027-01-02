@@ -39,9 +39,17 @@ fn allowed_downloads_path() -> PathBuf {
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let bytes = fs::read(path).ok()?;
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
     let mut h = Sha256::new();
-    h.update(&bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
     Some(hex::encode(h.finalize()))
 }
 
@@ -329,6 +337,24 @@ pub fn restore_threat(quarantine_id: &str) -> Value {
     if orig.is_empty() {
         return json!({ "success": false, "error": "Chemin d'origine manquant." });
     }
+    // Ajouter en allowlist AVANT la restauration pour éviter toute boucle de re-quarantaine immédiate par notify
+    let sha_opt = sha256_file_hex(&q_file);
+    if let Ok(mut al) = allowlist().lock() {
+        al.insert(orig.to_lowercase());
+        if let Some(ref s) = sha_opt {
+            al.insert(format!("sha256:{}", s.to_lowercase()));
+        }
+    }
+    let mut entries = load_allowlist_entries();
+    let orig_lc = orig.to_lowercase();
+    entries.retain(|x| x["canonicalPath"].as_str().unwrap_or("").to_lowercase() != orig_lc);
+    entries.push(json!({
+        "sha256": sha_opt.unwrap_or_default(),
+        "canonicalPath": orig,
+        "fileName": Path::new(orig).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        "allowedAtUtc": chrono::Utc::now().to_rfc3339()
+    }));
+    save_allowlist_entries(&entries);
     let res = fs::rename(&q_file, orig)
         .or_else(|_| fs::copy(&q_file, orig).and_then(|_| fs::remove_file(&q_file)));
     match res {
@@ -510,7 +536,8 @@ pub fn scan_file(path: &Path) -> Value {
         obj.insert("sizeBytes".into(), json!(size_bytes));
         obj.insert("scanDurationMs".into(), json!(scan_duration_ms));
         obj.insert("executionHeld".into(), json!(is_suspicious));
-        obj.insert("shouldDisplayModal".into(), json!(true));
+        let show_safe = get_config()["showModalEvenIfSafe"].as_bool().unwrap_or(false);
+        obj.insert("shouldDisplayModal".into(), json!(is_threat || is_suspicious || show_safe));
         obj.insert("threatName".into(), json!(reason));
         obj.insert("timestamp".into(), json!(chrono::Utc::now().timestamp_millis()));
         obj.insert("quarantineId".into(), json!(quarantine_id));
@@ -579,8 +606,13 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
         if watcher.watch(&folder, RecursiveMode::NonRecursive).is_err() {
             return;
         }
+        let mut recent_scans: HashMap<String, (u64, u64, std::time::Instant)> = HashMap::new();
         for ev in rx {
             if !get_config()["enabled"].as_bool().unwrap_or(true) {
+                continue;
+            }
+            // Ignorer les événements Modify(Metadata(_)) (ex. icacls du scanner) pour éviter toute boucle infinie
+            if matches!(ev.kind, EventKind::Modify(notify::event::ModifyKind::Metadata(_))) {
                 continue;
             }
             if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
@@ -591,9 +623,27 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
                     }
                     if p.is_file() {
                         std::thread::sleep(std::time::Duration::from_millis(280));
+                        let Ok(meta) = fs::metadata(&p) else { continue };
+                        let sz_raw = meta.len();
+                        let mtime_secs = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let key = p.to_string_lossy().to_lowercase();
+                        let now = std::time::Instant::now();
+                        if let Some((prev_sz, prev_mt, prev_at)) = recent_scans.get(&key) {
+                            if *prev_sz == sz_raw && *prev_mt == mtime_secs && now.duration_since(*prev_at) < std::time::Duration::from_millis(2500) {
+                                continue;
+                            }
+                        }
+                        if recent_scans.len() > 256 {
+                            recent_scans.retain(|_, (_, _, t)| now.duration_since(*t) < std::time::Duration::from_secs(30));
+                        }
+                        recent_scans.insert(key, (sz_raw, mtime_secs, now));
                         let fname_raw = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let ext_raw = p.extension().and_then(|e| e.to_str()).map(|s| format!(".{}", s.to_lowercase())).unwrap_or_default();
-                        let sz_raw = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                         emit("download-scanner:scan-start", json!({
                             "filePath": p.to_string_lossy().to_string(),
                             "fileName": fname_raw,

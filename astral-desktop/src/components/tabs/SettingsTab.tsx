@@ -371,32 +371,25 @@ export default function SettingsTab({
     await api?.notifications?.savePrefs?.({ soundVolume: vol });
   };
 
-  const isNewerVersion = (remote: string, current: string): boolean => {
-    try {
-      const r = remote.replace(/^v/i, '').split('-')[0].split('.').map(Number);
-      const c = current.replace(/^v/i, '').split('-')[0].split('.').map(Number);
-      for (let i = 0; i < Math.max(r.length, c.length); i++) {
-        const rNum = r[i] || 0;
-        const cNum = c[i] || 0;
-        if (rNum > cNum) return true;
-        if (rNum < cNum) return false;
-      }
-    } catch {}
-    return false;
-  };
-
   const handleCheckUpdate = async () => {
     if (!api) return;
     setCheckingUpdate(true);
     setUpdateInfo(null);
+    setFallbackUrl('');
     setUpdateStatus('Connexion aux serveurs GitHub Releases…');
     try {
-      const res = await api.checkUpdate?.();
+      const res = await api.checkUpdate?.({ manual: true });
       const remoteVer = res?.updateInfo?.version;
-      if (remoteVer && isNewerVersion(remoteVer, currentVersion)) {
+      const backendHasUpdate = res?.status === 'available' || res?.status === 'downloaded' || res?.status === 'downloading';
+      if (backendHasUpdate && remoteVer) {
+        setFallbackUrl('');
         setUpdateInfo({ version: remoteVer, hasUpdate: true });
-        setUpdateStatus(`Nouvelle version v${remoteVer} disponible.`);
-        showToast(`Mise à jour v${remoteVer} disponible`);
+        setUpdateStatus(
+          res?.status === 'downloaded'
+            ? `✓ Mise à jour v${remoteVer} prête à être installée`
+            : `Nouvelle version v${remoteVer} disponible.`
+        );
+        showToast(res?.status === 'downloaded' ? `Mise à jour v${remoteVer} prête` : `Mise à jour v${remoteVer} disponible`);
       } else if (res?.fallback?.status === 'fallback_new_version_detected' && res.fallback.release) {
         setUpdateInfo({ version: res.fallback.release.version, hasUpdate: true });
         setFallbackUrl(res.fallback.release.htmlUrl || 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest');
@@ -405,6 +398,7 @@ export default function SettingsTab({
         setFallbackUrl(res?.fallback?.officialUrl || 'https://github.com/urnova/Astral-Security-Guard-vpn/releases/latest');
         setUpdateStatus(`⚠ ${res?.error || 'Impossible de contacter le serveur de mise à jour.'}`);
       } else {
+        setFallbackUrl('');
         setUpdateInfo({ hasUpdate: false });
         setUpdateStatus(`✓ Version v${currentVersion} — vous utilisez la version la plus récente`);
         showToast('Votre système est à jour — aucune nouvelle version nécessaire');

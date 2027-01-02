@@ -299,7 +299,16 @@ pub fn download_asset<F: Fn(u8)>(
     let dest = updates_dir.join(asset_name);
     let part = updates_dir.join(format!("{asset_name}.part"));
 
-    let agent = http_agent();
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_body(Some(Duration::from_secs(45)))
+        .build()
+        .new_agent();
     let mut resp = agent
         .get(download_url)
         .header("User-Agent", &format!("{APP_ID}-Updater"))

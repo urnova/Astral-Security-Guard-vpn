@@ -351,31 +351,58 @@ fn query_mgmt_traffic(port: u16) -> (String, u64, u64) {
     (state, rx, tx)
 }
 
-fn apply_killswitch_rules(enable: bool) -> bool {
-    // Nettoyer d'abord toute règle existante
-    let _ = win_util::run_output(
-        "netsh",
-        &["advfirewall", "firewall", "delete", "rule", &format!("name={KS_RULE_BLOCK}")],
-    );
+fn ipv4_to_u32(ip: &str) -> Option<u32> {
+    let addr: std::net::Ipv4Addr = ip.trim().parse().ok()?;
+    Some(u32::from(addr))
+}
+
+fn u32_to_ipv4(v: u32) -> String {
+    std::net::Ipv4Addr::from(v).to_string()
+}
+
+/// Calcule les plages IPv4 complémentaires à exclure du Kill Switch (sous-réseaux locaux + IP du relais OpenVPN)
+/// afin qu'une règle Windows Firewall `action=block` ne coupe jamais OpenVPN lui-même.
+fn killswitch_blocked_remote_ranges(relay_ip: Option<&str>) -> String {
+    let mut allowed: Vec<(u32, u32)> = vec![
+        (u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0)), u32::from(std::net::Ipv4Addr::new(10, 255, 255, 255))),
+        (u32::from(std::net::Ipv4Addr::new(127, 0, 0, 0)), u32::from(std::net::Ipv4Addr::new(127, 255, 255, 255))),
+        (u32::from(std::net::Ipv4Addr::new(172, 16, 0, 0)), u32::from(std::net::Ipv4Addr::new(172, 31, 255, 255))),
+        (u32::from(std::net::Ipv4Addr::new(192, 168, 0, 0)), u32::from(std::net::Ipv4Addr::new(192, 168, 255, 255))),
+    ];
+    if let Some(ip) = relay_ip.and_then(ipv4_to_u32) {
+        allowed.push((ip, ip));
+    }
+    allowed.sort_by_key(|(s, _)| *s);
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in allowed {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    let mut blocked = Vec::new();
+    let mut cur: u64 = 0;
+    for (s, e) in merged {
+        if cur < s as u64 {
+            blocked.push(format!("{}-{}", u32_to_ipv4(cur as u32), u32_to_ipv4(s - 1)));
+        }
+        cur = e as u64 + 1;
+    }
+    if cur <= u32::MAX as u64 {
+        blocked.push(format!("{}-{}", u32_to_ipv4(cur as u32), u32_to_ipv4(u32::MAX)));
+    }
+    blocked.join(",")
+}
+
+fn apply_killswitch_rules(enable: bool, relay_ip: Option<&str>) -> bool {
+    clear_killswitch_rules();
     if !enable {
         return true;
     }
-    if let Some(exe) = find_openvpn_exe() {
-        let allow_ovpn = format!("{KS_RULE_BLOCK}-AllowOvpn");
-        let _ = win_util::run_output(
-            "netsh",
-            &["advfirewall", "firewall", "delete", "rule", &format!("name={allow_ovpn}")],
-        );
-        let _ = win_util::run_output(
-            "netsh",
-            &[
-                "advfirewall", "firewall", "add", "rule",
-                &format!("name={allow_ovpn}"),
-                "dir=out", "action=allow",
-                &format!("program={}", exe.to_string_lossy()),
-            ],
-        );
-    }
+    let remote_ranges = killswitch_blocked_remote_ranges(relay_ip);
     let out = win_util::run_output(
         "netsh",
         &[
@@ -383,13 +410,13 @@ fn apply_killswitch_rules(enable: bool) -> bool {
             &format!("name={KS_RULE_BLOCK}"),
             "dir=out", "action=block",
             "interfacetype=lan,wireless",
-            "remoteip=0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255",
+            &format!("remoteip={remote_ranges}"),
         ],
     );
     out.map(|o| o.status.success()).unwrap_or(false)
 }
 
-fn clear_killswitch_rules() {
+pub fn clear_killswitch_rules() {
     let _ = win_util::run_output(
         "netsh",
         &["advfirewall", "firewall", "delete", "rule", &format!("name={KS_RULE_BLOCK}")],
@@ -400,12 +427,32 @@ fn clear_killswitch_rules() {
     );
 }
 
+pub fn cleanup_stale_auth_tmp() {
+    let _ = fs::remove_file(win_util::app_data_dir().join("vpn-auth.tmp"));
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok();
+        let _ = CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+
 pub fn set_killswitch(enabled: bool) -> Value {
     profile::save_profile_patch(&json!({ "vpnKillSwitch": enabled }));
     if !enabled {
         clear_killswitch_rules();
-    } else if VPN_STATE.lock().ok().and_then(|g| g.as_ref().map(|_| true)).unwrap_or(false) {
-        let ok = apply_killswitch_rules(true);
+    } else if let Some(relay_ip) = VPN_STATE.lock().ok().and_then(|g| g.as_ref().map(|s| s.relay_ip.clone())) {
+        let ok = apply_killswitch_rules(true, Some(&relay_ip));
         return json!({ "success": ok, "enabled": enabled, "applied": ok });
     }
     json!({ "success": true, "enabled": enabled })
@@ -428,15 +475,30 @@ pub fn set_auto_failover(cfg: Value) -> Value {
 }
 
 pub fn get_status() -> Value {
+    let dead_cleanup = {
+        let g = VPN_STATE.lock().ok();
+        g.as_deref().and_then(|opt| opt.as_ref()).map(|st| !is_pid_alive(st.pid)).unwrap_or(false)
+    };
+    if dead_cleanup {
+        clear_killswitch_rules();
+        if let Ok(mut g) = VPN_STATE.lock() {
+            if let Some(st) = g.take() {
+                if let Some(af) = st.auth_file {
+                    let _ = fs::remove_file(af);
+                }
+            }
+        }
+    }
     let g = VPN_STATE.lock().ok();
     if let Some(Some(st)) = g.as_deref() {
         let dur = (chrono::Utc::now().timestamp() - st.started_at).max(0);
         let (live_state, rx, tx) = query_mgmt_traffic(st.mgmt_port);
+        let is_conn = live_state == "connected";
         let public_ip = st.public_ip.clone().unwrap_or_else(|| st.relay_ip.clone());
         let status_obj = json!({
             "state": live_state,
-            "connected": true,
-            "statusMessage": if live_state == "connected" { format!("Connecté à {}", st.server_name) } else { "Connexion en cours…".into() },
+            "connected": is_conn,
+            "statusMessage": if is_conn { format!("Connecté à {}", st.server_name) } else { "Connexion en cours…".into() },
             "durationSeconds": dur,
             "durationSec": dur,
             "bytesReceived": rx,
@@ -466,7 +528,7 @@ pub fn get_status() -> Value {
         return json!({
             "success": true,
             "status": status_obj,
-            "connected": true,
+            "connected": is_conn,
             "state": live_state,
             "serverName": st.server_name,
             "country": st.country,
@@ -593,6 +655,16 @@ pub fn fetch_servers(force_refresh: bool) -> Value {
                 if let Ok(cached) = serde_json::from_str::<Value>(&raw) {
                     if let Some(arr) = cached.get("servers").or_else(|| cached.get("countries")).and_then(|v| v.as_array()) {
                         if !arr.is_empty() {
+                            let mut by_country: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                            for item in arr {
+                                let cc = item["countryCode"].as_str().unwrap_or("").to_uppercase();
+                                if !cc.is_empty() {
+                                    by_country.entry(cc).or_default().push(item.clone());
+                                }
+                            }
+                            if let Ok(mut g) = server_cache().lock() {
+                                *g = Some((now, arr.clone(), by_country));
+                            }
                             return json!({ "success": true, "servers": arr, "countries": arr, "fromCache": true });
                         }
                     } else if let Some(csv) = cached.get("csv").and_then(|v| v.as_str()) {
@@ -691,7 +763,7 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
                 return json!({ "success": false, "error": format!("Échec de la négociation OpenVPN sur {label}.") });
             }
             let ks_enabled = profile::get_bool("vpnKillSwitch", false);
-            let ks_applied = if ks_enabled { apply_killswitch_rules(true) } else { false };
+            let ks_applied = if ks_enabled { apply_killswitch_rules(true, Some(ip)) } else { false };
             if let Ok(mut g) = VPN_STATE.lock() {
                 *g = Some(VpnState {
                     pid,
@@ -1050,6 +1122,16 @@ mod tests {
         assert_eq!(summary[0]["countryCode"], "JP");
         assert_eq!(summary[0]["ip"], "5.6.7.8");
         assert_eq!(summary[0]["relayCount"], 2);
+    }
+
+    #[test]
+    fn killswitch_ranges_exclude_relay_and_private_subnets() {
+        let ranges = killswitch_blocked_remote_ranges(Some("203.0.113.42"));
+        assert!(ranges.contains("203.0.113.41"), "expected upper bound before relay: {ranges}");
+        assert!(ranges.contains("203.0.113.43"), "expected lower bound after relay: {ranges}");
+        assert!(!ranges.contains("203.0.113.42"), "relay IP must NOT be blocked: {ranges}");
+        assert!(ranges.contains("126.255.255.255"), "loopback must be excluded: {ranges}");
+        assert!(ranges.contains("128.0.0.0"), "loopback must be excluded: {ranges}");
     }
 
     #[test]

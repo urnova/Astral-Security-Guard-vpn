@@ -51,7 +51,7 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
       <div className="tb-brand">
         <VanguardLogo size={22} glow={false} />
         <span className="tb-name">Vanguard Core</span>
-        <span className="tb-ver mono">v{appVersion || '2.0.9'}</span>
+        <span className="tb-ver mono">v{appVersion || '2.1.0'}</span>
         {Boolean(appVersion && appVersion.includes('-')) && (
           <span
             style={{
@@ -118,6 +118,8 @@ export default function AppTitlebar({ gamingActive, currentGame, updaterState, o
               ? `MAJ ${Math.round(updaterState.progressPercent || 0)}%`
               : updaterState.status === 'downloaded'
               ? `MAJ v${updaterState.updateInfo.version} prête`
+              : updaterState.status === 'available'
+              ? `MAJ v${updaterState.updateInfo.version}`
               : 'Installation…'}
           </button>
         )}

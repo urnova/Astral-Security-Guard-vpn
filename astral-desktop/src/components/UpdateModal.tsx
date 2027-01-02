@@ -110,7 +110,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
   };
 
   const progress     = updaterState?.progressPercent || 0;
-  const currentVer   = updaterState?.currentVersion || '2.0.9';
+  const currentVer   = updaterState?.currentVersion || '2.1.0';
   const targetVer    = info?.version || '';
   const isDownloaded = updaterState?.status === 'downloaded';
   const isInstalling = installing || updaterState?.status === 'installing';
@@ -223,7 +223,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
               </button>
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleDefer}
                 style={{
                   color: 'var(--muted)',
                   width: 28,
@@ -615,7 +615,7 @@ export default function UpdateModal({ info, onClose, onMinimizeToBackground, gam
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <button
                   className="btn btn-secondary"
-                  onClick={isDownloaded ? handleDefer : onClose}
+                  onClick={handleDefer}
                   style={{ borderRadius: 999, padding: '8px 16px' }}
                 >
                   {isDownloaded ? 'Reporter' : 'Plus tard'}

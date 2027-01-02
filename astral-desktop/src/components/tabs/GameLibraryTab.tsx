@@ -296,10 +296,8 @@ export default function GameLibraryTab({
         setRunningGamesMap(next);
       }
     });
-    const poll = setInterval(refreshRunningGames, 4500);
     return () => {
       unsubRunning?.();
-      clearInterval(poll);
     };
   }, []);
 

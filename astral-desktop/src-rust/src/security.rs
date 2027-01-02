@@ -13,7 +13,7 @@ pub fn get_status() -> Value {
     let now = chrono::Utc::now().timestamp_millis();
     if let Ok(g) = STATUS_CACHE.lock() {
         if let Some((ts, ref v)) = *g {
-            if now - ts < 15_000 {
+            if now - ts < 60_000 {
                 return v.clone();
             }
         }
@@ -23,7 +23,7 @@ pub fn get_status() -> Value {
 $s = Get-MpComputerStatus -ErrorAction SilentlyContinue
 $p = Get-MpPreference -ErrorAction SilentlyContinue
 $fw = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.Enabled }).Count -gt 0
-$tc = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Select-Object -First 30).Count
+$tc = @(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive -eq $true }).Count
 if ($s) {
   @{
     realTimeEnabled = [bool]$s.RealTimeProtectionEnabled

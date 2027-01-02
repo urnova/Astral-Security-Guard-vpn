@@ -113,12 +113,19 @@ export default function OverlayHUD() {
       }).catch(() => {});
     };
 
+    let isVisible = true;
     fetchMetrics();
     fetchPing();
     fetchHudMetrics();
-    const interval = setInterval(fetchMetrics, 2000);
-    const hudInterval = setInterval(fetchHudMetrics, 850);
-    const pingInterval = setInterval(fetchPing, 15000);
+    const pingInterval = setInterval(() => {
+      if (isVisible) fetchPing();
+    }, 15000);
+    const cVis = api.on?.('overlay:state-changed', (d: any) => {
+      if (typeof d?.visible === 'boolean') {
+        isVisible = d.visible;
+        if (isVisible) fetchPing();
+      }
+    });
 
     api.getPresentMonStatus?.().then((res: any) => {
       const st = res?.data ?? res;
@@ -168,9 +175,8 @@ export default function OverlayHUD() {
     });
 
     return () => {
-      clearInterval(interval);
-      clearInterval(hudInterval);
       clearInterval(pingInterval);
+      cVis?.();
       c1?.();
       c2?.();
       c3?.();

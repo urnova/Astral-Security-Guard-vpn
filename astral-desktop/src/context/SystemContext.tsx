@@ -198,7 +198,7 @@ export function SystemProvider({ children }: { children: React.ReactNode }) {
     }, 10000);
     const securityInterval = setInterval(() => {
       if (document.visibilityState === 'visible') refreshSecurity();
-    }, 20000);
+    }, 60000);
     const onVisChange = () => {
       if (document.visibilityState === 'visible') refreshTelemetry();
     };

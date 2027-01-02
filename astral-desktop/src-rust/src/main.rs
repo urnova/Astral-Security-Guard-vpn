@@ -4,6 +4,7 @@ mod astral_auth;
 mod daily_brief;
 mod desktop_notifier;
 mod download_scanner;
+mod fps_engine;
 mod gaming;
 mod ipc;
 mod maintenance;
@@ -134,7 +135,12 @@ fn main() {
     // 0. Migration transparente des données héritées Electron (idempotente, zéro écrasement)
     profile::migrate_legacy_data_once();
 
-    // 1. Auto-updater Astral : nettoyage cache + lancement silencieux si plus récent déjà téléchargé
+    // Nettoyage sécurité au démarrage (règles KillSwitch orphelines, identifiants VPN temp, aperçus Vault déchiffrés)
+    vpn::clear_killswitch_rules();
+    vpn::cleanup_stale_auth_tmp();
+    vault::cleanup_preview_temp();
+
+    // 1. Auto-updater Astral : nettoyage cache + lancement silencieux uniquement si MAJ auto activée
     let udir = updater::updates_dir(&win_util::app_data_dir());
     let cur_ver = env!("CARGO_PKG_VERSION");
     updater::cleanup_old_installers(&udir, cur_ver);
@@ -143,9 +149,11 @@ fn main() {
     } else {
         "stable"
     };
-    if let Some((_new_ver, installer)) = updater::find_cached_newer_installer(&udir, cur_ver, ch) {
-        if updater::launch_update_installer(&installer).is_ok() {
-            return;
+    if profile::get_bool("autoUpdateEnabled", true) {
+        if let Some((_new_ver, installer)) = updater::find_cached_newer_installer(&udir, cur_ver, ch) {
+            if updater::launch_update_installer(&installer).is_ok() {
+                return;
+            }
         }
     }
 
@@ -455,17 +463,20 @@ fn main() {
         });
     }
 
-    // Vérification automatique périodique de mise à jour (6 s au boot, puis toutes les 5 min)
+    // Vérification automatique périodique de mise à jour (6 s au boot, puis toutes les 30 min — zéro harcèlement)
     {
         let em = emitter.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(6));
             loop {
-                let res = ipc::dispatch("updater:check", &[], em.as_ref());
-                if res["status"].as_str() == Some("available") && profile::get_bool("autoUpdateEnabled", true) {
+                let res = ipc::dispatch("updater:check", &[json!({ "manual": false })], em.as_ref());
+                if res["status"].as_str() == Some("available")
+                    && !res["state"]["isDeferred"].as_bool().unwrap_or(false)
+                    && profile::get_bool("autoUpdateEnabled", true)
+                {
                     let _ = ipc::dispatch("updater:download", &[], em.as_ref());
                 }
-                std::thread::sleep(std::time::Duration::from_secs(300));
+                std::thread::sleep(std::time::Duration::from_secs(1800));
             }
         });
     }
@@ -538,16 +549,20 @@ fn main() {
             Event::NewEvents(StartCause::Init) => {}
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 if profile::get_bool("minimizeToTray", true) {
+                    telemetry::set_main_visible(false);
                     window.set_visible(false);
                 } else {
                     let _ = vault::lock_vault();
                     let _ = vpn::disconnect();
+                    gaming::stop_presentmon();
                     let _ = gaming::restore_system_state();
+                    tray::remove_tray_icon();
                     *control_flow = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(ev) => match ev {
                 AppEvent::ShowMain => {
+                    telemetry::set_main_visible(true);
                     window.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
@@ -744,11 +759,17 @@ fn main() {
                     let p_ov = proxy.clone();
                     std::thread::spawn(move || {
                         let res = ipc::dispatch(&cmd_own, &args, em.as_ref());
+                        let should_quit_for_elev = cmd_own == "admin:relaunch-elevated"
+                            && res.get("relaunching").and_then(|v| v.as_bool()).unwrap_or(false);
                         if id > 0 {
                             let res_js = serde_json::to_string(&res).unwrap_or_else(|_| "null".into());
                             let _ = p_ov.send_event(AppEvent::EvalOverlay(format!(
                                 "window.__vgResolve && window.__vgResolve({id}, true, {res_js});"
                             )));
+                        }
+                        if should_quit_for_elev {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            let _ = p_ov.send_event(AppEvent::Quit);
                         }
                     });
                 }
@@ -765,6 +786,7 @@ fn main() {
                     let _ = vpn::disconnect();
                     gaming::stop_presentmon();
                     let _ = gaming::restore_system_state();
+                    tray::remove_tray_icon();
                     *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::Ipc(raw) => {
@@ -807,6 +829,7 @@ fn main() {
                                 ));
                             }
                             if profile::get_bool("minimizeToTray", true) {
+                                telemetry::set_main_visible(false);
                                 window.set_visible(false);
                             } else {
                                 let _ = proxy.send_event(AppEvent::Quit);

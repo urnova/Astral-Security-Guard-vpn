@@ -7,8 +7,7 @@ use std::path::Path;
 const EICAR_SIGNATURE: &str =
     "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
 
-const SUSPICIOUS_PATTERNS: &[(&str, &str, &str)] = &[
-    ("vanguard_eicar_test", "Signature de test EICAR détectée", "critical"),
+const SCRIPT_ONLY_PATTERNS: &[(&str, &str, &str)] = &[
     ("powershell -enc ", "Commande PowerShell obfusquée (-enc)", "high"),
     ("frombase64string(", "Décodage Base64 suspect dans script", "medium"),
     ("invoke-expression", "Exécution dynamique Invoke-Expression", "medium"),
@@ -67,14 +66,13 @@ pub fn scan_file_heuristics(path: &Path) -> Value {
         }));
     }
 
-    // Lecture bornée à 4 Mo pour analyse ultra-rapide
-    let read_limit = size.min(4 * 1024 * 1024) as usize;
-    let content = fs::read(path)
-        .map(|mut b| {
-            b.truncate(read_limit);
-            b
-        })
-        .unwrap_or_default();
+    // Lecture bornée en flux (4 Mo max — ne charge jamais un ISO/jeu multi-Go en RAM)
+    let read_limit = size.min(4 * 1024 * 1024);
+    let mut content = Vec::with_capacity(read_limit.min(64 * 1024) as usize);
+    if let Ok(f) = fs::File::open(path) {
+        use std::io::Read;
+        let _ = f.take(read_limit).read_to_end(&mut content);
+    }
 
     let text_lc = String::from_utf8_lossy(&content).to_lowercase();
 
@@ -87,14 +85,12 @@ pub fn scan_file_heuristics(path: &Path) -> Value {
         }));
     }
 
-    // Détection heuristique sur scripts/exécutables
-    let code_exts = [".exe", ".dll", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".com"];
-    let check_patterns = code_exts.contains(&ext.as_str()) || name.to_lowercase().contains("vanguard-test");
-    if check_patterns && !is_virus {
-        for (rule, desc, sev) in SUSPICIOUS_PATTERNS {
-            if *rule == "vanguard_eicar_test" {
-                continue;
-            }
+    // Motifs heuristiques texte limités aux scripts et fichiers de test Vanguard
+    // (évite les faux positifs massifs sur la table d'imports PE VirtualAlloc des installeurs .exe/.dll légitimes).
+    let script_exts = [".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta"];
+    let check_script_patterns = script_exts.contains(&ext.as_str()) || name.to_lowercase().contains("vanguard-test");
+    if check_script_patterns && !is_virus {
+        for (rule, desc, sev) in SCRIPT_ONLY_PATTERNS {
             if text_lc.contains(rule) {
                 is_suspicious = true;
                 matches.push(json!({
