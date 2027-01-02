@@ -20,16 +20,40 @@ interface SavedTicket {
   subject: string;
   category: 'bug' | 'assistance' | 'suggestion';
   createdAt: number;
+  updatedAt?: string;
   status?: string;
+  priority?: string;
+  messageCount?: number;
+  lastMessage?: string;
+  lastAuthorRole?: string;
+  lastIsTeam?: boolean;
 }
 
-interface TicketReply {
+interface TicketMessage {
+  id?: string;
+  authorRole?: 'user' | 'team' | 'agent' | 'eva' | string;
+  authorName?: string;
+  text?: string;
+  isTeam?: boolean;
+  createdAt?: string | number;
+  // Legacy fallback fields
   author?: string;
   from?: string;
   role?: string;
   message?: string;
   content?: string;
-  createdAt?: string | number;
+}
+
+interface SyncTicketSummary {
+  id: string;
+  subject?: string;
+  status?: string;
+  priority?: string;
+  updatedAt?: string;
+  messageCount?: number;
+  lastMessage?: string;
+  lastAuthorRole?: string;
+  lastIsTeam?: boolean;
 }
 
 const STORAGE_KEY = 'vanguard_support_tickets';
@@ -78,19 +102,96 @@ export default function SupportTab() {
   const [sendingTicket, setSendingTicket] = useState(false);
   const [ticketResult, setTicketResult] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // User profile display name (sent as userName/authorName instead of "Utilisateur")
+  const [userDisplayName, setUserDisplayName] = useState('');
+
   // Tracked Tickets
   const [tickets, setTickets] = useState<SavedTicket[]>(loadSavedTickets);
+  const [syncingTickets, setSyncingTickets] = useState(false);
   const [selectedTicket, setSelectedTicket] = useState<SavedTicket | null>(null);
-  const [ticketDetail, setTicketDetail] = useState<{ status?: string; messages: TicketReply[]; loading: boolean; error?: string }>({
+  const [ticketDetail, setTicketDetail] = useState<{ status?: string; messages: TicketMessage[]; loading: boolean; error?: string }>({
     messages: [],
     loading: false,
   });
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+  const didInitialSyncRef = useRef(false);
+
+  const syncAllTickets = async (listOverride?: SavedTicket[]) => {
+    const baseList = listOverride ?? tickets;
+    if (!api?.supportSyncTickets || baseList.length === 0) return;
+    setSyncingTickets(true);
+    try {
+      const refs = baseList.slice(0, 30).map((t) => ({ id: t.ticketId, token: t.trackingToken }));
+      const res = await api.supportSyncTickets({ tickets: refs });
+      const summaries: SyncTicketSummary[] = Array.isArray(res?.tickets) ? res.tickets : [];
+      if (summaries.length === 0) return;
+      const byId = new Map(summaries.map((s) => [s.id, s]));
+      setTickets((prev) => {
+        const updated = prev.map((t) => {
+          const s = byId.get(t.ticketId);
+          if (!s) return t;
+          return {
+            ...t,
+            subject: s.subject || t.subject,
+            status: s.status || t.status,
+            priority: s.priority || t.priority,
+            updatedAt: s.updatedAt || t.updatedAt,
+            messageCount: typeof s.messageCount === 'number' ? s.messageCount : t.messageCount,
+            lastMessage: typeof s.lastMessage === 'string' ? s.lastMessage : t.lastMessage,
+            lastAuthorRole: s.lastAuthorRole || t.lastAuthorRole,
+            lastIsTeam: typeof s.lastIsTeam === 'boolean' ? s.lastIsTeam : t.lastIsTeam,
+          };
+        });
+        saveTickets(updated);
+        return updated;
+      });
+      setSelectedTicket((cur) => {
+        if (!cur) return cur;
+        const s = byId.get(cur.ticketId);
+        if (!s || !s.status || s.status === cur.status) return cur;
+        return { ...cur, status: s.status, updatedAt: s.updatedAt || cur.updatedAt };
+      });
+    } catch {
+      // Silencieux : garde l'état local affiché
+    } finally {
+      setSyncingTickets(false);
+    }
+  };
+
+  useEffect(() => {
+    api?.getProfile?.().then((p: any) => {
+      if (!p) return;
+      const full = [p.firstName, p.lastName].filter(Boolean).join(' ').trim();
+      const candidate = full || String(p.displayName || p.username || '').trim();
+      if (candidate && candidate.toLowerCase() !== 'utilisateur') {
+        setUserDisplayName(candidate);
+      }
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!didInitialSyncRef.current && tickets.length > 0) {
+      didInitialSyncRef.current = true;
+      void syncAllTickets(tickets);
+    }
+  }, [tickets.length]);
+
+  useEffect(() => {
+    if (view === 'history' && tickets.length > 0) {
+      void syncAllTickets();
+    }
+  }, [view]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, sendingChat]);
+
+  const toEvaHistory = (items: ChatMsg[]) =>
+    items.map((m) => ({
+      role: m.role === 'user' ? 'user' : 'eva',
+      text: m.content,
+    }));
 
   const sendToEva = async (textRaw: string) => {
     const msg = textRaw.trim();
@@ -100,7 +201,7 @@ export default function SupportTab() {
     setMessages(nextHist);
     setSendingChat(true);
     try {
-      const res = await api?.supportChat?.({ message: msg, history: nextHist });
+      const res = await api?.supportChat?.({ message: msg, history: toEvaHistory(messages) });
       const reply = res?.reply || res?.message || res?.answer || res?.error || 'Eva est temporairement indisponible.';
       if (res?.suggestHuman) setSuggestHuman(true);
       setMessages((prev) => [
@@ -136,12 +237,13 @@ export default function SupportTab() {
         title: subject.trim(),
         subject: subject.trim(),
         category,
+        userName: userDisplayName || undefined,
         email: email.trim() || undefined,
         userEmail: email.trim() || undefined,
         message: description.trim(),
         includeDiagnostics: includeDiag,
         sendAsTelemetryError: category === 'bug',
-        evaTranscript: messages.length > 0 ? messages : undefined,
+        evaTranscript: messages.length > 0 ? toEvaHistory(messages) : undefined,
       });
       if (res?.ok || res?.success || res?.ticketId || res?.id) {
         const ticketId = String(res?.ticketId || res?.id || '');
@@ -153,7 +255,11 @@ export default function SupportTab() {
             subject: subject.trim(),
             category,
             createdAt: Date.now(),
-            status: 'open',
+            status: res?.status || 'open',
+            messageCount: 1,
+            lastMessage: description.trim(),
+            lastAuthorRole: 'user',
+            lastIsTeam: false,
           };
           const updated = [entry, ...tickets.filter((t) => t.ticketId !== ticketId)];
           setTickets(updated);
@@ -188,14 +294,30 @@ export default function SupportTab() {
         trackingToken: t.trackingToken,
       });
       if (res?.ok || res?.ticket || Array.isArray(res?.messages) || Array.isArray(res?.replies)) {
-        const msgs = res?.messages || res?.replies || res?.ticket?.messages || [];
-        const status = res?.status || res?.ticket?.status || t.status || 'open';
+        const msgs: TicketMessage[] = res?.ticket?.messages || res?.messages || res?.replies || [];
+        const status = res?.ticket?.status || res?.status || t.status || 'open';
+        const updatedAt = res?.ticket?.updatedAt || t.updatedAt;
+        const messageCount = typeof res?.ticket?.messageCount === 'number' ? res.ticket.messageCount : msgs.length;
+        const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
         setTicketDetail({ status, messages: Array.isArray(msgs) ? msgs : [], loading: false });
-        if (status !== t.status) {
-          const updated = tickets.map((x) => (x.ticketId === t.ticketId ? { ...x, status } : x));
-          setTickets(updated);
+        setTickets((prev) => {
+          const updated = prev.map((x) =>
+            x.ticketId === t.ticketId
+              ? {
+                  ...x,
+                  status,
+                  updatedAt,
+                  messageCount,
+                  lastMessage: lastMsg ? (lastMsg.text ?? lastMsg.message ?? lastMsg.content ?? x.lastMessage) : x.lastMessage,
+                  lastAuthorRole: lastMsg?.authorRole || x.lastAuthorRole,
+                  lastIsTeam: typeof lastMsg?.isTeam === 'boolean' ? lastMsg.isTeam : x.lastIsTeam,
+                }
+              : x
+          );
           saveTickets(updated);
-        }
+          return updated;
+        });
+        setSelectedTicket((cur) => (cur?.ticketId === t.ticketId ? { ...cur, status, updatedAt } : cur));
       } else {
         setTicketDetail({ messages: [], loading: false, error: res?.error || 'Ticket introuvable ou indisponible.' });
       }
@@ -208,14 +330,18 @@ export default function SupportTab() {
     if (!selectedTicket || !replyText.trim() || sendingReply) return;
     setSendingReply(true);
     try {
+      const trimmed = replyText.trim();
       const res = await api?.supportReplyTicket?.({
         ticketId: selectedTicket.ticketId,
         trackingToken: selectedTicket.trackingToken,
-        message: replyText.trim(),
+        text: trimmed,
+        message: trimmed,
+        authorName: userDisplayName || undefined,
       });
       if (res?.ok || res?.success) {
         setReplyText('');
         await openTicketDetail(selectedTicket);
+        void syncAllTickets();
       } else {
         setTicketDetail((prev) => ({ ...prev, error: res?.error || 'Échec de l’envoi de votre réponse.' }));
       }
@@ -231,9 +357,18 @@ export default function SupportTab() {
 
   const statusChip = (st?: string) => {
     const s = (st || 'open').toLowerCase();
-    if (s === 'resolved' || s === 'closed') return { cls: 'ok', label: 'Résolu' };
-    if (s === 'pending' || s === 'waiting') return { cls: 'warn', label: 'En attente' };
+    if (s === 'waiting_user' || s === 'pending' || s === 'waiting') return { cls: 'warn', label: 'Attente client' };
+    if (s === 'in_progress') return { cls: 'acc', label: 'En cours' };
+    if (s === 'resolved') return { cls: 'ok', label: 'Résolu' };
+    if (s === 'closed') return { cls: '', label: 'Fermé' };
     return { cls: 'acc', label: 'Ouvert' };
+  };
+
+  const formatMsgTime = (ts?: string | number) => {
+    if (!ts) return '';
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
   };
 
   return (
@@ -638,11 +773,24 @@ export default function SupportTab() {
         {view === 'history' && (
           <div className="support-history-grid">
             <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4, gap: 6 }}>
                 <b style={{ fontSize: 12.5, color: 'var(--text)' }}>Demandes locales</b>
-                <button type="button" className="btn btn-ghost btn-xs" onClick={() => setView('ticket')}>
-                  <Plus size={12} /> Nouveau
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  {tickets.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      disabled={syncingTickets}
+                      onClick={() => void syncAllTickets()}
+                      title="Synchroniser les statuts"
+                    >
+                      <RefreshCw size={12} className={syncingTickets ? 'spin' : ''} />
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={() => setView('ticket')}>
+                    <Plus size={12} /> Nouveau
+                  </button>
+                </div>
               </div>
               {tickets.length === 0 ? (
                 <div style={{ padding: '24px 12px', textAlign: 'center', fontSize: 12, color: 'var(--muted)' }}>
@@ -675,11 +823,17 @@ export default function SupportTab() {
                         </span>
                         <span className={`chip ${sc.cls}`} style={{ fontSize: 9.5, flexShrink: 0 }}>{sc.label}</span>
                       </div>
+                      {t.lastMessage && (
+                        <div style={{ fontSize: 11, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {t.lastIsTeam ? <span style={{ color: 'var(--a1)', fontWeight: 600 }}>Équipe : </span> : null}
+                          {t.lastMessage}
+                        </div>
+                      )}
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--muted)' }}>
                         <span>{categoryLabel(t.category)} · #{t.ticketId.slice(0, 8)}</span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                           <Clock size={10} />
-                          {new Date(t.createdAt).toLocaleDateString('fr-FR')}
+                          {new Date(t.updatedAt || t.createdAt).toLocaleDateString('fr-FR')}
                         </span>
                       </div>
                     </button>
@@ -728,27 +882,43 @@ export default function SupportTab() {
                       </div>
                     ) : (
                       ticketDetail.messages.map((m, i) => {
-                        const isTeam = m.role === 'staff' || m.role === 'admin' || m.from === 'team';
+                        const isTeam =
+                          m.isTeam === true ||
+                          m.authorRole === 'team' ||
+                          m.authorRole === 'agent' ||
+                          m.authorRole === 'eva' ||
+                          m.role === 'staff' ||
+                          m.role === 'admin' ||
+                          m.from === 'team';
+                        const authorLabel =
+                          m.authorName ||
+                          m.author ||
+                          (isTeam ? 'Équipe Astral' : userDisplayName || 'Vous');
+                        const bodyText = m.text ?? m.message ?? m.content ?? '';
+                        const timeLabel = formatMsgTime(m.createdAt);
                         return (
                           <div
-                            key={i}
+                            key={m.id || i}
                             style={{
                               alignSelf: isTeam ? 'flex-start' : 'flex-end',
                               maxWidth: '82%',
                               padding: '9px 13px',
                               borderRadius: 11,
                               background: isTeam ? 'var(--surface)' : 'rgba(var(--a1r), 0.14)',
-                              border: `1px solid ${isTeam ? 'var(--line)' : 'rgba(var(--a1r), 0.30)'}`,
+                              border: `1px solid ${isTeam ? 'rgba(var(--a1r), 0.28)' : 'rgba(var(--a1r), 0.30)'}`,
                               fontSize: 12.2,
                               lineHeight: 1.5,
                               color: 'var(--text)',
-                              whiteSpace: 'pre-wrap',
+                              whiteSpace: 'pre-line',
+                              wordBreak: 'break-word',
+                              overflowWrap: 'anywhere',
                             }}
                           >
-                            <div style={{ fontSize: 10.5, fontWeight: 700, color: isTeam ? 'var(--a1)' : 'var(--muted)', marginBottom: 3 }}>
-                              {m.author || (isTeam ? 'Équipe Astral' : 'Vous')}
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 10.5, fontWeight: 700, color: isTeam ? 'var(--a1)' : 'var(--muted)', marginBottom: 3 }}>
+                              <span>{authorLabel}</span>
+                              {timeLabel && <span style={{ fontWeight: 400, opacity: 0.78 }}>{timeLabel}</span>}
                             </div>
-                            {m.message || m.content}
+                            {bodyText}
                           </div>
                         );
                       })

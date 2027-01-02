@@ -134,19 +134,47 @@ function installWryBridge() {
     closeWindow: () => invoke('app:close'),
     dragWindow: () => send('app:drag'),
 
-    // Support & Télémétrie (opt-in via proxy astral-website)
-    reportIssue: (payload: { title: string; message: string; includeDiagnostics?: boolean }) =>
-      invoke('support:report-issue', payload),
-    supportChat: (payload: { message: string; history?: Array<{ role: string; content: string }> }) =>
-      invoke('support:chat', payload),
+    // Support & Télémétrie (SDK officiel v2 via proxy Vercel)
+    reportIssue: (payload: {
+      title?: string;
+      subject?: string;
+      message: string;
+      userName?: string;
+      authorName?: string;
+      email?: string;
+      userEmail?: string;
+      category?: string;
+      priority?: string;
+      includeDiagnostics?: boolean;
+      sendAsTelemetryError?: boolean;
+      evaTranscript?: Array<{ role: string; text?: string; content?: string }>;
+    }) => invoke('support:report-issue', payload),
+    supportChat: (payload: {
+      message: string;
+      history?: Array<{ role: string; text?: string; content?: string }>;
+      userKey?: string;
+    }) => invoke('support:chat', payload),
     supportGetTicket: (payload: { ticketId: string; trackingToken: string }) =>
       invoke('support:get-ticket', payload),
-    supportReplyTicket: (payload: { ticketId: string; trackingToken: string; message: string }) =>
-      invoke('support:reply-ticket', payload),
-    sendTelemetryEvent: (payload: { name: string; category?: string; label?: string }) =>
+    supportReplyTicket: (payload: {
+      ticketId: string;
+      trackingToken: string;
+      text?: string;
+      message?: string;
+      authorName?: string;
+    }) => invoke('support:reply-ticket', payload),
+    supportSyncTickets: (payload: { tickets: Array<{ id: string; token: string }> }) =>
+      invoke('support:sync-tickets', payload),
+    sendTelemetryEvent: (payload: { name: string; kind?: string; category?: string; label?: string; durationMs?: number }) =>
       invoke('telemetry:send-event', payload),
-    reportError: (payload: { errorType?: string; level?: 'error' | 'fatal'; message: string; stack?: string }) =>
-      invoke('telemetry:report-error', payload),
+    reportError: (payload: {
+      errorType?: string;
+      level?: 'warning' | 'error' | 'critical' | 'fatal';
+      message: string;
+      stack?: string;
+      stackTrace?: string;
+      breadcrumbs?: string[];
+    }) => invoke('telemetry:report-error', payload),
 
     // Admin & Elevation
     getAdminStatus: () => invoke('admin:get-status'),

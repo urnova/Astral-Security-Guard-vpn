@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod astral_auth;
+mod astral_sdk;
 mod daily_brief;
 mod desktop_notifier;
 mod download_scanner;
@@ -113,18 +114,14 @@ fn main() {
         if profile::get_bool("crashReportingEnabled", true) {
             let raw_msg = info.to_string();
             let clean = desktop_notifier::sanitize_text(&raw_msg);
-            let body = json!({
-                "kind": "error",
-                "level": "fatal",
-                "errorType": "RustPanic",
-                "message": clean,
-                "appVersion": env!("CARGO_PKG_VERSION"),
-                "platform": "windows-rust"
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            let _ = client.report_error(&astral_sdk::ErrorReportPayload {
+                level: Some("fatal".into()),
+                error_type: "RustPanic".into(),
+                message: clean,
+                stack_trace: None,
+                breadcrumbs: None,
             });
-            let _ = win_util::http_agent(5)
-                .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
-                .header("Content-Type", "application/json")
-                .send_json(&body);
         }
         prev_hook(info);
     }));

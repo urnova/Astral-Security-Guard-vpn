@@ -4,9 +4,15 @@ use crate::{desktop_notifier, profile, win_util};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+const DOWNLOAD_ENDPOINTS: &[(&str, &str)] = &[
+    ("Cloudflare Edge", "https://speed.cloudflare.com/__down?bytes=25000000"),
+    ("OVH France", "https://proof.ovh.net/files/100Mb.dat"),
+    ("Hetzner DE", "https://fsn1-speed.hetzner.com/100MB.bin"),
+];
 
 static ADAPTER_CACHE: OnceLock<Mutex<Option<(i64, Value)>>> = OnceLock::new();
 static SPEEDTEST_CANCEL: AtomicBool = AtomicBool::new(false);
@@ -286,6 +292,121 @@ pub fn flush_dns_cache() -> Value {
     }
 }
 
+fn run_download_phase(
+    dl_duration: Duration,
+    dl_warmup: Duration,
+    emit: &(dyn Fn(&str, Value) + Send + Sync),
+) -> Option<(f64, &'static str)> {
+    let dl_start = Instant::now();
+    let dl_done = Arc::new(AtomicBool::new(false));
+    let dl_bytes = Arc::new(AtomicU64::new(0));
+    let active_endpoint = Arc::new(AtomicUsize::new(usize::MAX));
+    let mut dl_handles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let done = dl_done.clone();
+        let bytes = dl_bytes.clone();
+        let active_ep = active_endpoint.clone();
+        let t0 = dl_start;
+        dl_handles.push(std::thread::spawn(move || {
+            let local_agent = win_util::http_agent(10);
+            let mut buf = [0u8; 128 * 1024];
+            let mut endpoint_idx = 0usize;
+            let mut consecutive_failures = 0usize;
+            let ep_count = DOWNLOAD_ENDPOINTS.len();
+            while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                let (_, url) = DOWNLOAD_ENDPOINTS[endpoint_idx];
+                let mut resp = match local_agent
+                    .get(url)
+                    .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
+                    .call()
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        endpoint_idx = (endpoint_idx + 1) % ep_count;
+                        consecutive_failures += 1;
+                        if consecutive_failures == ep_count {
+                            std::thread::sleep(Duration::from_millis(150));
+                        } else if consecutive_failures >= ep_count * 2 {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let mut r = resp.body_mut().as_reader();
+                let mut got_bytes = false;
+                let mut read_err = false;
+                while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            got_bytes = true;
+                            consecutive_failures = 0;
+                            let _ = active_ep.compare_exchange(
+                                usize::MAX,
+                                endpoint_idx,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                            if t0.elapsed() >= dl_warmup && !done.load(Ordering::Relaxed) {
+                                bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            read_err = true;
+                            break;
+                        }
+                    }
+                }
+                if !got_bytes || read_err {
+                    endpoint_idx = (endpoint_idx + 1) % ep_count;
+                    consecutive_failures += 1;
+                    if consecutive_failures == ep_count {
+                        std::thread::sleep(Duration::from_millis(150));
+                    } else if consecutive_failures >= ep_count * 2 {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    let mut down_mbps = 0.0f64;
+    while dl_start.elapsed() < dl_duration {
+        if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
+            dl_done.store(true, Ordering::SeqCst);
+            for h in dl_handles {
+                let _ = h.join();
+            }
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let elapsed = dl_start.elapsed();
+        if elapsed > dl_warmup {
+            let meas_s = (elapsed - dl_warmup).as_secs_f64().max(0.1);
+            let total = dl_bytes.load(Ordering::Relaxed);
+            down_mbps = ((total as f64 * 8.0) / meas_s / 1_000_000.0 * 10.0).round() / 10.0;
+            emit(
+                "network-event",
+                json!({ "type": "speedtest-progress", "phase": "download", "currentMbps": down_mbps }),
+            );
+        }
+    }
+    dl_done.store(true, Ordering::SeqCst);
+    let dl_meas_s = dl_start.elapsed().saturating_sub(dl_warmup).as_secs_f64().max(0.1);
+    let dl_total = dl_bytes.load(Ordering::Relaxed);
+    for h in dl_handles {
+        let _ = h.join();
+    }
+    if dl_total > 0 {
+        down_mbps = ((dl_total as f64 * 8.0) / dl_meas_s / 1_000_000.0 * 10.0).round() / 10.0;
+    }
+    let ep_idx = active_endpoint.load(Ordering::Relaxed);
+    let server_name = DOWNLOAD_ENDPOINTS
+        .get(ep_idx)
+        .map(|(name, _)| *name)
+        .unwrap_or("Cloudflare Edge");
+    Some((down_mbps, server_name))
+}
+
 pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value {
     SPEEDTEST_CANCEL.store(false, Ordering::SeqCst);
     emit("network-event", json!({ "type": "speedtest-start" }));
@@ -317,75 +438,21 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
     };
 
     // Phase 2 : téléchargement multi-flux (6 connexions parallèles, ~6 s, chauffe TCP/TLS 600 ms exclue)
-    let dl_start = Instant::now();
-    let dl_warmup = Duration::from_millis(600);
-    let dl_duration = Duration::from_secs(6);
-    let dl_done = std::sync::Arc::new(AtomicBool::new(false));
-    let dl_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut dl_handles = Vec::with_capacity(6);
-    for _ in 0..6 {
-        let done = dl_done.clone();
-        let bytes = dl_bytes.clone();
-        let t0 = dl_start;
-        dl_handles.push(std::thread::spawn(move || {
-            let local_agent = win_util::http_agent(15);
-            let mut buf = [0u8; 128 * 1024];
-            while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
-                let Ok(mut resp) = local_agent
-                    .get("https://speed.cloudflare.com/__down?bytes=100000000")
-                    .header("User-Agent", concat!("Vanguard-Core/", env!("CARGO_PKG_VERSION")))
-                    .call()
-                else {
-                    break;
-                };
-                let mut r = resp.body_mut().as_reader();
-                while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
-                    match r.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if t0.elapsed() >= dl_warmup {
-                                bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }));
-    }
-    let mut down_mbps = 0.0f64;
-    while dl_start.elapsed() < dl_duration {
-        if SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
-            dl_done.store(true, Ordering::SeqCst);
-            for h in dl_handles { let _ = h.join(); }
-            emit("network-event", json!({ "type": "speedtest-cancelled" }));
-            return json!({ "success": false, "cancelled": true });
-        }
-        std::thread::sleep(Duration::from_millis(150));
-        let elapsed = dl_start.elapsed();
-        if elapsed > dl_warmup {
-            let meas_s = (elapsed - dl_warmup).as_secs_f64().max(0.1);
-            let total = dl_bytes.load(Ordering::Relaxed);
-            down_mbps = ((total as f64 * 8.0) / meas_s / 1_000_000.0 * 10.0).round() / 10.0;
-            emit("network-event", json!({ "type": "speedtest-progress", "phase": "download", "currentMbps": down_mbps }));
-        }
-    }
-    let dl_meas_s = dl_start.elapsed().saturating_sub(dl_warmup).as_secs_f64().max(0.1);
-    dl_done.store(true, Ordering::SeqCst);
-    for h in dl_handles { let _ = h.join(); }
-    let dl_total = dl_bytes.load(Ordering::Relaxed);
-    if dl_total > 0 {
-        down_mbps = ((dl_total as f64 * 8.0) / dl_meas_s / 1_000_000.0 * 10.0).round() / 10.0;
-    }
+    let Some((down_mbps, server_name)) =
+        run_download_phase(Duration::from_secs(6), Duration::from_millis(600), emit)
+    else {
+        emit("network-event", json!({ "type": "speedtest-cancelled" }));
+        return json!({ "success": false, "cancelled": true });
+    };
     emit("network-event", json!({ "type": "speedtest-progress", "phase": "download-complete", "finalDownMbps": down_mbps }));
 
     // Phase 3 : envoi multi-flux (4 connexions parallèles, ~5 s, blocs de 4 Mo, chauffe 500 ms exclue)
     let up_start = Instant::now();
     let up_warmup = Duration::from_millis(500);
     let up_duration = Duration::from_secs(5);
-    let up_done = std::sync::Arc::new(AtomicBool::new(false));
-    let up_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let payload = std::sync::Arc::new(vec![0u8; 4_000_000]);
+    let up_done = Arc::new(AtomicBool::new(false));
+    let up_bytes = Arc::new(AtomicU64::new(0));
+    let payload = Arc::new(vec![0u8; 4_000_000]);
     let mut up_handles = Vec::with_capacity(4);
     for _ in 0..4 {
         let done = up_done.clone();
@@ -394,6 +461,7 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
         let t0 = up_start;
         up_handles.push(std::thread::spawn(move || {
             let local_agent = win_util::http_agent(15);
+            let mut consecutive_failures = 0usize;
             while !done.load(Ordering::Relaxed) && !SPEEDTEST_CANCEL.load(Ordering::Relaxed) {
                 if local_agent
                     .post("https://speed.cloudflare.com/__up")
@@ -402,11 +470,16 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
                     .send(&data[..])
                     .is_ok()
                 {
-                    if t0.elapsed() >= up_warmup {
+                    consecutive_failures = 0;
+                    if t0.elapsed() >= up_warmup && !done.load(Ordering::Relaxed) {
                         bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                     }
                 } else {
-                    break;
+                    consecutive_failures += 1;
+                    if consecutive_failures >= 2 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
                 }
             }
         }));
@@ -430,10 +503,10 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
             }
         }
     }
-    let up_meas_s = up_start.elapsed().saturating_sub(up_warmup).as_secs_f64().max(0.1);
     up_done.store(true, Ordering::SeqCst);
-    for h in up_handles { let _ = h.join(); }
+    let up_meas_s = up_start.elapsed().saturating_sub(up_warmup).as_secs_f64().max(0.1);
     let up_total = up_bytes.load(Ordering::Relaxed);
+    for h in up_handles { let _ = h.join(); }
     if up_total > 0 {
         up_mbps = ((up_total as f64 * 8.0) / up_meas_s / 1_000_000.0 * 10.0).round() / 10.0;
     }
@@ -456,7 +529,7 @@ pub fn speedtest_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -> Value 
         "uploadMbps": up_mbps,
         "pingMs": ping,
         "jitterMs": jitter,
-        "server": "Cloudflare Edge",
+        "server": server_name,
         "timestamp": ts,
         "report": { "overallGrade": grade }
     });
@@ -644,4 +717,36 @@ pub fn wifi_diag() -> Value {
         "radio": radio,
         "raw": out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_endpoints_are_valid_and_avoid_100mb_cf_block() {
+        assert!(DOWNLOAD_ENDPOINTS.len() >= 3);
+        for (name, url) in DOWNLOAD_ENDPOINTS {
+            assert!(!name.is_empty());
+            assert!(url.starts_with("https://"), "URL must use HTTPS: {url}");
+            assert!(
+                !url.contains("bytes=100000000"),
+                "Cloudflare blocks 100 MB single __down requests with HTTP 403"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_speedtest_download_check() {
+        SPEEDTEST_CANCEL.store(false, Ordering::SeqCst);
+        let res = run_download_phase(
+            Duration::from_secs(3),
+            Duration::from_millis(500),
+            &|_, _| {},
+        );
+        let (down_mbps, server) = res.expect("download phase should not be cancelled");
+        println!("live_speedtest_download_check: server={server} download={down_mbps:.1} Mbps");
+        assert!(down_mbps > 5.0, "expected > 5 Mbps download, got {down_mbps:.1} Mbps");
+    }
 }

@@ -15,6 +15,7 @@ export default async function handler(req: any, res: any) {
     chat: '/support/chat',
     ticket: '/support/ticket',
     reply: '/support/ticket/reply',
+    sync: '/support/tickets/sync',
   };
   const suffix = routeMap[action];
   if (!suffix) {

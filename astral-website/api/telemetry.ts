@@ -19,6 +19,20 @@ export default async function handler(req: any, res: any) {
   }
 
   const target = kind === 'event' ? `${HUB_BASE}/telemetry/event` : `${HUB_BASE}/telemetry/error`;
+  const upstreamBody =
+    kind === 'event'
+      ? {
+          ...body,
+          kind: body.eventKind || body.kindEvent || 'feature',
+        }
+      : {
+          ...body,
+          stackTrace: body.stackTrace ?? body.stack ?? undefined,
+        };
+  if (kind === 'event') {
+    delete upstreamBody.kindEvent;
+    delete upstreamBody.eventKind;
+  }
   try {
     const upstream = await fetch(target, {
       method: 'POST',
@@ -26,7 +40,7 @@ export default async function handler(req: any, res: any) {
         'Content-Type': 'application/json',
         'x-service-key': key,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(upstreamBody),
     });
     const text = await upstream.text();
     res.status(upstream.status);

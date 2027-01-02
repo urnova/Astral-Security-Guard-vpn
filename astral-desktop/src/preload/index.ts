@@ -58,6 +58,17 @@ const api = {
   maximizeWindow: () => ipcRenderer.invoke('app:toggle-maximize'),
   closeWindow: () => ipcRenderer.invoke('app:close'),
 
+  // Support & Télémétrie (SDK officiel v2 via proxy Vercel)
+  reportIssue: (payload: any) => ipcRenderer.invoke('support:report-issue', payload),
+  supportChat: (payload: any) => ipcRenderer.invoke('support:chat', payload),
+  supportGetTicket: (payload: { ticketId: string; trackingToken: string }) =>
+    ipcRenderer.invoke('support:get-ticket', payload),
+  supportReplyTicket: (payload: any) => ipcRenderer.invoke('support:reply-ticket', payload),
+  supportSyncTickets: (payload: { tickets: Array<{ id: string; token: string }> }) =>
+    ipcRenderer.invoke('support:sync-tickets', payload),
+  sendTelemetryEvent: (payload: any) => ipcRenderer.invoke('telemetry:send-event', payload),
+  reportError: (payload: any) => ipcRenderer.invoke('telemetry:report-error', payload),
+
   // Admin & Elevation
   getAdminStatus: () => ipcRenderer.invoke('admin:get-status'),
   relaunchElevated: () => ipcRenderer.invoke('admin:relaunch-elevated'),

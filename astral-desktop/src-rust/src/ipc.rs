@@ -1,8 +1,9 @@
 // Routeur IPC central — 100 % des commandes window.vanguard câblées (zéro stub).
 
 use crate::{
-    astral_auth, daily_brief, desktop_notifier, download_scanner, gaming, maintenance, network,
-    overlay, profile, rollback, security, telemetry, tray, updater, vault, vpn, win_util, yara,
+    astral_auth, astral_sdk, daily_brief, desktop_notifier, download_scanner, gaming, maintenance,
+    network, overlay, profile, rollback, security, telemetry, tray, updater, vault, vpn, win_util,
+    yara,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -165,19 +166,17 @@ fn spawn_telemetry_event(name: &'static str, category: &'static str, label: &'st
     };
     let cat = infer_telemetry_category(&clean_name, Some(category));
     std::thread::spawn(move || {
-        let body = json!({
-            "kind": "event",
-            "consent": { "analytics": true },
-            "name": clean_name,
-            "category": cat,
-            "label": label,
-            "appVersion": env!("CARGO_PKG_VERSION"),
-            "platform": "windows-rust"
-        });
-        let _ = win_util::http_agent(8)
-            .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
-            .header("Content-Type", "application/json")
-            .send_json(&body);
+        let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+        let _ = client.track_event(
+            true,
+            &astral_sdk::TelemetryEventPayload {
+                name: clean_name,
+                kind: Some("feature".into()),
+                category: Some(cat.to_string()),
+                label: Some(label.to_string()),
+                duration_ms: None,
+            },
+        );
     });
 }
 
@@ -284,84 +283,110 @@ pub fn dispatch(
             Err(e) => json!({ "success": false, "error": e }),
         },
 
-        // Support / Diagnostics opt-in (via proxy astral-website, zéro clé ask_* dans le binaire)
+        // Support / Diagnostics opt-in (SDK officiel v2 via proxy Vercel, zéro clé ask_* dans le binaire)
         "support:report-issue" => {
             let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            let title = payload.get("title").or_else(|| payload.get("subject")).and_then(|v| v.as_str()).unwrap_or("Signalement Vanguard Core");
-            let msg = payload.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let title = payload
+                .get("subject")
+                .or_else(|| payload.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Signalement Vanguard Core")
+                .trim();
+            let msg = payload
+                .get("message")
+                .or_else(|| payload.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             let session = astral_auth::load_session();
-            let raw_email = payload.get("email").or_else(|| payload.get("userEmail")).and_then(|v| v.as_str()).unwrap_or("");
+            let raw_email = payload
+                .get("userEmail")
+                .or_else(|| payload.get("email"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let effective_email = if !raw_email.trim().is_empty() {
                 Some(raw_email.trim().to_string())
             } else {
                 session.as_ref().and_then(|s| s.email.clone())
             };
             let user_id = session.as_ref().and_then(|s| s.uid.clone());
+            let user_name = astral_sdk::resolve_user_name(
+                payload
+                    .get("userName")
+                    .or_else(|| payload.get("authorName"))
+                    .and_then(|v| v.as_str()),
+            );
+            let eva_hist = astral_sdk::normalize_eva_history(payload.get("evaTranscript"));
             let include_diag = payload.get("includeDiagnostics").and_then(|v| v.as_bool()).unwrap_or(true);
-            let mut body = json!({
-                "title": title,
-                "subject": title,
-                "message": msg,
-                "userId": user_id,
-                "userEmail": effective_email,
-                "category": payload.get("category").and_then(|v| v.as_str()).unwrap_or("bug"),
-                "evaTranscript": payload.get("evaTranscript").cloned().unwrap_or(Value::Null)
-            });
-            if include_diag {
-                if let Some(o) = body.as_object_mut() {
-                    o.insert("appVersion".into(), json!(env!("CARGO_PKG_VERSION")));
-                    o.insert("platform".into(), json!("windows-rust"));
+            let priority = payload
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let app_ver = if include_diag { env!("CARGO_PKG_VERSION") } else { "" };
+            let plat = if include_diag { "windows-rust" } else { "" };
+            let client = astral_sdk::AstralProxyClient::new(app_ver, plat);
+            let ticket_res = match client.create_ticket(&astral_sdk::CreateTicketPayload {
+                user_name,
+                user_email: effective_email,
+                user_id,
+                subject: title.to_string(),
+                message: msg.to_string(),
+                priority,
+                eva_transcript: if eva_hist.is_empty() { None } else { Some(eva_hist) },
+            }) {
+                Ok(res) => {
+                    spawn_telemetry_event("support.ticket_opened", "support", "Ticket support ouvert");
+                    json!({
+                        "ok": res.ok,
+                        "success": res.ok,
+                        "ticketId": res.ticket_id,
+                        "trackingToken": res.tracking_token,
+                        "status": res.status,
+                        "createdAt": res.created_at
+                    })
                 }
-            }
-            let agent = win_util::http_agent(15);
-            let ticket_res = match agent
-                .post("https://vanguardcore.astraltechnologie.fr/api/support?action=ticket")
-                .header("Content-Type", "application/json")
-                .send_json(&body)
-            {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
-                Err(e) => json!({ "success": false, "ok": false, "error": format!("Service support indisponible : {e}") }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
             };
-            let ticket_ok = ticket_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
-                || ticket_res.get("success").and_then(|v| v.as_bool()).unwrap_or(false)
-                || ticket_res.get("ticketId").is_some()
-                || ticket_res.get("id").is_some();
-            if ticket_ok {
-                spawn_telemetry_event("support.ticket_opened", "support", "Ticket support ouvert");
-            }
             if payload.get("sendAsTelemetryError").and_then(|v| v.as_bool()).unwrap_or(false)
                 && profile::get_bool("crashReportingEnabled", true)
-                && !msg.trim().is_empty()
+                && !msg.is_empty()
             {
-                let err_body = json!({
-                    "kind": "error",
-                    "level": "error",
-                    "errorType": "UserBugReport",
-                    "message": desktop_notifier::sanitize_text(&format!("{title}: {msg}")),
-                    "appVersion": env!("CARGO_PKG_VERSION"),
-                    "platform": "windows-rust"
+                let _ = client.report_error(&astral_sdk::ErrorReportPayload {
+                    level: Some("error".into()),
+                    error_type: "UserBugReport".into(),
+                    message: desktop_notifier::sanitize_text(&format!("{title}: {msg}")),
+                    stack_trace: None,
+                    breadcrumbs: None,
                 });
-                let _ = agent
-                    .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
-                    .header("Content-Type", "application/json")
-                    .send_json(&err_body);
             }
             ticket_res
         }
         "support:chat" => {
-            let mut payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            if let Some(obj) = payload.as_object_mut() {
-                obj.entry("userKey".to_string())
-                    .or_insert_with(|| json!(profile::get_or_create_install_id()));
-            }
-            let agent = win_util::http_agent(18);
-            match agent
-                .post("https://vanguardcore.astraltechnologie.fr/api/support?action=chat")
-                .header("Content-Type", "application/json")
-                .send_json(&payload)
-            {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true })),
-                Err(e) => json!({ "success": false, "error": format!("Assistant support indisponible : {e}") }),
+            let payload = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let message = payload
+                .get("message")
+                .or_else(|| payload.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let history = astral_sdk::normalize_eva_history(payload.get("history"));
+            let user_key = payload
+                .get("userKey")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(profile::get_or_create_install_id);
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            match client.ask_eva(message, &history, Some(&user_key)) {
+                Ok(res) => json!({
+                    "ok": res.ok,
+                    "success": res.ok,
+                    "reply": res.reply,
+                    "replyMarkdown": res.reply_markdown,
+                    "truncated": res.truncated,
+                    "suggestHuman": res.suggest_human,
+                    "mode": res.mode
+                }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
             }
         }
         "support:get-ticket" => {
@@ -369,30 +394,75 @@ pub fn dispatch(
             let id = p.get("ticketId").or_else(|| p.get("id")).and_then(|v| v.as_str()).unwrap_or("");
             let tok = p.get("trackingToken").or_else(|| p.get("token")).and_then(|v| v.as_str()).unwrap_or("");
             if id.is_empty() || tok.is_empty() {
-                return json!({ "success": false, "error": "Identifiant ou jeton de suivi manquant." });
+                return json!({ "ok": false, "success": false, "error": "Identifiant ou jeton de suivi manquant." });
             }
-            let url = format!("https://vanguardcore.astraltechnologie.fr/api/support?action=ticket&id={id}&token={tok}");
-            match win_util::http_agent(12).get(&url).call() {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": false, "error": "Réponse invalide." })),
-                Err(e) => json!({ "success": false, "error": format!("Suivi ticket indisponible : {e}") }),
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            match client.get_ticket(id, tok) {
+                Ok(ticket) => json!({ "ok": true, "success": true, "ticket": ticket }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
             }
         }
         "support:reply-ticket" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let id = p.get("ticketId").or_else(|| p.get("id")).and_then(|v| v.as_str()).unwrap_or("");
             let tok = p.get("trackingToken").or_else(|| p.get("token")).and_then(|v| v.as_str()).unwrap_or("");
-            let msg = p.get("message").and_then(|v| v.as_str()).unwrap_or("");
-            if id.is_empty() || tok.is_empty() || msg.trim().is_empty() {
-                return json!({ "success": false, "error": "Message ou identifiant de ticket manquant." });
+            let text = p.get("text").or_else(|| p.get("message")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() || tok.is_empty() || text.is_empty() {
+                return json!({ "ok": false, "success": false, "error": "Message ou identifiant de ticket manquant." });
             }
-            let body = json!({ "ticketId": id, "trackingToken": tok, "message": msg.trim() });
-            match win_util::http_agent(12)
-                .post("https://vanguardcore.astraltechnologie.fr/api/support?action=reply")
-                .header("Content-Type", "application/json")
-                .send_json(&body)
-            {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
-                Err(e) => json!({ "success": false, "error": format!("Envoi de réponse impossible : {e}") }),
+            let author_name = astral_sdk::resolve_user_name(
+                p.get("authorName")
+                    .or_else(|| p.get("userName"))
+                    .and_then(|v| v.as_str()),
+            );
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            match client.reply_ticket(id, tok, text, Some(&author_name)) {
+                Ok(res) => json!({
+                    "ok": res.ok,
+                    "success": res.ok,
+                    "status": res.status,
+                    "message": res.message
+                }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
+            }
+        }
+        "support:sync-tickets" => {
+            let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
+            let refs: Vec<astral_sdk::TicketRef> = p
+                .get("tickets")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let id = item
+                                .get("id")
+                                .or_else(|| item.get("ticketId"))
+                                .and_then(|v| v.as_str())?
+                                .trim();
+                            let token = item
+                                .get("token")
+                                .or_else(|| item.get("trackingToken"))
+                                .and_then(|v| v.as_str())?
+                                .trim();
+                            if id.is_empty() || token.is_empty() {
+                                return None;
+                            }
+                            Some(astral_sdk::TicketRef {
+                                id: id.to_string(),
+                                token: token.to_string(),
+                            })
+                        })
+                        .take(30)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if refs.is_empty() {
+                return json!({ "ok": true, "success": true, "tickets": [] });
+            }
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            match client.sync_tickets(&refs) {
+                Ok(list) => json!({ "ok": true, "success": true, "tickets": list }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
             }
         }
         "telemetry:report-error" => {
@@ -402,6 +472,8 @@ pub fn dispatch(
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
             let level = match p.get("level").and_then(|v| v.as_str()).unwrap_or("error") {
                 "fatal" => "fatal",
+                "critical" => "critical",
+                "warning" => "warning",
                 _ => "error",
             };
             let err_type = p.get("errorType").and_then(|v| v.as_str()).unwrap_or("RendererError");
@@ -409,27 +481,32 @@ pub fn dispatch(
             if msg.trim().is_empty() {
                 return json!({ "success": false, "error": "Message d'erreur vide." });
             }
-            let stack = p
-                .get("stack")
+            let stack_trace = p
+                .get("stackTrace")
+                .or_else(|| p.get("stack"))
                 .and_then(|v| v.as_str())
                 .map(desktop_notifier::sanitize_text)
-                .unwrap_or_default();
-            let body = json!({
-                "kind": "error",
-                "level": level,
-                "errorType": err_type,
-                "message": msg,
-                "stack": if stack.is_empty() { Value::Null } else { json!(stack) },
-                "appVersion": env!("CARGO_PKG_VERSION"),
-                "platform": "windows-rust"
-            });
-            match win_util::http_agent(8)
-                .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
-                .header("Content-Type", "application/json")
-                .send_json(&body)
-            {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true, "ok": true })),
-                Err(e) => json!({ "success": false, "error": format!("Service de rapports d'erreurs indisponible : {e}") }),
+                .filter(|s| !s.is_empty());
+            let breadcrumbs = p
+                .get("breadcrumbs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(desktop_notifier::sanitize_text))
+                        .take(20)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            match client.report_error(&astral_sdk::ErrorReportPayload {
+                level: Some(level.to_string()),
+                error_type: err_type.to_string(),
+                message: msg,
+                stack_trace,
+                breadcrumbs,
+            }) {
+                Ok(_) => json!({ "ok": true, "success": true }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
             }
         }
         "telemetry:send-event" => {
@@ -449,23 +526,24 @@ pub fn dispatch(
                 .get("label")
                 .and_then(|v| v.as_str())
                 .map(|s| desktop_notifier::sanitize_text(&s.chars().take(80).collect::<String>()));
-            let body = json!({
-                "kind": "event",
-                "consent": { "analytics": true },
-                "name": clean_name,
-                "category": cat,
-                "label": label,
-                "appVersion": env!("CARGO_PKG_VERSION"),
-                "platform": "windows-rust"
-            });
-            let agent = win_util::http_agent(10);
-            match agent
-                .post("https://vanguardcore.astraltechnologie.fr/api/telemetry")
-                .header("Content-Type", "application/json")
-                .send_json(&body)
-            {
-                Ok(mut r) => r.body_mut().read_json().unwrap_or_else(|_| json!({ "success": true })),
-                Err(e) => json!({ "success": false, "error": format!("Service télémétrie indisponible : {e}") }),
+            let kind = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let duration_ms = payload.get("durationMs").and_then(|v| v.as_u64());
+            let client = astral_sdk::AstralProxyClient::new(env!("CARGO_PKG_VERSION"), "windows-rust");
+            match client.track_event(
+                true,
+                &astral_sdk::TelemetryEventPayload {
+                    name: clean_name,
+                    kind,
+                    category: Some(cat.to_string()),
+                    label,
+                    duration_ms,
+                },
+            ) {
+                Ok(_) => json!({ "ok": true, "success": true }),
+                Err(e) => json!({ "ok": false, "success": false, "error": e }),
             }
         }
 
