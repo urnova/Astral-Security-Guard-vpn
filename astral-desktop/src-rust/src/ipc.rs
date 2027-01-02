@@ -1119,7 +1119,7 @@ pub fn dispatch(
         }
         "vpn:fetch-servers" => vpn::fetch_servers(arg_bool(args, 0, false)),
         "vpn:connect" => {
-            let res = vpn::connect(arg_str(args, 0));
+            let res = vpn::connect_with_emit(arg_str(args, 0), emit);
             let st = vpn::get_status();
             emit("vpn:state-changed", st.clone());
             emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));

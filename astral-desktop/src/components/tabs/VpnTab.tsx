@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef, memo } from 'react';
 import {
   Power, RefreshCw, Lock,
   AlertTriangle, CheckCircle2, ArrowDown, ArrowUp, X, Check, Download, Upload, Search
@@ -34,7 +34,7 @@ function scoreCountryBestPing(nodes: Array<{ ping: number; sessions: number; spe
   return { bestPing, maxSpeedMbps, activeSessionsTotal };
 }
 
-function CountryCard({
+const CountryCard = memo(function CountryCard({
   country,
   isSelected,
   onSelect,
@@ -69,7 +69,7 @@ function CountryCard({
           : isSelected
             ? 'rgba(var(--a1r),0.12)'
             : 'rgba(255,255,255,0.02)',
-        transition: 'all 0.16s ease',
+        transition: 'border-color 140ms ease, background-color 140ms ease',
       }}
     >
       <span
@@ -150,7 +150,7 @@ function CountryCard({
       </div>
     </button>
   );
-}
+});
 
 export default function VpnTab() {
   const [connected, setConnected] = useState(false);
@@ -195,6 +195,10 @@ export default function VpnTab() {
   const [importLoading, setImportLoading] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
+  const connectedRef = useRef(connected);
+  useEffect(() => {
+    connectedRef.current = connected;
+  }, [connected]);
 
   const refreshEngineState = async () => {
     try {
@@ -364,16 +368,30 @@ export default function VpnTab() {
 
   useEffect(() => {
     let timer: any = null;
-    if (connected) {
+    if (connected || vpnState === 'reconnecting') {
       timer = setInterval(async () => {
         try {
           const s = await api?.vpnGetStatus?.();
           if (s?.status) {
             const st = s.status;
+            if (st.state === 'reconnecting') {
+              setVpnState('reconnecting');
+              setConnected(false);
+              setStatusMessage('Reconnexion automatique en cours…');
+              return;
+            }
+            if (st.state === 'disconnected') {
+              setConnected(false);
+              setVpnState('disconnected');
+              setStatusMessage('Déconnecté.');
+              if (st.lastError) setError(st.lastError);
+              return;
+            }
             if (st.state) {
               setVpnState(st.state);
               setConnected(st.state === 'connected');
             }
+            if (st.statusMessage) setStatusMessage(st.statusMessage);
             if (st.publicIp) setRealPublicIp(st.publicIp);
             if (typeof st.bytesAvailable === 'boolean') setBytesAvailable(st.bytesAvailable);
             if (typeof st.bytesReceived === 'number') setDownBytes(st.bytesReceived);
@@ -386,7 +404,7 @@ export default function VpnTab() {
           }
         } catch {}
       }, 2000);
-    } else {
+    } else if (vpnState === 'disconnected' || vpnState === 'error') {
       setElapsed('00:00');
       setDownBytes(null);
       setUpBytes(null);
@@ -395,7 +413,7 @@ export default function VpnTab() {
     return () => {
       if (timer) clearInterval(timer);
     };
-  }, [connected]);
+  }, [connected, vpnState]);
 
   const handleInstallEngine = async () => {
     if (!api?.vpnInstallEngine || installingEngine) return;
@@ -476,17 +494,17 @@ export default function VpnTab() {
     }
   };
 
-  const handleSelectCountry = async (country: CountryOption) => {
+  const handleSelectCountry = useCallback(async (country: CountryOption) => {
     setSelectedTargetId(country.id);
     setSelectedLabel(country.name);
     setError('');
 
-    if (connected) {
+    if (connectedRef.current) {
       setVpnState('disconnecting');
       setActiveRelayIp('');
       try {
         await api?.vpnDisconnect?.();
-        await new Promise((r) => setTimeout(r, 600));
+        await new Promise((r) => setTimeout(r, 400));
         setVpnState('preparing');
         const res = await api?.vpnConnect?.(country.id);
         if (res?.success) {
@@ -503,7 +521,7 @@ export default function VpnTab() {
         setVpnState('error');
       }
     }
-  };
+  }, []);
 
   const sortedCountries = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -723,6 +741,7 @@ export default function VpnTab() {
 
             {/* Gros bouton de connexion */}
             <button
+              className={`vpn-power-btn${connected ? ' is-connected' : isTransitioning ? ' is-busy' : ''}`}
               onClick={handleToggleConnect}
               disabled={vpnState === 'disconnecting' || engineReady === false}
               title={isTransitioning && vpnState !== 'disconnecting' ? 'Cliquer pour annuler la tentative en cours' : undefined}
@@ -741,8 +760,7 @@ export default function VpnTab() {
                 justifyContent: 'center',
                 gap: 8,
                 opacity: engineReady === false ? 0.45 : 1,
-                boxShadow: connected ? '0 0 28px rgba(104,184,148,0.2)' : '0 8px 24px rgba(0,0,0,0.35)',
-                transition: 'all 0.2s ease',
+                ['--vpn-ring-color' as any]: btnConfig.border,
               }}
             >
               <Power size={34} />
@@ -904,6 +922,7 @@ export default function VpnTab() {
                 borderRadius: 'var(--r-md)',
                 border: '1px solid var(--line)',
                 background: 'rgba(0,0,0,0.16)',
+                contain: 'layout style',
               }}
             >
               {catalogLoading && countries.length === 0 ? (

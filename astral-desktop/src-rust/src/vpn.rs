@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -40,8 +40,61 @@ struct VpnState {
 }
 
 static VPN_STATE: Mutex<Option<VpnState>> = Mutex::new(None);
+static LAST_VPN_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static SERVER_CACHE: OnceLock<Mutex<Option<(i64, Vec<Value>, BTreeMap<String, Vec<Value>>)>>> =
     OnceLock::new();
+
+fn openvpn_log_path() -> PathBuf {
+    win_util::app_data_dir().join("openvpn-last.log")
+}
+
+fn alloc_free_mgmt_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+        .unwrap_or(MGMT_PORT)
+}
+
+fn parse_openvpn_log_error(log_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(log_path).ok()?;
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(80);
+    let tail = &lines[start..];
+    let joined_lc = tail.join("\n").to_lowercase();
+    if joined_lc.contains("access is denied")
+        || joined_lc.contains("opening wintun")
+        || joined_lc.contains("creating wintun")
+        || joined_lc.contains("route addition failed")
+        || joined_lc.contains("requires administrator")
+        || joined_lc.contains("elevation")
+    {
+        return Some(
+            "Droits administrateur requis pour créer le tunnel réseau Wintun. Activez le mode administrateur dans Paramètres → Général & Système."
+                .to_string(),
+        );
+    }
+    if joined_lc.contains("socket bind failed") {
+        return Some("Port de contrôle OpenVPN occupé. Réessayez dans un instant.".to_string());
+    }
+    if joined_lc.contains("auth_failed") || joined_lc.contains("auth-failure") {
+        return Some("Authentification refusée par le serveur VPN.".to_string());
+    }
+    if joined_lc.contains("tls key negotiation failed")
+        || joined_lc.contains("tls error")
+        || joined_lc.contains("connection reset")
+        || joined_lc.contains("inactivity timeout")
+    {
+        return Some("Le relais VPN distant n'a pas répondu (délai TLS dépassé).".to_string());
+    }
+    for line in tail.iter().rev() {
+        let t = line.trim();
+        if t.contains("ERROR:") || t.contains("Exiting due to fatal error") {
+            let trimmed: String = t.chars().take(140).collect();
+            return Some(trimmed);
+        }
+    }
+    None
+}
 
 fn server_cache() -> &'static Mutex<Option<(i64, Vec<Value>, BTreeMap<String, Vec<Value>>)>> {
     SERVER_CACHE.get_or_init(|| Mutex::new(None))
@@ -318,37 +371,96 @@ pub fn execute_msi_installer(consent_given: bool) -> Value {
     }
 }
 
-fn query_mgmt_traffic(port: u16) -> (String, u64, u64) {
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{port}").parse().unwrap(),
-        Duration::from_millis(250),
-    ) else {
-        return ("connecting".into(), 0, 0);
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.write_all(b"state\nstatus 1\n");
-    let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let txt = String::from_utf8_lossy(&buf[..n]);
-    let mut state = "connecting".to_string();
-    let mut rx = 0u64;
-    let mut tx = 0u64;
-    for line in txt.lines() {
-        if line.contains(",CONNECTED,") {
-            state = "connected".into();
-        } else if line.contains(",RECONNECTING,") {
-            state = "reconnecting".into();
-        } else if let Some(v) = line.strip_prefix("TCP/UDP read bytes,") {
-            rx = v.trim().parse().unwrap_or(rx);
-        } else if let Some(v) = line.strip_prefix("TCP/UDP write bytes,") {
-            tx = v.trim().parse().unwrap_or(tx);
-        } else if let Some(v) = line.strip_prefix("TUN/TAP read bytes,") {
-            tx = tx.max(v.trim().parse().unwrap_or(0));
-        } else if let Some(v) = line.strip_prefix("TUN/TAP write bytes,") {
-            rx = rx.max(v.trim().parse().unwrap_or(0));
+fn map_ovpn_state(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CONNECTED" => "connected",
+        "RECONNECTING" => "reconnecting",
+        "ASSIGN_IP" | "ADD_ROUTES" => "assigning_ip",
+        "AUTH" | "GET_CONFIG" => "authenticating",
+        "EXITING" => "exiting",
+        _ => "connecting",
+    }
+}
+
+fn query_mgmt_full(port: u16) -> Option<(String, u64, u64)> {
+    let addr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let read_clone = stream.try_clone().ok()?;
+    let mut reader = BufReader::new(read_clone);
+
+    // Consommer la bannière initiale ">INFO:OpenVPN Management Interface..." si envoyée dans son propre paquet
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if line.starts_with(">INFO:") {
+            break;
         }
     }
-    (state, rx, tx)
+
+    // Commande `state\n` terminée par `END`
+    stream.write_all(b"state\n").ok()?;
+    let _ = stream.flush();
+    let mut state = "connecting".to_string();
+    for _ in 0..32 {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        let t = line.trim();
+        if t == "END" {
+            break;
+        }
+        if t.starts_with('>') || t.starts_with("SUCCESS:") || t.starts_with("ERROR:") {
+            continue;
+        }
+        let mut cols = t.split(',');
+        let _ts = cols.next();
+        if let Some(st_tok) = cols.next() {
+            state = map_ovpn_state(st_tok).to_string();
+        }
+    }
+
+    // Commande `status 1\n` terminée par `END`
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    if stream.write_all(b"status 1\n").is_ok() {
+        let _ = stream.flush();
+        for _ in 0..64 {
+            line.clear();
+            let Ok(n) = reader.read_line(&mut line) else { break };
+            if n == 0 {
+                break;
+            }
+            let t = line.trim();
+            if t == "END" {
+                break;
+            }
+            if let Some(v) = t.strip_prefix("TCP/UDP read bytes,") {
+                rx = v.trim().parse().unwrap_or(rx);
+            } else if let Some(v) = t.strip_prefix("TCP/UDP write bytes,") {
+                tx = v.trim().parse().unwrap_or(tx);
+            } else if let Some(v) = t.strip_prefix("TUN/TAP read bytes,") {
+                tx = tx.max(v.trim().parse().unwrap_or(0));
+            } else if let Some(v) = t.strip_prefix("TUN/TAP write bytes,") {
+                rx = rx.max(v.trim().parse().unwrap_or(0));
+            }
+        }
+    }
+
+    let _ = stream.write_all(b"quit\n");
+    let _ = stream.flush();
+    Some((state, rx, tx))
+}
+
+fn query_mgmt_traffic(port: u16) -> (String, u64, u64) {
+    query_mgmt_full(port).unwrap_or_else(|| ("connecting".into(), 0, 0))
 }
 
 fn ipv4_to_u32(ip: &str) -> Option<u32> {
@@ -481,24 +593,52 @@ pub fn get_status() -> Value {
     };
     if dead_cleanup {
         clear_killswitch_rules();
-        if let Ok(mut g) = VPN_STATE.lock() {
+        let dropped_server = if let Ok(mut g) = VPN_STATE.lock() {
             if let Some(st) = g.take() {
                 if let Some(af) = st.auth_file {
                     let _ = fs::remove_file(af);
                 }
+                Some(st.server_name)
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let reason = parse_openvpn_log_error(&openvpn_log_path())
+            .unwrap_or_else(|| "Le processus OpenVPN s'est arrêté de manière inattendue.".to_string());
+        if let Ok(mut err_g) = LAST_VPN_ERROR.lock() {
+            *err_g = Some(reason.clone());
+        }
+        if let Some(srv) = dropped_server {
+            desktop_notifier::notify(
+                "vpn",
+                "alert",
+                "Tunnel VPN interrompu",
+                &format!("{srv} : {reason}"),
+                Some("vpn"),
+            );
         }
     }
     let g = VPN_STATE.lock().ok();
     if let Some(Some(st)) = g.as_deref() {
         let dur = (chrono::Utc::now().timestamp() - st.started_at).max(0);
-        let (live_state, rx, tx) = query_mgmt_traffic(st.mgmt_port);
+        let (live_state, rx, tx) = match query_mgmt_full(st.mgmt_port) {
+            Some(res) => res,
+            None if dur >= 2 => ("connected".into(), 0, 0),
+            None => query_mgmt_traffic(st.mgmt_port),
+        };
         let is_conn = live_state == "connected";
+        let status_msg = match live_state.as_str() {
+            "connected" => format!("Connecté à {}", st.server_name),
+            "reconnecting" => "Reconnexion automatique en cours…".into(),
+            _ => "Connexion en cours…".into(),
+        };
         let public_ip = st.public_ip.clone().unwrap_or_else(|| st.relay_ip.clone());
         let status_obj = json!({
             "state": live_state,
             "connected": is_conn,
-            "statusMessage": if is_conn { format!("Connecté à {}", st.server_name) } else { "Connexion en cours…".into() },
+            "statusMessage": status_msg,
             "durationSeconds": dur,
             "durationSec": dur,
             "bytesReceived": rx,
@@ -506,7 +646,7 @@ pub fn get_status() -> Value {
             "bytesAvailable": true,
             "publicIp": public_ip,
             "publicIpVerified": st.public_ip_verified,
-            "dnsVerified": live_state == "connected",
+            "dnsVerified": is_conn,
             "relayIp": st.relay_ip,
             "killSwitchActive": st.killswitch_applied,
             "verificationDetails": {
@@ -540,6 +680,7 @@ pub fn get_status() -> Value {
             "killSwitchActive": st.killswitch_applied
         });
     }
+    let last_err = LAST_VPN_ERROR.lock().ok().and_then(|g| g.clone());
     let status_obj = json!({
         "state": "disconnected",
         "connected": false,
@@ -551,7 +692,8 @@ pub fn get_status() -> Value {
         "publicIp": Value::Null,
         "relayIp": Value::Null,
         "killSwitchActive": false,
-        "activeServer": Value::Null
+        "activeServer": Value::Null,
+        "lastError": last_err
     });
     json!({
         "success": true,
@@ -563,7 +705,8 @@ pub fn get_status() -> Value {
         "durationSec": 0,
         "bytesIn": 0,
         "bytesOut": 0,
-        "killSwitchActive": false
+        "killSwitchActive": false,
+        "lastError": last_err
     })
 }
 
@@ -699,34 +842,39 @@ pub fn fetch_servers(force_refresh: bool) -> Value {
     json!({ "success": true, "servers": summary, "countries": summary })
 }
 
-fn poll_mgmt_connected(port: u16) -> Option<bool> {
-    let addr = format!("127.0.0.1:{port}").parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-    let _ = stream.write_all(b"state\n");
-    let mut buf = [0u8; 512];
-    let n = stream.read(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf[..n]);
-    if text.contains(",CONNECTED,") {
-        Some(true)
-    } else if text.contains(",EXITING,") || text.contains(",RECONNECTING,") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, country: &str, code: &str, ip: &str) -> Value {
+fn spawn_openvpn(
+    cfg_path: &Path,
+    auth_file: Option<PathBuf>,
+    label: &str,
+    country: &str,
+    code: &str,
+    ip: &str,
+    emit: &(dyn Fn(&str, Value) + Send + Sync),
+) -> Value {
     let Some(exe) = find_openvpn_exe() else {
         return json!({ "success": false, "error": "Moteur OpenVPN non installé." });
     };
+    let mgmt_port = alloc_free_mgmt_port();
+    let log_path = openvpn_log_path();
+    let _ = fs::remove_file(&log_path);
+
     let mut cmd = win_util::cmd_hidden(&exe.to_string_lossy());
     cmd.args([
         "--config",
         &cfg_path.to_string_lossy(),
         "--management",
         "127.0.0.1",
-        &MGMT_PORT.to_string(),
+        &mgmt_port.to_string(),
+        "--disable-dco",
+        "--data-ciphers",
+        "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC:AES-256-CBC",
+        "--connect-timeout",
+        "8",
+        "--connect-retry",
+        "2",
+        "5",
+        "--log",
+        &log_path.to_string_lossy(),
     ]);
     if has_wintun_driver() {
         cmd.args(["--windows-driver", "wintun"]);
@@ -737,30 +885,66 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
     match cmd.spawn() {
         Ok(mut child) => {
             let pid = child.id();
-            // Vérifier jusqu'à 10 s via le port de management que OpenVPN ne quitte pas en erreur
-            // et atteint CONNECTED (ou reste vivant sans échec précoce)
-            let mut early_exit = false;
-            for _ in 0..20 {
+            // Attendre jusqu'à 15 s que OpenVPN atteigne explicitement l'état CONNECTED
+            let mut reached_connected = false;
+            let mut last_phase = String::new();
+            for _ in 0..30 {
                 std::thread::sleep(Duration::from_millis(500));
                 if let Ok(Some(_status)) = child.try_wait() {
-                    early_exit = true;
                     break;
                 }
-                if let Some(true) = poll_mgmt_connected(MGMT_PORT) {
-                    break;
-                }
-                if let Some(false) = poll_mgmt_connected(MGMT_PORT) {
-                    early_exit = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                if let Some((st, _, _)) = query_mgmt_full(mgmt_port) {
+                    if st == "connected" {
+                        reached_connected = true;
+                        break;
+                    }
+                    if st == "exiting" {
+                        break;
+                    }
+                    if st != last_phase {
+                        last_phase = st.clone();
+                        let msg = match st.as_str() {
+                            "authenticating" => format!("Authentification sur {label}…"),
+                            "assigning_ip" => format!("Attribution de l'adresse IP sur {label}…"),
+                            "reconnecting" => format!("Reconnexion à {label}…"),
+                            _ => format!("Négociation avec {label}…"),
+                        };
+                        emit(
+                            "vpn-event",
+                            json!({
+                                "type": "state-change",
+                                "status": {
+                                    "state": st,
+                                    "connected": false,
+                                    "statusMessage": msg,
+                                    "activeServer": { "country": country, "countryCode": code, "ip": ip, "name": label }
+                                }
+                            }),
+                        );
+                    }
                 }
             }
-            if early_exit {
+            if !reached_connected {
+                let _ = child.kill();
+                let _ = child.wait();
                 if let Some(af) = auth_file {
                     let _ = fs::remove_file(af);
                 }
-                return json!({ "success": false, "error": format!("Échec de la négociation OpenVPN sur {label}.") });
+                let reason = parse_openvpn_log_error(&log_path)
+                    .unwrap_or_else(|| format!("Délai de connexion dépassé sur {label}."));
+                let admin_required = reason.to_lowercase().contains("administrateur");
+                if let Ok(mut err_g) = LAST_VPN_ERROR.lock() {
+                    *err_g = Some(reason.clone());
+                }
+                return json!({
+                    "success": false,
+                    "error": reason,
+                    "message": reason,
+                    "adminRequired": admin_required
+                });
+            }
+            if let Ok(mut err_g) = LAST_VPN_ERROR.lock() {
+                *err_g = None;
             }
             let ks_enabled = profile::get_bool("vpnKillSwitch", false);
             let ks_applied = if ks_enabled { apply_killswitch_rules(true, Some(ip)) } else { false };
@@ -774,7 +958,7 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
                     public_ip: None,
                     public_ip_verified: false,
                     started_at: chrono::Utc::now().timestamp(),
-                    mgmt_port: MGMT_PORT,
+                    mgmt_port,
                     auth_file,
                     killswitch_applied: ks_applied,
                 });
@@ -819,7 +1003,13 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
     }
 }
 
-pub fn connect(raw_server_id: &str) -> Value {
+pub fn connect_with_emit(
+    raw_server_id: &str,
+    emit: &(dyn Fn(&str, Value) + Send + Sync),
+) -> Value {
+    if let Ok(mut err_g) = LAST_VPN_ERROR.lock() {
+        *err_g = None;
+    }
     // Accepter "custom:ovpn" (profil importé), "country:JP" (VpnTab), "JP", ou "vg-JP-1.2.3.4"
     let trimmed = raw_server_id.trim();
     if trimmed.eq_ignore_ascii_case("custom:ovpn") {
@@ -838,7 +1028,7 @@ pub fn connect(raw_server_id: &str) -> Value {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Profil .ovpn personnalisé".into());
         let _ = disconnect();
-        let mut res = spawn_openvpn(&cfg_path, auth_opt, &label, &label, "CUSTOM", "ovpn");
+        let mut res = spawn_openvpn(&cfg_path, auth_opt, &label, &label, "CUSTOM", "ovpn", emit);
         if let Some(o) = res.as_object_mut() {
             o.insert("serverId".into(), json!("custom:ovpn"));
             o.insert("label".into(), json!(label));
@@ -883,9 +1073,12 @@ pub fn connect(raw_server_id: &str) -> Value {
     } else {
         1
     };
+    let attempts: Vec<Value> = candidates.into_iter().take(max_attempts.max(1)).collect();
+    let total_attempts = attempts.len();
 
     let _ = disconnect();
-    for srv in candidates.into_iter().take(max_attempts.max(1)) {
+    let mut last_reason = String::new();
+    for (idx, srv) in attempts.into_iter().enumerate() {
         let b64 = srv["ovpnBase64"].as_str().unwrap_or("");
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
             continue;
@@ -897,27 +1090,42 @@ pub fn connect(raw_server_id: &str) -> Value {
         let country = srv["country"].as_str().unwrap_or("VPN");
         let code = srv["countryCode"].as_str().unwrap_or("");
         let ip = srv["ip"].as_str().unwrap_or("");
-        let res = spawn_openvpn(
-            &cfg_path,
-            None,
-            &format!("{country} · {ip}"),
-            country,
-            code,
-            ip,
+        let label = format!("{country} · {ip}");
+        emit(
+            "vpn-event",
+            json!({
+                "type": "state-change",
+                "status": {
+                    "state": "connecting",
+                    "connected": false,
+                    "statusMessage": format!("Tentative relais {}/{total_attempts} ({label})…", idx + 1),
+                    "activeServer": { "country": country, "countryCode": code, "ip": ip, "name": label }
+                }
+            }),
         );
+        let res = spawn_openvpn(&cfg_path, None, &label, country, code, ip, emit);
         if res["success"].as_bool().unwrap_or(false) {
             return res;
         }
+        if let Some(err) = res["error"].as_str() {
+            last_reason = err.to_string();
+        }
+        if res["adminRequired"].as_bool().unwrap_or(false) {
+            return res;
+        }
     }
-    let err_msg = "Impossible de démarrer un relais VPN pour ce pays.";
-    desktop_notifier::notify(
-        "vpn",
-        "alert",
-        "Connexion VPN impossible",
-        "Aucun relais disponible n'a répondu pour ce pays.",
-        Some("vpn"),
-    );
+    let err_msg = if last_reason.is_empty() {
+        "Impossible de démarrer un relais VPN pour ce pays.".to_string()
+    } else {
+        last_reason
+    };
+    desktop_notifier::notify("vpn", "alert", "Connexion VPN impossible", &err_msg, Some("vpn"));
     json!({ "success": false, "error": err_msg, "message": err_msg })
+}
+
+#[allow(dead_code)]
+pub fn connect(raw_server_id: &str) -> Value {
+    connect_with_emit(raw_server_id, &|_, _| {})
 }
 
 pub fn stage_imported_profile(content: &str, username: &str, password: &str, label: &str) -> Value {
@@ -1185,6 +1393,58 @@ mod tests {
         assert!(!ranges.contains("203.0.113.42"), "relay IP must NOT be blocked: {ranges}");
         assert!(ranges.contains("126.255.255.255"), "loopback must be excluded: {ranges}");
         assert!(ranges.contains("128.0.0.0"), "loopback must be excluded: {ranges}");
+    }
+
+    #[test]
+    fn mgmt_client_parses_split_banner_state_and_status_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept mgmt client");
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            // Envoyer la bannière dans son propre paquet TCP séparé
+            sock.write_all(b">INFO:OpenVPN Management Interface Version 5 -- type 'help' for more info\r\n")
+                .unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut cmd = String::new();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "state");
+            sock.write_all(b"1798908000,CONNECTED,SUCCESS,10.0.0.2,1.2.3.4,1195\r\nEND\r\n")
+                .unwrap();
+            sock.flush().unwrap();
+
+            cmd.clear();
+            reader.read_line(&mut cmd).unwrap();
+            assert_eq!(cmd.trim(), "status 1");
+            sock.write_all(
+                b"TUN/TAP read bytes,4096\r\nTUN/TAP write bytes,8192\r\nTCP/UDP read bytes,9000\r\nTCP/UDP write bytes,4500\r\nEND\r\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+        });
+
+        let res = query_mgmt_full(port);
+        server.join().unwrap();
+        assert_eq!(res, Some(("connected".to_string(), 9000, 4500)));
+    }
+
+    #[test]
+    fn parse_openvpn_log_error_detects_wintun_admin_and_tls_timeout() {
+        let dir = std::env::temp_dir();
+        let p1 = dir.join("vg-test-ovpn-wintun.log");
+        fs::write(&p1, "Opening Wintun adapter failed: Access is denied\nExiting due to fatal error\n").unwrap();
+        let msg1 = parse_openvpn_log_error(&p1).expect("expected admin error");
+        assert!(msg1.to_lowercase().contains("administrateur"), "got: {msg1}");
+        let _ = fs::remove_file(&p1);
+
+        let p2 = dir.join("vg-test-ovpn-tls.log");
+        fs::write(&p2, "TLS Error: TLS key negotiation failed to occur within 60 seconds\n").unwrap();
+        let msg2 = parse_openvpn_log_error(&p2).expect("expected tls error");
+        assert!(msg2.to_lowercase().contains("tls"), "got: {msg2}");
+        let _ = fs::remove_file(&p2);
     }
 
     #[test]
