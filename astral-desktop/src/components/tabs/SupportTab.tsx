@@ -11,6 +11,7 @@ type SupportView = 'eva' | 'ticket' | 'history';
 interface ChatMsg {
   role: 'user' | 'assistant';
   content: string;
+  truncated?: boolean;
 }
 
 interface SavedTicket {
@@ -102,7 +103,10 @@ export default function SupportTab() {
       const res = await api?.supportChat?.({ message: msg, history: nextHist });
       const reply = res?.reply || res?.message || res?.answer || res?.error || 'Eva est temporairement indisponible.';
       if (res?.suggestHuman) setSuggestHuman(true);
-      setMessages((prev) => [...prev, { role: 'assistant', content: String(reply) }]);
+      setMessages((prev) => [
+        ...prev,
+        { role: 'assistant', content: String(reply), truncated: Boolean(res?.truncated) },
+      ]);
     } catch (e: any) {
       setMessages((prev) => [...prev, { role: 'assistant', content: e?.message || 'Impossible de joindre le service Support Eva.' }]);
     } finally {
@@ -365,8 +369,8 @@ export default function SupportTab() {
             <div
               style={{
                 flex: 1,
-                minHeight: 330,
-                maxHeight: 420,
+                minHeight: 380,
+                maxHeight: 'calc(100vh - 340px)',
                 overflowY: 'auto',
                 background: 'var(--bg)',
                 border: '1px solid var(--line)',
@@ -432,7 +436,7 @@ export default function SupportTab() {
                       key={idx}
                       style={{
                         alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start',
-                        maxWidth: '78%',
+                        maxWidth: m.role === 'user' ? '78%' : '86%',
                         padding: '10px 14px',
                         borderRadius: 12,
                         fontSize: 12.5,
@@ -440,10 +444,17 @@ export default function SupportTab() {
                         background: m.role === 'user' ? 'rgba(var(--a1r), 0.16)' : 'var(--surface)',
                         border: `1px solid ${m.role === 'user' ? 'rgba(var(--a1r), 0.34)' : 'var(--line)'}`,
                         color: 'var(--text)',
-                        whiteSpace: 'pre-wrap',
+                        whiteSpace: 'pre-line',
+                        wordBreak: 'break-word',
+                        overflowWrap: 'anywhere',
                       }}
                     >
                       {m.content}
+                      {m.role === 'assistant' && m.truncated && (
+                        <div style={{ marginTop: 8, fontSize: 11, color: 'var(--muted)', fontStyle: 'italic' }}>
+                          Réponse abrégée — demandez la suite ou ouvrez un ticket si besoin.
+                        </div>
+                      )}
                     </div>
                   ))}
                   {sendingChat && (
