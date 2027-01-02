@@ -172,6 +172,7 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   const [includeRecycleBin, setIncludeRecycleBin] = useState(false);
   const [selectedDriveLetters, setSelectedDriveLetters] = useState<string[]>([]);
   const [selectedTotal, setSelectedTotal] = useState('0 Mo');
+  const [cleanupItems, setCleanupItems] = useState<CleanItem[]>([]);
   const [startupSearch, setStartupSearch] = useState('');
   const [loadingDisks, setLoadingDisks] = useState(true);
   const [loadingHardware, setLoadingHardware] = useState(true);
@@ -238,6 +239,10 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   }, [showConfirmModal]);
 
   useEffect(() => {
+    updateTotal(cleanupItems);
+  }, [cleanupItems, includeRecycleBin, selectedDriveLetters]);
+
+  useEffect(() => {
     loadData();
 
     const cleanupMaint = api?.on?.('perf:maintenance-progress', (d: any) => {
@@ -288,12 +293,15 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
             inaccessible: Boolean(i.inaccessible),
             warning: i.warning,
           }));
+          setCleanupItems(mapped);
           updateTotal(mapped);
         } else {
+          setCleanupItems([]);
           setSelectedTotal('0 Mo');
         }
       })
       .catch(() => {
+        setCleanupItems([]);
         setSelectedTotal('0 Mo');
       });
   };
@@ -302,7 +310,8 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
     try {
       let apps = await api?.getStartupApps?.();
       if (!Array.isArray(apps) || apps.length === 0) {
-        apps = await api?.getStartup?.();
+        const raw = await api?.getStartup?.();
+        apps = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
       }
       if (Array.isArray(apps) && apps.length > 0) {
         setStartupApps(
@@ -399,8 +408,14 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
   };
 
   const updateTotal = (items: CleanItem[]) => {
+    const bootDisk = physicalDisks.find((d) => d.isSystemDisk);
+    const bootLetter = (bootDisk ? driveLetterOf(bootDisk) : null) || 'C:';
+    const hasBoot = selectedDriveLetters.length === 0 || selectedDriveLetters.includes(bootLetter);
     const bytes = items
-      .filter((i) => !i.inaccessible && (i.id === 'userTemp' || i.id === 'winTemp' || (includeRecycleBin && i.id === 'recycleBin')))
+      .filter((i) => !i.inaccessible && (
+        (hasBoot && (i.id === 'userTemp' || i.id === 'winTemp')) ||
+        (includeRecycleBin && i.id === 'recycleBin')
+      ))
       .reduce((s, i) => s + i.bytes, 0);
     if (bytes === 0) {
       setSelectedTotal('0 Mo');
@@ -430,11 +445,6 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
 
   const handleLaunchCleanupClick = () => {
     if (!api || maintaining || maintainingRef.current) return;
-    if (gamingActive) {
-      setNotice('Nettoyage mis en pause pendant votre partie en cours.', 'warn');
-      setTimeout(() => setNotice(''), 4000);
-      return;
-    }
     if (selectedDriveLetters.length === 0) {
       setNotice('Sélectionnez au moins un disque à nettoyer.', 'warn');
       setTimeout(() => setNotice(''), 3000);
@@ -866,6 +876,32 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                 <p style={{ fontSize: 11, color: 'var(--muted)', margin: '10px 0 0', lineHeight: 1.45 }}>
                   Vos documents personnels, photos et jeux ne sont jamais touchés.
                 </p>
+                {gamingActive && !maintaining && (
+                  <p style={{ fontSize: 11, color: 'var(--warn)', margin: '6px 0 0', lineHeight: 1.4 }}>
+                    Jeu détecté : le nettoyage manuel reste disponible (les fichiers actifs du jeu ne sont pas touchés).
+                  </p>
+                )}
+                {notice && (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      background: toneBg(noticeState.tone, 14),
+                      border: `1px solid ${toneBg(noticeState.tone, 38)}`,
+                      color: TONE_VAR[noticeState.tone],
+                      borderRadius: 'var(--r-sm)',
+                      padding: '6px 12px',
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      textAlign: 'left',
+                    }}
+                  >
+                    {noticeState.tone === 'ok' ? <CheckCircle2 size={14} style={{ flexShrink: 0 }} /> : <AlertTriangle size={14} style={{ flexShrink: 0 }} />}
+                    <span>{notice}</span>
+                  </div>
+                )}
 
                 {showConfirmModal && !maintaining && (
                   <div
@@ -923,10 +959,10 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                     </span>
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllDrives(true)} disabled={loadingDisks || maintaining || selectableDisks.length === 0}>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllDrives(true)} disabled={loadingDisks || maintaining || showConfirmModal || selectableDisks.length === 0}>
                       Tout sélectionner
                     </button>
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllDrives(false)} disabled={loadingDisks || maintaining || selectedCount === 0}>
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => toggleAllDrives(false)} disabled={loadingDisks || maintaining || showConfirmModal || selectedCount === 0}>
                       Tout désélectionner
                     </button>
                     <button type="button" className="btn btn-ghost btn-xs" onClick={() => loadDisksData(false)} disabled={loadingDisks || maintaining}>
@@ -1339,6 +1375,11 @@ export default function PerformanceTab({ gamingActive }: { gamingActive?: boolea
                                   <button type="button" className="btn btn-primary btn-sm" onClick={handleDownloadGpuUpdate}>
                                     Télécharger la mise à jour
                                   </button>
+                                )}
+                                {gpuDownload.error && (
+                                  <div style={{ fontSize: 11.5, color: 'var(--bad)', marginTop: 2 }}>
+                                    {gpuDownload.error}
+                                  </div>
                                 )}
                               </div>
                             ) : gpuUpdate.error ? (

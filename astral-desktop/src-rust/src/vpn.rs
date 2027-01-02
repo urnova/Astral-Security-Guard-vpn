@@ -820,11 +820,35 @@ fn spawn_openvpn(cfg_path: &Path, auth_file: Option<PathBuf>, label: &str, count
 }
 
 pub fn connect(raw_server_id: &str) -> Value {
-    // Accepter "country:JP" (VpnTab), "JP", ou "vg-JP-1.2.3.4"
-    let server_id = raw_server_id
-        .trim()
-        .strip_prefix("country:")
-        .unwrap_or_else(|| raw_server_id.trim());
+    // Accepter "custom:ovpn" (profil importé), "country:JP" (VpnTab), "JP", ou "vg-JP-1.2.3.4"
+    let trimmed = raw_server_id.trim();
+    if trimmed.eq_ignore_ascii_case("custom:ovpn") {
+        let cfg_path = win_util::app_data_dir().join("custom-vpn.ovpn");
+        if !cfg_path.exists() {
+            let msg = "Aucun profil .ovpn importé. Préparez un profil d'abord.";
+            return json!({ "success": false, "error": msg, "message": msg });
+        }
+        let auth_path = win_util::app_data_dir().join("vpn-auth.tmp");
+        let auth_opt = if auth_path.exists() { Some(auth_path) } else { None };
+        let meta_path = win_util::app_data_dir().join("custom-vpn-meta.json");
+        let label = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("label").and_then(|l| l.as_str()).map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Profil .ovpn personnalisé".into());
+        let _ = disconnect();
+        let mut res = spawn_openvpn(&cfg_path, auth_opt, &label, &label, "CUSTOM", "ovpn");
+        if let Some(o) = res.as_object_mut() {
+            o.insert("serverId".into(), json!("custom:ovpn"));
+            o.insert("label".into(), json!(label));
+            if let Some(err) = o.get("error").cloned() {
+                o.entry("message").or_insert(err);
+            }
+        }
+        return res;
+    }
+    let server_id = trimmed.strip_prefix("country:").unwrap_or(trimmed);
     let _ = fetch_servers(false);
     let candidates: Vec<Value> = {
         let g = server_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -896,12 +920,10 @@ pub fn connect(raw_server_id: &str) -> Value {
     json!({ "success": false, "error": err_msg, "message": err_msg })
 }
 
-pub fn connect_imported_profile(content: &str, username: &str, password: &str, label: &str) -> Value {
+pub fn stage_imported_profile(content: &str, username: &str, password: &str, label: &str) -> Value {
     if content.trim().is_empty() {
-        return json!({ "success": false, "error": "Contenu .ovpn vide." });
+        return json!({ "success": false, "error": "Contenu .ovpn vide.", "message": "Contenu .ovpn vide." });
     }
-    let _ = disconnect();
-    // Si des identifiants sont fournis, retirer toute directive auth-user-pass nue pour passer notre fichier temp
     let sanitized: String = content
         .lines()
         .filter(|l| {
@@ -916,27 +938,58 @@ pub fn connect_imported_profile(content: &str, username: &str, password: &str, l
 
     let cfg_path = win_util::app_data_dir().join("custom-vpn.ovpn");
     if let Err(e) = fs::write(&cfg_path, sanitized) {
-        return json!({ "success": false, "error": format!("Écriture du profil impossible : {e}") });
+        let msg = format!("Écriture du profil impossible : {e}");
+        return json!({ "success": false, "error": msg, "message": msg });
     }
-    let auth_file = if !username.is_empty() {
-        let p = win_util::app_data_dir().join("vpn-auth.tmp");
-        if fs::write(&p, format!("{username}\n{password}\n")).is_ok() {
-            Some(p)
-        } else {
-            None
+    let auth_path = win_util::app_data_dir().join("vpn-auth.tmp");
+    if !username.is_empty() {
+        if let Err(e) = fs::write(&auth_path, format!("{username}\n{password}\n")) {
+            let msg = format!("Écriture des identifiants impossible : {e}");
+            return json!({ "success": false, "error": msg, "message": msg });
         }
     } else {
-        None
-    };
-    let mut res = spawn_openvpn(&cfg_path, auth_file, label, label, "CUSTOM", "ovpn");
-    if let Some(o) = res.as_object_mut() {
-        o.insert("serverId".into(), json!("custom:ovpn"));
-        o.insert("label".into(), json!(if label.is_empty() { "Profil .ovpn personnalisé" } else { label }));
-        if let Some(err) = o.get("error").cloned() {
-            o.entry("message").or_insert(err);
-        }
+        let _ = fs::remove_file(&auth_path);
     }
-    res
+    let final_label = if label.trim().is_empty() {
+        "Profil .ovpn personnalisé"
+    } else {
+        label.trim()
+    };
+    let meta_path = win_util::app_data_dir().join("custom-vpn-meta.json");
+    let _ = fs::write(
+        &meta_path,
+        serde_json::to_string(&json!({ "label": final_label })).unwrap_or_default(),
+    );
+    json!({
+        "success": true,
+        "serverId": "custom:ovpn",
+        "label": final_label
+    })
+}
+
+pub fn clear_imported_profile() -> Value {
+    let was_custom = VPN_STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.country_code == "CUSTOM"))
+        .unwrap_or(false);
+    if was_custom {
+        let _ = disconnect();
+    }
+    let dir = win_util::app_data_dir();
+    let _ = fs::remove_file(dir.join("custom-vpn.ovpn"));
+    let _ = fs::remove_file(dir.join("vpn-auth.tmp"));
+    let _ = fs::remove_file(dir.join("custom-vpn-meta.json"));
+    json!({ "success": true })
+}
+
+#[allow(dead_code)]
+pub fn connect_imported_profile(content: &str, username: &str, password: &str, label: &str) -> Value {
+    let staged = stage_imported_profile(content, username, password, label);
+    if !staged["success"].as_bool().unwrap_or(false) {
+        return staged;
+    }
+    connect("custom:ovpn")
 }
 
 pub fn disconnect() -> Value {

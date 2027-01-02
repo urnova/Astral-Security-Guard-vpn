@@ -203,6 +203,9 @@ export default function App() {
       if (typeof (data as any).autoUpdateEnabled === 'boolean') {
         await api.setAutoUpdate?.((data as any).autoUpdateEnabled);
       }
+      if (typeof (data as any).scheduledMaintenanceEnabled === 'boolean') {
+        await api.saveMaintenanceSchedule?.({ enabled: (data as any).scheduledMaintenanceEnabled });
+      }
       if (typeof (data as any).gamingAutoDetect === 'boolean') {
         await api.setAutoDetect?.((data as any).gamingAutoDetect);
       }

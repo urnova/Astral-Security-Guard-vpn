@@ -511,32 +511,72 @@ $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Obje
     info
 }
 
+fn extract_guid_from_str(s: &str) -> Option<String> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 36 {
+        return None;
+    }
+    for i in 0..=chars.len() - 36 {
+        let slice = &chars[i..i + 36];
+        if slice[8] == '-'
+            && slice[13] == '-'
+            && slice[18] == '-'
+            && slice[23] == '-'
+            && slice.iter().enumerate().all(|(idx, c)| {
+                matches!(idx, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit()
+            })
+        {
+            return Some(slice.iter().collect::<String>().to_lowercase());
+        }
+    }
+    None
+}
+
 pub fn get_power_plans() -> Value {
     let hw = get_hardware_info();
     let is_laptop = hw.get("isLaptop").and_then(|v| v.as_bool()).unwrap_or(false);
-    let Ok(out) = win_util::run_output("powercfg", &["/list"]) else {
-        return json!({ "success": false, "isLaptop": is_laptop, "plans": [] });
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
+
+    // 1. CIM UTF-8 (fonctionne sur Windows français, anglais et toutes les locales sans casser les accents)
+    let ps = "@(Get-CimInstance -Namespace root\\cimv2\\power -ClassName Win32_PowerPlan -ErrorAction SilentlyContinue | Select-Object InstanceID, ElementName, IsActive) | ConvertTo-Json -Compress";
     let mut plans = Vec::new();
-    for line in text.lines() {
-        if let Some(pos) = line.find("GUID:") {
-            let rest = line[pos + 5..].trim();
-            let parts: Vec<&str> = rest.splitn(2, ' ').collect();
-            if parts.len() == 2 {
-                let guid = parts[0].trim().to_string();
-                let name = parts[1]
-                    .trim()
-                    .trim_end_matches('*')
-                    .trim()
-                    .trim_start_matches('(')
-                    .trim_end_matches(')')
-                    .to_string();
-                let active = line.trim_end().ends_with('*');
-                plans.push(json!({ "guid": guid, "name": name, "active": active }));
+    if let Ok(raw) = win_util::run_ps(ps) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let items: Vec<Value> = match val {
+                Value::Array(a) => a,
+                o if o.is_object() => vec![o],
+                _ => vec![],
+            };
+            for it in items {
+                let inst = it.get("InstanceID").and_then(|v| v.as_str()).unwrap_or("");
+                let name = it.get("ElementName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let active = it.get("IsActive").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(guid) = extract_guid_from_str(inst) {
+                    plans.push(json!({ "guid": guid, "name": name, "active": active }));
+                }
             }
         }
     }
+
+    // 2. Fallback locale-agnostique sur `powercfg /list` (détection par motif UUID 36 chars)
+    if plans.is_empty() {
+        if let Ok(out) = win_util::run_output("powercfg", &["/list"]) {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(guid) = extract_guid_from_str(line) {
+                    let active = line.trim_end().ends_with('*');
+                    let name = line
+                        .split('(')
+                        .nth(1)
+                        .and_then(|s| s.split(')').next())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| guid.clone());
+                    plans.push(json!({ "guid": guid, "name": name, "active": active }));
+                }
+            }
+        }
+    }
+
     json!({ "success": true, "isLaptop": is_laptop, "plans": plans })
 }
 

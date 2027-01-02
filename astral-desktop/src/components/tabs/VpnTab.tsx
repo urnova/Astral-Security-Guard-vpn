@@ -260,7 +260,7 @@ export default function VpnTab() {
         }
       } else {
         setCountries([]);
-        setCatalogError(res?.message || 'Liste des serveurs temporairement indisponible.');
+        setCatalogError(res?.message || res?.error || 'Liste des serveurs temporairement indisponible.');
       }
     } catch (err: any) {
       setCountries([]);
@@ -409,7 +409,7 @@ export default function VpnTab() {
         setEngineReady(true);
         await refreshEngineState();
       } else {
-        setError(res?.message || 'Impossible d’installer le moteur VPN.');
+        setError(res?.message || res?.error || 'Impossible d’installer le moteur VPN.');
       }
     } catch (err: any) {
       setError(err?.message || 'Erreur lors de l’installation du moteur VPN.');
@@ -467,7 +467,7 @@ export default function VpnTab() {
         setVpnState('connected');
       } else {
         setConnected(false);
-        setError(res?.message || 'Impossible d’établir la connexion VPN.');
+        setError(res?.message || res?.error || 'Impossible d’établir la connexion VPN.');
         setVpnState('error');
       }
     } catch (err: any) {
@@ -493,7 +493,7 @@ export default function VpnTab() {
           setConnected(true);
           setVpnState('connected');
         } else {
-          setError(res?.message || `Impossible de basculer vers ${country.name}.`);
+          setError(res?.message || res?.error || `Impossible de basculer vers ${country.name}.`);
           setConnected(false);
           setVpnState('error');
         }
@@ -1080,7 +1080,7 @@ export default function VpnTab() {
                           setSelectedLabel(res.label);
                           fetchCatalog(false);
                         } else {
-                          setImportError(res?.message || 'Ce profil ne peut pas être utilisé.');
+                          setImportError(res?.message || res?.error || 'Ce profil ne peut pas être utilisé.');
                         }
                       } catch (e: any) {
                         setImportError(e?.message || 'Erreur inattendue.');
@@ -1114,6 +1114,13 @@ export default function VpnTab() {
                         setImportedPassword('');
                         setImportedLabel('');
                         setImportError(null);
+                        if (countries.length > 0) {
+                          setSelectedTargetId(countries[0].id);
+                          setSelectedLabel(countries[0].name);
+                        } else {
+                          setSelectedTargetId('');
+                          setSelectedLabel('');
+                        }
                       }}
                     >
                       Effacer

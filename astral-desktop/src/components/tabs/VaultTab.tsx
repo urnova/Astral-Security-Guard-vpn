@@ -1150,6 +1150,41 @@ export default function VaultTab() {
         </div>
       )}
 
+      {createdRecoveryKey && (
+        <div className="card card-p" style={{ border: '1px solid rgba(var(--a1r), 0.45)', background: 'rgba(var(--a1r), 0.08)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <KeyRound size={18} style={{ color: 'var(--a1)' }} />
+              <div>
+                <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>Nouvelle clé de secours générée</h3>
+                <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>Copiez ou exportez cette clé maintenant : elle ne sera plus affichée ensuite.</span>
+              </div>
+            </div>
+            <button className="btn btn-ghost btn-xs" onClick={() => setCreatedRecoveryKey(null)} title="Fermer">
+              <X size={13} />
+            </button>
+          </div>
+          <div style={{ padding: 12, borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--line)', textAlign: 'center' }}>
+            <code style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: 14, letterSpacing: '0.08em', color: 'var(--a1)', wordBreak: 'break-all' }}>
+              {createdRecoveryKey}
+            </code>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button className="btn btn-ghost btn-sm" onClick={() => copyToClipboard(createdRecoveryKey)}>
+              {copiedKey ? <Check size={14} style={{ marginRight: 6, color: 'var(--ok)' }} /> : <Copy size={14} style={{ marginRight: 6 }} />}
+              {copiedKey ? 'Copié !' : 'Copier la clé'}
+            </button>
+            <button className="btn btn-primary btn-sm" onClick={handleExportRecoveryKit}>
+              <Download size={14} style={{ marginRight: 6 }} />
+              Exporter le kit (.txt)
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={() => setCreatedRecoveryKey(null)}>
+              J’ai sauvegardé ma clé
+            </button>
+          </div>
+        </div>
+      )}
+
       {feedback && (
         <div className="card card-p" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'rgba(104,184,148,0.1)', borderColor: 'rgba(104,184,148,0.35)' }}>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -1185,8 +1220,12 @@ export default function VaultTab() {
             <Clock size={14} /> Auto-verrouillage
           </div>
           <select
-            defaultValue="15"
-            onChange={e => api?.vault?.setAutoLockDelay?.({ minutes: parseInt(e.target.value, 10) })}
+            value={String((status as any)?.autoLockMinutes ?? 15)}
+            onChange={async (e) => {
+              const mins = parseInt(e.target.value, 10);
+              await api?.vault?.setAutoLockDelay?.({ minutes: mins });
+              await refreshStatus();
+            }}
             style={{ marginTop: 4, width: '100%', padding: '4px 6px', fontSize: 12, background: 'var(--surface)', border: '1px solid var(--line)', borderRadius: 4, color: 'var(--text)' }}
           >
             <option value="5">Après 5 min</option>

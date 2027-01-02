@@ -109,10 +109,12 @@ export default function Dashboard({ gamingActive, currentGame, onTabChange, firs
     }).catch(() => { });
 
     const handleVpnUpdate = (d: any) => {
-      const isConn = Boolean(d?.connected || d?.state === 'connected' || d?.type === 'connected');
+      const st = d?.status || d;
+      const isConn = Boolean(st?.connected || st?.state === 'connected' || d?.type === 'connected');
       setVpnConnected(isConn);
-      if (isConn && (d?.serverName || d?.server)) {
-        setVpnNode(d.serverName || d.server);
+      const node = st?.serverName || st?.activeServer?.country || d?.serverName || d?.server || '';
+      if (isConn && node) {
+        setVpnNode(node);
       } else if (!isConn) {
         setVpnNode('');
       }

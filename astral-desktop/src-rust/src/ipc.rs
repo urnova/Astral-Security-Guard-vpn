@@ -297,17 +297,22 @@ pub fn dispatch(
                 session.as_ref().and_then(|s| s.email.clone())
             };
             let user_id = session.as_ref().and_then(|s| s.uid.clone());
-            let body = json!({
+            let include_diag = payload.get("includeDiagnostics").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut body = json!({
                 "title": title,
                 "subject": title,
                 "message": msg,
                 "userId": user_id,
                 "userEmail": effective_email,
                 "category": payload.get("category").and_then(|v| v.as_str()).unwrap_or("bug"),
-                "evaTranscript": payload.get("evaTranscript").cloned().unwrap_or(Value::Null),
-                "appVersion": env!("CARGO_PKG_VERSION"),
-                "platform": "windows-rust"
+                "evaTranscript": payload.get("evaTranscript").cloned().unwrap_or(Value::Null)
             });
+            if include_diag {
+                if let Some(o) = body.as_object_mut() {
+                    o.insert("appVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+                    o.insert("platform".into(), json!("windows-rust"));
+                }
+            }
             let agent = win_util::http_agent(15);
             let ticket_res = match agent
                 .post("https://vanguardcore.astraltechnologie.fr/api/support?action=ticket")
@@ -852,23 +857,35 @@ pub fn dispatch(
         }
         "download-scanner:restore-threat" => {
             let qid = arg(args, 0).and_then(|v| v.get("quarantineId")).and_then(|v| v.as_str()).unwrap_or("");
-            download_scanner::restore_threat(qid)
+            let sid = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str());
+            let res = download_scanner::restore_threat_with_scan(qid, sid);
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
+            res
         }
         "download-scanner:purge-threat" => {
             let qid = arg(args, 0).and_then(|v| v.get("quarantineId")).and_then(|v| v.as_str()).unwrap_or("");
-            download_scanner::purge_threat(qid)
+            let sid = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str());
+            let res = download_scanner::purge_threat_with_scan(qid, sid);
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
+            res
         }
         "download-scanner:quarantine" => {
             let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
-            download_scanner::quarantine_by_scan_id(id)
+            let res = download_scanner::quarantine_by_scan_id(id);
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
+            res
         }
         "download-scanner:delete" => {
             let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
-            download_scanner::delete_by_scan_id(id)
+            let res = download_scanner::delete_by_scan_id(id);
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
+            res
         }
         "download-scanner:allow" => {
             let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
-            download_scanner::allow_by_scan_id(id)
+            let res = download_scanner::allow_by_scan_id(id);
+            emit("download-scanner:history-updated", download_scanner::get_history()["history"].clone());
+            res
         }
         "download-scanner:launch-file" => {
             let id = arg(args, 0).and_then(|v| v.get("scanId")).and_then(|v| v.as_str()).unwrap_or("");
@@ -966,10 +983,7 @@ pub fn dispatch(
         "network:get-wifi-diag" | "network:wifi-interference" => network::wifi_diag(),
         "network:get-stack-status" => network::get_stack_status(),
         "network:restore-previous-dns" => network::set_dns("auto"),
-        "network:restore-tcp-stack" | "doctor:emergency-ping-reset" => {
-            let _ = network::optimize_network();
-            json!({ "success": true, "message": "Cache DNS purgé et pile TCP optimisée." })
-        }
+        "network:restore-tcp-stack" | "doctor:emergency-ping-reset" => network::restore_tcp_stack(),
         "network:optimize" | "network:gaming-mode-on" => network::optimize_network(),
         "network:gaming-mode-off" => json!({ "success": true }),
         "network:get-processes" => json!({ "success": true, "processes": telemetry::top_processes(15) }),
@@ -1057,19 +1071,15 @@ pub fn dispatch(
         "vpn:set-auto-failover" => vpn::set_auto_failover(arg(args, 0).cloned().unwrap_or_else(|| json!({}))),
         "vpn:connect-imported-profile" => {
             let p = arg(args, 0).cloned().unwrap_or_else(|| json!({}));
-            let res = vpn::connect_imported_profile(
+            vpn::stage_imported_profile(
                 p.get("ovpnContent").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("password").and_then(|v| v.as_str()).unwrap_or(""),
                 p.get("label").and_then(|v| v.as_str()).unwrap_or("Profil .ovpn"),
-            );
-            let st = vpn::get_status();
-            emit("vpn:state-changed", st.clone());
-            emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));
-            res
+            )
         }
         "vpn:clear-imported-profile" => {
-            let res = vpn::disconnect();
+            let res = vpn::clear_imported_profile();
             let st = vpn::get_status();
             emit("vpn:state-changed", st.clone());
             emit("vpn-event", json!({ "type": "state-change", "status": st["status"] }));

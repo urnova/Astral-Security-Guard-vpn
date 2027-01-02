@@ -4,9 +4,11 @@ use crate::{desktop_notifier, profile, win_util};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+static SCAN_CANCELLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SCAN_PID: AtomicU32 = AtomicU32::new(0);
 static STATUS_CACHE: Mutex<Option<(i64, Value)>> = Mutex::new(None);
 
 pub fn get_status() -> Value {
@@ -108,16 +110,16 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
     let (_st, label, ps_cmd) = if mode_lc == "full" {
         ("FullScan", "Analyse complète", "Start-MpScan -ScanType FullScan -ErrorAction Stop".to_string())
     } else if mode_lc == "custom" {
-        if let Some(cp) = custom_path.filter(|s| !s.trim().is_empty()) {
-            let esc = cp.replace('\'', "''");
-            ("CustomScan", "Analyse personnalisée", format!("Start-MpScan -ScanType CustomScan -ScanPath '{esc}' -ErrorAction Stop"))
-        } else {
-            SCAN_RUNNING.store(false, Ordering::SeqCst);
-            return json!({ "success": false, "error": "Chemin d'analyse personnalisée manquant." });
-        }
+        let target = custom_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users".into()));
+        let esc = target.replace('\'', "''");
+        ("CustomScan", "Analyse personnalisée", format!("Start-MpScan -ScanType CustomScan -ScanPath '{esc}' -ErrorAction Stop"))
     } else {
         ("QuickScan", "Analyse rapide", "Start-MpScan -ScanType QuickScan -ErrorAction Stop".to_string())
     };
+    SCAN_CANCELLED.store(false, Ordering::SeqCst);
     let prog = json!({ "type": "scan-progress", "status": "running", "progress": 12, "percent": 12, "mode": mode_lc, "phase": format!("{label} Microsoft Defender…"), "currentFile": format!("{label} en cours…") });
     emit("security:scan-progress", prog.clone());
     emit("security:scan-event", prog);
@@ -131,9 +133,9 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
         let ticker = s.spawn(move || {
             let mut pct = 14u32;
             let mut ticks = 0u32;
-            while !stop_ref.load(Ordering::Relaxed) {
+            while !stop_ref.load(Ordering::Relaxed) && !SCAN_CANCELLED.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(900));
-                if stop_ref.load(Ordering::Relaxed) {
+                if stop_ref.load(Ordering::Relaxed) || SCAN_CANCELLED.load(Ordering::Relaxed) {
                     break;
                 }
                 ticks += 1;
@@ -158,13 +160,42 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
                 emit("security:scan-event", ev);
             }
         });
-        let out = win_util::run_ps(&ps_cmd);
+        let full = format!(
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ProgressPreference='SilentlyContinue'; {ps_cmd}"
+        );
+        let out = match win_util::cmd_hidden("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &full])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => {
+                ACTIVE_SCAN_PID.store(child.id(), Ordering::SeqCst);
+                let wait_res = child.wait_with_output();
+                ACTIVE_SCAN_PID.store(0, Ordering::SeqCst);
+                match wait_res {
+                    Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                    Ok(o) => {
+                        let se = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        let so = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        Err(if !se.is_empty() { se } else { so })
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Err(e) => Err(format!("PowerShell launch failed: {e}")),
+        };
         stop_tick.store(true, Ordering::Relaxed);
         let _ = ticker.join();
         out
     });
     let elapsed = (chrono::Utc::now().timestamp_millis() - started) / 1000;
     SCAN_RUNNING.store(false, Ordering::SeqCst);
+    let was_cancelled = SCAN_CANCELLED.swap(false, Ordering::SeqCst);
+    if was_cancelled {
+        emit("security:scan-event", json!({ "type": "scan-error", "error": "Analyse annulée par l'utilisateur." }));
+        return json!({ "success": false, "cancelled": true, "error": "Analyse annulée par l'utilisateur." });
+    }
 
     let (ok, err_msg) = match res {
         Ok(_) => (true, None),
@@ -240,7 +271,12 @@ pub fn start_scan_with_emit(scan_type: &str, custom_path: Option<&str>, emit: &(
 }
 
 pub fn cancel_scan() -> Value {
+    SCAN_CANCELLED.store(true, Ordering::SeqCst);
     SCAN_RUNNING.store(false, Ordering::SeqCst);
+    let pid = ACTIVE_SCAN_PID.swap(0, Ordering::SeqCst);
+    if pid > 0 {
+        let _ = win_util::cmd_hidden("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+    }
     let _ = win_util::cmd_hidden("taskkill").args(["/IM", "MpCmdRun.exe", "/F"]).output();
     json!({ "success": true })
 }
@@ -285,7 +321,7 @@ pub fn set_defender_option(option: &str, value: bool) -> Value {
 }
 
 pub fn get_threats() -> Value {
-    let ps = "@(Get-MpThreatDetection -ErrorAction SilentlyContinue | Select-Object -First 30 ThreatID, InitialDetectionTime, Resources, ProcessName, ActionSuccess) | ConvertTo-Json -Compress";
+    let ps = "@(Get-MpThreat -ErrorAction SilentlyContinue | Where-Object { $_.IsActive -eq $true } | Select-Object -First 30 ThreatID, ThreatName, SeverityID, Resources, DidThreatExecute) | ConvertTo-Json -Compress";
     let items: Vec<Value> = win_util::run_ps(ps)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -354,21 +390,26 @@ pub fn apply_remediation_with_emit(emit: &(dyn Fn(&str, Value) + Send + Sync)) -
         *g = None;
     }
     emit("security:status-changed", get_status());
-    let msg = if scan.is_ok() {
+    let ok = scan.is_ok();
+    let msg = if ok {
         "Remédiation terminée : signatures actualisées et analyse rapide effectuée."
     } else {
         "Remédiation partielle : exécutez en administrateur pour activer tous les correctifs."
     };
-    emit("security:scan-event", json!({ "type": "remediation-complete", "message": msg }));
+    if ok {
+        emit("security:scan-event", json!({ "type": "remediation-complete", "message": msg }));
+    } else {
+        emit("security:scan-event", json!({ "type": "scan-error", "error": msg }));
+    }
     desktop_notifier::notify(
         "security",
-        if scan.is_ok() { "success" } else { "warning" },
-        if scan.is_ok() { "Remédiation terminée" } else { "Remédiation partielle" },
+        if ok { "success" } else { "warning" },
+        if ok { "Remédiation terminée" } else { "Remédiation partielle" },
         msg,
         Some("security"),
     );
     json!({
-        "success": scan.is_ok(),
+        "success": ok,
         "signaturesUpdated": sig["success"].as_bool().unwrap_or(false),
         "message": msg
     })

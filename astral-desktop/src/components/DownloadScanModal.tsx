@@ -48,6 +48,10 @@ export default function DownloadScanModal() {
     if (!api?.on) return;
 
     const unsubStart = api.on('download-scanner:scan-start', (d: any) => {
+      if (d?.discreteMode === 'notification') {
+        setScan(null);
+        return;
+      }
       setActionNotice('');
       setConfirmAllow(false);
       setACP(100);

@@ -16,6 +16,7 @@ static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 static SCAN_INDEX: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
 static ALLOWLIST: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static WATCH_RELOAD_SIGNAL: AtomicBool = AtomicBool::new(false);
 
 fn scan_index() -> &'static Mutex<HashMap<String, Value>> {
     SCAN_INDEX.get_or_init(|| {
@@ -155,7 +156,7 @@ fn default_config_obj() -> Value {
         "watchUsb": true,
         "usbScanEnabled": true,
         "soundEnabled": true,
-        "discreteMode": false
+        "discreteMode": "window"
     })
 }
 
@@ -206,6 +207,7 @@ pub fn save_config(patch: &Value) -> Value {
         }
     }
     profile::save_profile_patch(&json!({ "scannerConfig": cfg }));
+    WATCH_RELOAD_SIGNAL.store(true, Ordering::SeqCst);
     let mut out = cfg.clone();
     if let Some(o) = out.as_object_mut() {
         o.insert("success".into(), json!(true));
@@ -244,12 +246,18 @@ fn append_history(entry: Value) {
     }
 }
 
-fn update_scan_status(scan_id: &str, status: &str, quarantine_id: Option<String>) -> Option<Value> {
+fn update_scan_status(scan_id: &str, status: &str, action_taken: Option<&str>, quarantine_id: Option<String>) -> Option<Value> {
     let updated = {
         let mut idx = scan_index().lock().ok()?;
         let entry = idx.get_mut(scan_id)?;
         if let Some(obj) = entry.as_object_mut() {
             obj.insert("status".into(), json!(status));
+            if let Some(act) = action_taken {
+                obj.insert("actionTaken".into(), json!(act));
+                if act == "allowed" || act == "restored" {
+                    obj.insert("userAllowed".into(), json!(true));
+                }
+            }
             if let Some(qid) = quarantine_id {
                 obj.insert("quarantineId".into(), json!(qid));
             }
@@ -325,6 +333,10 @@ pub fn get_quarantine() -> Value {
 }
 
 pub fn restore_threat(quarantine_id: &str) -> Value {
+    restore_threat_with_scan(quarantine_id, None)
+}
+
+pub fn restore_threat_with_scan(quarantine_id: &str, scan_id: Option<&str>) -> Value {
     let q_file = quarantine_dir().join(format!("{quarantine_id}.vanguard_quarantine"));
     let meta_file = quarantine_dir().join(format!("{quarantine_id}.meta.json"));
     let Ok(raw) = fs::read_to_string(&meta_file) else {
@@ -361,6 +373,18 @@ pub fn restore_threat(quarantine_id: &str) -> Value {
         Ok(_) => {
             unlock_suspicious_exec(Path::new(orig));
             let _ = fs::remove_file(&meta_file);
+            if let Some(sid) = scan_id.filter(|s| !s.is_empty()) {
+                let _ = update_scan_status(sid, "safe", Some("restored"), None);
+            } else {
+                let match_id = scan_index().lock().ok().and_then(|idx| {
+                    idx.iter()
+                        .find(|(_, v)| v.get("quarantineId").and_then(|q| q.as_str()) == Some(quarantine_id))
+                        .map(|(k, _)| k.clone())
+                });
+                if let Some(sid) = match_id {
+                    let _ = update_scan_status(&sid, "safe", Some("restored"), None);
+                }
+            }
             json!({ "success": true, "restoredPath": orig })
         }
         Err(e) => json!({ "success": false, "error": e.to_string() }),
@@ -368,10 +392,26 @@ pub fn restore_threat(quarantine_id: &str) -> Value {
 }
 
 pub fn purge_threat(quarantine_id: &str) -> Value {
+    purge_threat_with_scan(quarantine_id, None)
+}
+
+pub fn purge_threat_with_scan(quarantine_id: &str, scan_id: Option<&str>) -> Value {
     let q_file = quarantine_dir().join(format!("{quarantine_id}.vanguard_quarantine"));
     let meta_file = quarantine_dir().join(format!("{quarantine_id}.meta.json"));
     let _ = fs::remove_file(&q_file);
     let _ = fs::remove_file(&meta_file);
+    if let Some(sid) = scan_id.filter(|s| !s.is_empty()) {
+        let _ = update_scan_status(sid, "deleted", Some("deleted"), None);
+    } else {
+        let match_id = scan_index().lock().ok().and_then(|idx| {
+            idx.iter()
+                .find(|(_, v)| v.get("quarantineId").and_then(|q| q.as_str()) == Some(quarantine_id))
+                .map(|(k, _)| k.clone())
+        });
+        if let Some(sid) = match_id {
+            let _ = update_scan_status(&sid, "deleted", Some("deleted"), None);
+        }
+    }
     json!({ "success": true })
 }
 
@@ -384,7 +424,7 @@ pub fn quarantine_by_scan_id(scan_id: &str) -> Value {
     let reason = e["reason"].as_str().unwrap_or("Mis en quarantaine par l'utilisateur");
     match quarantine_file(Path::new(fp), reason) {
         Ok(qid) => {
-            let _ = update_scan_status(scan_id, "quarantined", Some(qid.clone()));
+            let _ = update_scan_status(scan_id, "quarantined", Some("quarantined"), Some(qid.clone()));
             json!({ "success": true, "scanId": scan_id, "quarantineId": qid })
         }
         Err(err) => json!({ "success": false, "error": err }),
@@ -403,7 +443,7 @@ pub fn delete_by_scan_id(scan_id: &str) -> Value {
             return json!({ "success": false, "error": err.to_string() });
         }
     }
-    let _ = update_scan_status(scan_id, "deleted", None);
+    let _ = update_scan_status(scan_id, "deleted", Some("deleted"), None);
     json!({ "success": true, "scanId": scan_id })
 }
 
@@ -438,7 +478,7 @@ pub fn allow_by_scan_id(scan_id: &str) -> Value {
         .filter_map(|x| x["canonicalPath"].as_str().map(|s| s.to_lowercase()))
         .collect();
     profile::save_profile_patch(&json!({ "scannerAllowlist": saved_paths }));
-    let _ = update_scan_status(scan_id, "allowed", None);
+    let _ = update_scan_status(scan_id, "safe", Some("allowed"), None);
     json!({ "success": true, "scanId": scan_id })
 }
 
@@ -536,22 +576,20 @@ pub fn scan_file(path: &Path) -> Value {
         obj.insert("sizeBytes".into(), json!(size_bytes));
         obj.insert("scanDurationMs".into(), json!(scan_duration_ms));
         obj.insert("executionHeld".into(), json!(is_suspicious));
-        let show_safe = get_config()["showModalEvenIfSafe"].as_bool().unwrap_or(false);
-        obj.insert("shouldDisplayModal".into(), json!(is_threat || is_suspicious || show_safe));
+        let cfg_now = get_config();
+        let show_safe = cfg_now["showModalEvenIfSafe"].as_bool().unwrap_or(false);
+        let discrete_mode = cfg_now["discreteMode"].as_str().unwrap_or("window");
+        obj.insert("discreteMode".into(), json!(discrete_mode));
+        obj.insert(
+            "shouldDisplayModal".into(),
+            json!(discrete_mode != "notification" && (is_threat || is_suspicious || show_safe)),
+        );
         obj.insert("threatName".into(), json!(reason));
         obj.insert("timestamp".into(), json!(chrono::Utc::now().timestamp_millis()));
         obj.insert("quarantineId".into(), json!(quarantine_id));
         obj.insert("autoQuarantined".into(), json!(auto_quarantined));
-        obj.insert(
-            "actionTaken".into(),
-            json!(if auto_quarantined {
-                "quarantined"
-            } else if is_suspicious {
-                "locked"
-            } else {
-                "none"
-            }),
-        );
+        // NULL tant que l'utilisateur n'a pas effectué d'action explicite (permet à SecurityTab d'afficher les boutons d'action)
+        obj.insert("actionTaken".into(), Value::Null);
         // Statuts alignés sur DownloadScanModal & SecurityTab (jamais undefined)
         obj.insert(
             "status".into(),
@@ -579,17 +617,78 @@ pub fn create_eicar_test_file() -> Value {
     }
 }
 
+fn configured_watch_dirs() -> Vec<PathBuf> {
+    let cfg = get_config();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(arr) = cfg.get("watchDirs").and_then(|v| v.as_array()) {
+        for x in arr {
+            if let Some(s) = x.as_str() {
+                let p = PathBuf::from(s.trim());
+                if p.exists() && p.is_dir() && !dirs.iter().any(|d| d.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    if dirs.is_empty() {
+        let fallback = cfg
+            .get("watchFolder")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(downloads_dir);
+        if fallback.exists() {
+            dirs.push(fallback);
+        }
+    }
+    dirs
+}
+
+fn removable_drives() -> HashSet<String> {
+    let mut out = HashSet::new();
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        use windows_core::PCWSTR;
+        for b in b'A'..=b'Z' {
+            let root = format!("{}:\\", b as char);
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            // DRIVE_REMOVABLE = 2
+            if GetDriveTypeW(PCWSTR(wide.as_ptr())) == 2 {
+                out.insert(root);
+            }
+        }
+    }
+    out
+}
+
 pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> Result<(), String> {
     if WATCHER_STARTED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    let folder = get_config()["watchFolder"]
-        .as_str()
-        .map(PathBuf::from)
-        .unwrap_or_else(downloads_dir);
-    if !folder.exists() {
-        return Ok(());
-    }
+
+    // Surveilleur de clés USB amovibles (poll léger toutes les 3 s, activé uniquement si usbScanEnabled)
+    let emit_usb = emit.clone();
+    std::thread::spawn(move || {
+        let mut known = removable_drives();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let current = removable_drives();
+            if get_config()["usbScanEnabled"].as_bool().unwrap_or(true) {
+                for drv in current.difference(&known) {
+                    desktop_notifier::notify_dedup(
+                        "scanner",
+                        "info",
+                        &format!("Périphérique USB détecté ({drv})"),
+                        "Analyse de sécurité prête — ouvrez Sécurité pour inspecter ce lecteur.",
+                        &format!("usb:{drv}"),
+                        Some("security"),
+                    );
+                    emit_usb("download-scanner:usb-detected", json!({ "drive": drv }));
+                }
+            }
+            known = current;
+        }
+    });
 
     std::thread::spawn(move || {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -603,11 +702,31 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
         ) else {
             return;
         };
-        if watcher.watch(&folder, RecursiveMode::NonRecursive).is_err() {
-            return;
+        let mut watched: Vec<PathBuf> = configured_watch_dirs();
+        for d in &watched {
+            let _ = watcher.watch(d, RecursiveMode::NonRecursive);
         }
         let mut recent_scans: HashMap<String, (u64, u64, std::time::Instant)> = HashMap::new();
-        for ev in rx {
+        loop {
+            if WATCH_RELOAD_SIGNAL.swap(false, Ordering::SeqCst) {
+                let next_dirs = configured_watch_dirs();
+                for old in &watched {
+                    if !next_dirs.iter().any(|n| n.to_string_lossy().eq_ignore_ascii_case(&old.to_string_lossy())) {
+                        let _ = watcher.unwatch(old);
+                    }
+                }
+                for d in &next_dirs {
+                    if !watched.iter().any(|o| o.to_string_lossy().eq_ignore_ascii_case(&d.to_string_lossy())) {
+                        let _ = watcher.watch(d, RecursiveMode::NonRecursive);
+                    }
+                }
+                watched = next_dirs;
+            }
+            let ev = match rx.recv_timeout(std::time::Duration::from_millis(800)) {
+                Ok(e) => e,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             if !get_config()["enabled"].as_bool().unwrap_or(true) {
                 continue;
             }
@@ -644,19 +763,26 @@ pub fn start_watcher_with_emit(emit: Arc<dyn Fn(&str, Value) + Send + Sync>) -> 
                         recent_scans.insert(key, (sz_raw, mtime_secs, now));
                         let fname_raw = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let ext_raw = p.extension().and_then(|e| e.to_str()).map(|s| format!(".{}", s.to_lowercase())).unwrap_or_default();
-                        emit("download-scanner:scan-start", json!({
-                            "filePath": p.to_string_lossy().to_string(),
-                            "fileName": fname_raw,
-                            "sizeBytes": sz_raw,
-                            "ext": ext_raw
-                        }));
+                        let cfg_now = get_config();
+                        let discrete_mode = cfg_now["discreteMode"].as_str().unwrap_or("window");
+                        if discrete_mode != "notification" {
+                            emit("download-scanner:scan-start", json!({
+                                "filePath": p.to_string_lossy().to_string(),
+                                "fileName": fname_raw,
+                                "sizeBytes": sz_raw,
+                                "ext": ext_raw,
+                                "discreteMode": discrete_mode
+                            }));
+                        }
                         let res = scan_file(&p);
-                        let notify_clean = get_config()["notifyOnClean"].as_bool().unwrap_or(false);
+                        let notify_clean = cfg_now["notifyOnClean"].as_bool().unwrap_or(false);
+                        let sound_on = cfg_now["soundEnabled"].as_bool().unwrap_or(true);
                         let verdict = res["verdict"].as_str().unwrap_or("clean");
                         let fname = res["fileName"].as_str().unwrap_or("Fichier");
                         let reason = res["reason"].as_str().unwrap_or("Analyse de sécurité");
                         if verdict == "threat" || res["isThreat"].as_bool().unwrap_or(false) {
                             let auto_q = res["autoQuarantined"].as_bool().unwrap_or(false);
+                            let _ = sound_on;
                             desktop_notifier::notify_dedup(
                                 "scanner",
                                 "critical",

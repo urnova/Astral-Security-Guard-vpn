@@ -238,8 +238,10 @@ export default function GamingTab({
     try {
       const res: any = await api?.setGamingMode?.({ enabled: next });
       if (res?.success) {
-        if (typeof res.active === 'boolean') setGamingActive(res.active);
+        const finalActive = typeof res.active === 'boolean' ? res.active : next;
+        setGamingActive(finalActive);
         setCurrentGame(res.currentGame ?? null);
+        if (finalActive && autoSuspendBrowsers) setSuspendBg(true);
       }
       flash(
         next

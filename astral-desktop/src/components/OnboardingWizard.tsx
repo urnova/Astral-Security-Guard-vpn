@@ -102,7 +102,9 @@ export default function OnboardingWizard({
   // Step 5: Intégration Windows & Privilèges
   const [openAtLogin, setOpenAtLogin]           = useState(initialData?.openAtLogin ?? true);
   const [minimizeToTray, setMinimizeToTray]     = useState(initialData?.minimizeToTray ?? true);
-  const [gamingAutoDetect, setGamingAutoDetect] = useState(initialData?.gamingAutoDetect ?? false);
+  const [gamingAutoDetect, setGamingAutoDetect] = useState(
+    (initialData as any)?.gamingSettings?.autoDetect ?? initialData?.gamingAutoDetect ?? true
+  );
   const [hudEnabled, setHudEnabled]             = useState(initialData?.hudEnabled ?? false);
 
   const handleComplete = () => {
@@ -246,7 +248,7 @@ export default function OnboardingWizard({
                   {((firstName?.[0] || '') + (lastName?.[0] || '')).toUpperCase() || 'VC'}
                 </div>
                 <div>
-                  <h2 style={{ fontSize: 17, fontWeight: 700, color: 'var(--text)', margin: 0 }}>Bienvenue dans Vanguard Core v2.1.0</h2>
+                  <h2 style={{ fontSize: 17, fontWeight: 700, color: 'var(--text)', margin: 0 }}>Bienvenue dans Vanguard Core v2.1.1</h2>
                   <p style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4, lineHeight: 1.5 }}>
                     Suite PC souveraine de sécurité locale et d'optimisation par Astral Security. Vos paramètres et profils sont stockés exclusivement sur cette machine.
                   </p>

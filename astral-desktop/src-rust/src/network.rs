@@ -85,6 +85,8 @@ if ($cfg) {
         "Google DNS (8.8.8.8)"
     } else if dns.iter().any(|d| d == "9.9.9.9") {
         "Quad9 (9.9.9.9)"
+    } else if dns.iter().any(|d| d == "208.67.222.222" || d == "208.67.220.220") {
+        "OpenDNS (208.67.222.222)"
     } else if !dns.is_empty() {
         "Personnalisé / Box FAI"
     } else {
@@ -505,9 +507,16 @@ pub fn get_stack_status() -> Value {
 pub fn optimize_network() -> Value {
     invalidate_adapter_cache();
     let _ = win_util::cmd_hidden("ipconfig").arg("/flushdns").output();
-    let _ = win_util::cmd_hidden("netsh")
+    let netsh = win_util::cmd_hidden("netsh")
         .args(["int", "tcp", "set", "global", "autotuninglevel=normal"])
         .output();
+    let ok = netsh.map(|o| o.status.success()).unwrap_or(false);
+    if !ok {
+        return json!({
+            "success": false,
+            "error": "Droits administrateur requis pour optimiser la pile TCP/IP."
+        });
+    }
     desktop_notifier::notify(
         "network",
         "success",
@@ -516,6 +525,22 @@ pub fn optimize_network() -> Value {
         Some("network"),
     );
     json!({ "success": true, "message": "Cache DNS purgé et réglages TCP standard optimisés." })
+}
+
+pub fn restore_tcp_stack() -> Value {
+    invalidate_adapter_cache();
+    let _ = win_util::cmd_hidden("ipconfig").arg("/flushdns").output();
+    let netsh = win_util::cmd_hidden("netsh")
+        .args(["int", "tcp", "set", "global", "autotuninglevel=normal"])
+        .output();
+    let ok = netsh.map(|o| o.status.success()).unwrap_or(false);
+    if !ok {
+        return json!({
+            "success": false,
+            "error": "Droits administrateur requis pour rétablir la pile TCP/IP."
+        });
+    }
+    json!({ "success": true, "message": "Pile TCP/IP standard rétablie et cache DNS purgé." })
 }
 
 pub fn get_qos_status() -> Value {

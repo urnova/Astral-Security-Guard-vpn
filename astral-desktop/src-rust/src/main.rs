@@ -481,6 +481,78 @@ fn main() {
         });
     }
 
+    // Planificateur léger (maintenance automatique & analyses programmées, toutes les 60 s, pause pendant les jeux)
+    {
+        let em = emitter.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(45));
+            loop {
+                if !gaming::is_game_active() {
+                    let now = chrono::Local::now();
+                    let today = now.format("%Y-%m-%d").to_string();
+                    let hm = now.format("%H:%M").to_string();
+                    let weekday = now.format("%w").to_string().parse::<u32>().unwrap_or(0);
+                    let day_of_month = now.format("%d").to_string().parse::<u32>().unwrap_or(1);
+
+                    // 1. Maintenance planifiée
+                    let m_res = maintenance::get_maintenance_schedule();
+                    if let Some(sched) = m_res.get("schedule") {
+                        let enabled = sched.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let last_run = sched.get("lastRunDate").and_then(|v| v.as_str()).unwrap_or("");
+                        let freq = sched.get("frequency").and_then(|v| v.as_str()).unwrap_or("weekly");
+                        let target_time = sched.get("time").and_then(|v| v.as_str()).unwrap_or("03:00");
+                        let target_dow = sched.get("dayOfWeek").and_then(|v| v.as_u64()).unwrap_or(3) as u32;
+                        let target_dom = sched.get("dayOfMonth").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                        let day_ok = match freq {
+                            "daily" => true,
+                            "monthly" => day_of_month == target_dom,
+                            _ => weekday == target_dow,
+                        };
+                        if enabled && day_ok && last_run != today && hm == target_time {
+                            let clean_rb = sched.get("cleanRecycleBin").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let mut next_sched = sched.clone();
+                            if let Some(o) = next_sched.as_object_mut() {
+                                o.insert("lastRunDate".into(), json!(today));
+                            }
+                            let _ = maintenance::save_maintenance_schedule(next_sched);
+                            let _ = maintenance::run_disk_cleanup_with_emit(
+                                Some(&json!({ "items": ["userTemp", "winTemp"], "emptyRecycleBin": clean_rb })),
+                                em.as_ref(),
+                            );
+                        }
+                    }
+
+                    // 2. Analyses antivirus programmées
+                    let s_res = security::get_scheduled_scans();
+                    if let Some(arr) = s_res.get("schedules").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let enabled = item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let last_run = item.get("lastRunDate").and_then(|v| v.as_str()).unwrap_or("");
+                            let target_time = item.get("time").and_then(|v| v.as_str()).unwrap_or("");
+                            let freq = item.get("frequency").and_then(|v| v.as_str()).unwrap_or("daily");
+                            let target_dow = item.get("dayOfWeek").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            let day_ok = match freq {
+                                "weekly" => weekday == target_dow,
+                                _ => true,
+                            };
+                            if enabled && day_ok && last_run != today && !target_time.is_empty() && hm == target_time {
+                                let mode = item.get("mode").or_else(|| item.get("scanType")).and_then(|v| v.as_str()).unwrap_or("quick");
+                                let mut next_item = item.clone();
+                                if let Some(o) = next_item.as_object_mut() {
+                                    o.insert("lastRunDate".into(), json!(today));
+                                }
+                                let _ = security::save_scheduled_scan(next_item);
+                                let _ = security::start_scan_with_emit(mode, None, em.as_ref());
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+    }
+
     let mut overlay_win: Option<(Window, WebView)> = None;
     let overlay_dir = win_util::install_dir().join("WebView2-Overlay");
     let _ = std::fs::create_dir_all(&overlay_dir);
@@ -713,6 +785,12 @@ fn main() {
                         }
                     }
                     let st = overlay::status_json();
+                    if let Some((_, ref owv)) = overlay_win {
+                        let st_js = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+                        let _ = owv.evaluate_script(&format!(
+                            "window.__vgEmit && window.__vgEmit('overlay:state-changed', {st_js});"
+                        ));
+                    }
                     emitter("overlay:state-changed", st.clone());
                     emitter("hud:state-changed", st);
                 }

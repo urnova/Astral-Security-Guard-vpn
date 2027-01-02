@@ -1235,7 +1235,12 @@ export default function SettingsTab({
                   {updaterStatus === 'downloaded' && (
                     <button
                       className="btn btn-success btn-sm"
-                      onClick={() => api?.installUpdate?.()}
+                      onClick={async () => {
+                        const res = await api?.installUpdate?.({ forceDuringGame: true });
+                        if (res?.success === false) {
+                          setUpdateStatus(res.error || 'Installation impossible pour le moment.');
+                        }
+                      }}
                     >
                       Installer et redémarrer
                     </button>

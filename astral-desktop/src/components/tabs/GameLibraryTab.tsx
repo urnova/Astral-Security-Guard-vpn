@@ -401,16 +401,32 @@ export default function GameLibraryTab({
         priority: editing.priority,
         powerPlan: editing.powerPlan,
         suspendBrowsers: editing.suspendBrowsers,
+        throttleKbps: editing.throttleKbps,
       });
 
       if (res?.success) {
-        if (editing.throttleKbps > 0 && selectedGame.path) {
-          await api?.setQos?.({ name: selectedGame.name, appPath: selectedGame.path, throttleKbps: editing.throttleKbps }).catch(() => {});
+        let qosWarning: string | null = null;
+        if (editing.throttleKbps > 0) {
+          const qosTarget = selectedGame.exePath || selectedGame.exeName || selectedGame.path;
+          if (qosTarget) {
+            const qosRes = await api?.setQos?.({
+              name: selectedGame.name,
+              appPath: qosTarget,
+              throttleKbps: editing.throttleKbps,
+            });
+            if (qosRes?.success === false) {
+              qosWarning = qosRes.error || 'Limitation réseau refusée (droits administrateur requis).';
+            }
+          }
         } else {
           await api?.removeQos?.(selectedGame.name).catch(() => {});
         }
         setProfiles((prev) => ({ ...prev, [selectedGame.name]: { ...editing } }));
-        flash(`Optimisation enregistrée pour ${selectedGame.name}.`, 'ok');
+        if (qosWarning) {
+          flash(`Profil enregistré, mais QoS : ${qosWarning}`, 'info');
+        } else {
+          flash(`Optimisation enregistrée pour ${selectedGame.name}.`, 'ok');
+        }
       } else {
         flash(res?.error || "Impossible d'enregistrer ces réglages.", 'bad');
       }

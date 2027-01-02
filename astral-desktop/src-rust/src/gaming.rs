@@ -243,6 +243,44 @@ pub fn save_profile(name: &str, settings: Value) -> Value {
     json!({ "success": true, "profiles": map })
 }
 
+fn apply_stored_game_profile(game_name: &str, pid: u32) {
+    let profiles = get_profiles();
+    let Some(prof) = profiles.get("profiles").and_then(|p| p.get(game_name)) else {
+        return;
+    };
+    if pid > 0 {
+        if let Some(prio) = prof.get("priority").and_then(|v| v.as_str()) {
+            let prio_lc = prio.to_lowercase();
+            unsafe {
+                use windows::Win32::Foundation::CloseHandle;
+                use windows::Win32::System::Threading::{
+                    ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+                    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+                    SetPriorityClass,
+                };
+                let cls = match prio_lc.as_str() {
+                    "high" | "haute" => Some(HIGH_PRIORITY_CLASS),
+                    "above_normal" | "abovenormal" | "elevee" | "élevée" => Some(ABOVE_NORMAL_PRIORITY_CLASS),
+                    "normal" | "normale" => Some(NORMAL_PRIORITY_CLASS),
+                    _ => None,
+                };
+                if let Some(c) = cls {
+                    if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        let _ = SetPriorityClass(h, c);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+    if prof.get("suspendBrowsers").and_then(|v| v.as_bool()) == Some(true) {
+        let _ = suspend_browsers(true);
+    }
+    if let Some(plan) = prof.get("powerPlan").and_then(|v| v.as_str()).filter(|s| s.len() >= 32) {
+        let _ = telemetry::set_power_plan(plan);
+    }
+}
+
 pub fn apply_game_profile(game: &str, payload: Value) -> Value {
     let mut map = get_profiles()["profiles"].as_object().cloned().unwrap_or_default();
     map.insert(game.to_string(), payload.clone());
@@ -368,6 +406,7 @@ pub fn toggle_gaming(force: Option<bool>) -> Value {
             if let Ok(mut c) = current_game_cell().lock() {
                 *c = Some(gname.clone());
             }
+            apply_stored_game_profile(&gname, pid);
             detected_name = Some(gname);
         }
         GAMING_ACTIVE.store(true, Ordering::SeqCst);
@@ -976,9 +1015,17 @@ fn scan_registry_launchers(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
                 }
                 let id = format!("{}:{nl}", l.to_lowercase());
                 if seen.insert(id.clone()) {
-                    let icon = if !loc.is_empty() {
+                    let exe_path = if !loc.is_empty() {
                         find_largest_exe_in_dir(Path::new(&loc))
-                            .and_then(|exe| extract_icon_data_url(&id, &exe.to_string_lossy()))
+                            .map(|exe| exe.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
+                    let icon = exe_path
+                        .as_deref()
+                        .and_then(|ep| extract_icon_data_url(&id, ep));
+                    let launch_url = if l == "Roblox" {
+                        Some("roblox-player:".to_string())
                     } else {
                         None
                     };
@@ -987,6 +1034,8 @@ fn scan_registry_launchers(out: &mut Vec<Value>, seen: &mut HashSet<String>) {
                         "name": name,
                         "launcher": l,
                         "installDir": loc,
+                        "exePath": exe_path,
+                        "launchUrl": launch_url,
                         "uninstallString": uninst,
                         "iconUrl": icon
                     }));
@@ -1153,6 +1202,7 @@ pub fn poll_game_watcher<F: Fn(&str, Value)>(emit: &F) -> Option<bool> {
             if get_settings()["autoSuspendBrowsers"].as_bool().unwrap_or(true) {
                 let _ = suspend_browsers(true);
             }
+            apply_stored_game_profile(&gname, pid);
             if pid > 0 {
                 start_presentmon_for_pid(pid);
             }

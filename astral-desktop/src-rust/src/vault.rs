@@ -719,6 +719,10 @@ fn remember_vault(path: &str, vault_id: &str) {
 fn remember_vault(_path: &str, _vault_id: &str) {}
 
 pub fn get_status() -> Value {
+    let auto_lock_min = profile::load_profile()
+        .get("vaultAutoLockMin")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(15) as u32;
     let g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_ref() {
         Some(s) => {
@@ -738,6 +742,7 @@ pub fn get_status() -> Value {
                 "fileCount": s.index.files.len(),
                 "filesCount": s.index.files.len(),
                 "totalSizeBytes": total_bytes,
+                "autoLockMinutes": auto_lock_min,
                 "isBusy": false
             })
         }
@@ -755,6 +760,7 @@ pub fn get_status() -> Value {
             "fileCount": 0,
             "filesCount": 0,
             "totalSizeBytes": 0,
+            "autoLockMinutes": auto_lock_min,
             "isBusy": false
         }),
     }

@@ -195,6 +195,7 @@ export default function SecurityTab() {
     // Scan & Remediation IPC Events
     const cleanupScan = api.on?.('security:scan-event', (d: any) => {
       if (d?.type === 'scan-progress') {
+        setScanning(true);
         if (typeof d.progress === 'number') setProgress(d.progress);
         else if (typeof d.percent === 'number') setProgress(d.percent);
         if (d.filesScanned) setScannedFiles(d.filesScanned);
@@ -256,23 +257,37 @@ export default function SecurityTab() {
     try {
       const res = await api?.selectScanTarget?.('folder');
       if (res?.success && res.path) {
-        const newList = [...exclusions, res.path];
-        setExclusions(newList);
-        await api?.addExclusion?.(res.path).catch(() => {});
+        const addRes = await api?.addExclusion?.(res.path);
+        if (addRes?.success === false) {
+          setNotice(addRes.error || 'Droits administrateur requis pour ajouter une exclusion.');
+          setTimeout(() => setNotice(''), 4500);
+          return;
+        }
+        setExclusions((prev) => (prev.includes(res.path) ? prev : [...prev, res.path]));
         setNotice(`Exclusion enregistrée : ${res.path}`);
         setTimeout(() => setNotice(''), 3500);
       }
-    } catch {}
+    } catch (e: any) {
+      setNotice(e?.message || "Impossible d'ajouter l'exclusion.");
+      setTimeout(() => setNotice(''), 4500);
+    }
   };
 
   const handleRemoveExclusion = async (pathToRemove: string) => {
-    const updated = exclusions.filter(p => p !== pathToRemove);
-    setExclusions(updated);
     try {
-      await api?.removeExclusion?.(pathToRemove);
+      const remRes = await api?.removeExclusion?.(pathToRemove);
+      if (remRes?.success === false) {
+        setNotice(remRes.error || 'Droits administrateur requis pour supprimer cette exclusion.');
+        setTimeout(() => setNotice(''), 4500);
+        return;
+      }
+      setExclusions((prev) => prev.filter((p) => p !== pathToRemove));
       setNotice('Exclusion supprimée.');
       setTimeout(() => setNotice(''), 3000);
-    } catch {}
+    } catch (e: any) {
+      setNotice(e?.message || 'Impossible de supprimer cette exclusion.');
+      setTimeout(() => setNotice(''), 4500);
+    }
   };
 
   const startScan = async () => {

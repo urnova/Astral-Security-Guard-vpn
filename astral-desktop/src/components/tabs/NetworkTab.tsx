@@ -285,7 +285,7 @@ export default function NetworkTab({ gamingActive: _gamingActive }: { gamingActi
         setActionLog({ text: 'Restauration suspendue pour protéger vos réglages récents.', tone: 'warn' });
         return;
       }
-      if (resTcp?.success || resDns?.success) {
+      if (resTcp?.success && resDns?.success) {
         setActionLog({ text: 'Paramètres réseau d’origine rétablis.', tone: 'ok' });
         loadStackStatus();
         loadDiagnostics();

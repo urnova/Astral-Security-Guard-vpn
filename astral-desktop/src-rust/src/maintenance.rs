@@ -33,30 +33,36 @@ fn folder_size_bytes(path: &Path, max_depth: usize) -> (u64, u64) {
     (total_bytes, count)
 }
 
-fn delete_folder_contents(path: &Path) -> (u64, u64) {
+fn delete_folder_contents(path: &Path) -> (u64, u64, u64) {
     let mut freed = 0u64;
     let mut removed = 0u64;
+    let mut skipped = 0u64;
     let Ok(entries) = fs::read_dir(path) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(meta) = entry.metadata() else {
+            skipped += 1;
+            continue;
+        };
         if meta.is_file() {
             let sz = meta.len();
             if fs::remove_file(&p).is_ok() {
                 freed = freed.saturating_add(sz);
                 removed += 1;
+            } else {
+                skipped += 1;
             }
         } else if meta.is_dir() {
-            let (sz, cnt) = folder_size_bytes(&p, 4);
-            if fs::remove_dir_all(&p).is_ok() {
-                freed = freed.saturating_add(sz);
-                removed += cnt;
-            }
+            let (f, r, s) = delete_folder_contents(&p);
+            freed = freed.saturating_add(f);
+            removed += r;
+            skipped += s;
+            let _ = fs::remove_dir(&p);
         }
     }
-    (freed, removed)
+    (freed, removed, skipped)
 }
 
 fn user_temp_dir() -> PathBuf {
@@ -88,7 +94,7 @@ fn format_bytes_fr(bytes: u64) -> String {
     }
 }
 
-fn recycle_bin_size_bytes() -> (u64, u64) {
+fn recycle_bin_size_bytes_for_root(root: Option<&str>) -> (u64, u64) {
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
@@ -98,11 +104,20 @@ fn recycle_bin_size_bytes() -> (u64, u64) {
             i64Size: 0,
             i64NumItems: 0,
         };
-        if SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() {
+        let wide: Option<Vec<u16>> = root.map(|r| r.encode_utf16().chain(std::iter::once(0)).collect());
+        let ptr = match &wide {
+            Some(w) => PCWSTR(w.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        if SHQueryRecycleBinW(ptr, &mut info).is_ok() {
             return (info.i64Size.max(0) as u64, info.i64NumItems.max(0) as u64);
         }
     }
     (0, 0)
+}
+
+fn recycle_bin_size_bytes() -> (u64, u64) {
+    recycle_bin_size_bytes_for_root(None)
 }
 
 pub fn analyze_disk_cleanup() -> Value {
@@ -187,6 +202,7 @@ pub fn run_disk_cleanup_with_emit(params: Option<&Value>, emit: &(dyn Fn(&str, V
 
     let mut freed_bytes = 0u64;
     let mut removed_files = 0u64;
+    let mut skipped_files = 0u64;
     let total_steps = (ids.len() + if empty_recycle { 1 } else { 0 }).max(1);
 
     for (idx, id) in ids.iter().enumerate() {
@@ -200,15 +216,20 @@ pub fn run_disk_cleanup_with_emit(params: Option<&Value>, emit: &(dyn Fn(&str, V
         };
         if let Some((lbl, d)) = dir {
             emit("perf:maintenance-progress", json!({ "percent": pct, "category": id, "message": format!("Nettoyage : {lbl}…") }));
-            let (f, r) = delete_folder_contents(&d);
+            let (f, r, s) = delete_folder_contents(&d);
             freed_bytes = freed_bytes.saturating_add(f);
             removed_files += r;
+            skipped_files += s;
         }
     }
 
     if empty_recycle {
         emit("perf:maintenance-progress", json!({ "percent": 94, "category": "recycleBin", "message": "Vidage de la Corbeille Windows…" }));
+        let (rb_before_bytes, rb_before_count) = recycle_bin_size_bytes();
         let _ = win_util::run_ps("Clear-RecycleBin -Force -ErrorAction SilentlyContinue");
+        let (rb_after_bytes, rb_after_count) = recycle_bin_size_bytes();
+        freed_bytes = freed_bytes.saturating_add(rb_before_bytes.saturating_sub(rb_after_bytes));
+        removed_files += rb_before_count.saturating_sub(rb_after_count);
     }
 
     let freed_mb = (freed_bytes as f64 / 1_048_576.0 * 10.0).round() / 10.0;
@@ -248,7 +269,7 @@ pub fn run_disk_cleanup_with_emit(params: Option<&Value>, emit: &(dyn Fn(&str, V
         "removedFiles": removed_files,
         "deletedFilesCount": removed_files,
         "deletedBytes": freed_bytes,
-        "skippedFilesCount": 0,
+        "skippedFilesCount": skipped_files,
         "errors": [],
         "message": format!("{freed_display} libérés ({removed_files} fichiers nettoyés).")
     })
@@ -273,11 +294,13 @@ pub fn scan_disk_junk(drive_letter: &str) -> Value {
         bytes = b1 + b2 + b3;
         files = f1 + f2 + f3;
     } else {
-        let tmp = PathBuf::from(format!("{letter}:\\Temp"));
-        if tmp.exists() {
-            let (b, f) = folder_size_bytes(&tmp, 3);
-            bytes += b;
-            files += f;
+        for rel in ["Temp", "tmp", r"Windows\Temp"] {
+            let tmp = PathBuf::from(format!("{letter}:\\{rel}"));
+            if tmp.exists() {
+                let (b, f) = folder_size_bytes(&tmp, 3);
+                bytes = bytes.saturating_add(b);
+                files += f;
+            }
         }
     }
     json!({
@@ -308,16 +331,25 @@ pub fn clean_disk_junk_with_emit(drive_letter: &str, empty_recycle: bool, emit: 
     emit("perf:maintenance-progress", json!({ "percent": 50, "category": "disk", "message": format!("Nettoyage du lecteur {letter}:…") }));
     let mut freed = 0u64;
     let mut removed = 0u64;
-    let tmp = PathBuf::from(format!("{letter}:\\Temp"));
-    if tmp.exists() {
-        let (b, f) = delete_folder_contents(&tmp);
-        freed += b;
-        removed += f;
+    let mut skipped = 0u64;
+    for rel in ["Temp", "tmp", r"Windows\Temp"] {
+        let tmp = PathBuf::from(format!("{letter}:\\{rel}"));
+        if tmp.exists() {
+            let (b, f, s) = delete_folder_contents(&tmp);
+            freed = freed.saturating_add(b);
+            removed += f;
+            skipped += s;
+        }
     }
     if empty_recycle {
+        let root = format!("{letter}:\\");
+        let (rb_before_bytes, rb_before_count) = recycle_bin_size_bytes_for_root(Some(&root));
         let _ = win_util::run_ps(&format!(
             "Clear-RecycleBin -DriveLetter '{letter}' -Force -ErrorAction SilentlyContinue"
         ));
+        let (rb_after_bytes, rb_after_count) = recycle_bin_size_bytes_for_root(Some(&root));
+        freed = freed.saturating_add(rb_before_bytes.saturating_sub(rb_after_bytes));
+        removed += rb_before_count.saturating_sub(rb_after_count);
     }
     let mb = (freed as f64 / 1_048_576.0 * 10.0).round() / 10.0;
     let display = format_bytes_fr(freed);
@@ -344,7 +376,7 @@ pub fn clean_disk_junk_with_emit(drive_letter: &str, empty_recycle: bool, emit: 
         "removedFiles": removed,
         "deletedFilesCount": removed,
         "deletedBytes": freed,
-        "skippedFilesCount": 0,
+        "skippedFilesCount": skipped,
         "errors": []
     })
 }

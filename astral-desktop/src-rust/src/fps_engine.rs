@@ -1,11 +1,17 @@
-// Moteur FPS ETW 100% natif Rust (in-process, zéro exécutable externe, zéro injection DLL).
-// Écoute directement les providers officiels Windows :
-//   - Microsoft-Windows-DXGI     ({CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}) : Present_Start (42), PresentMultiplaneOverlay_Start (55)
-//   - Microsoft-Windows-D3D9     ({783ACA0A-790E-4D7F-8451-AA850511C6B9}) : Present_Start (1)
-//   - Microsoft-Windows-DxgKrnl  ({802EC45A-1E99-4B83-9920-87C98277BA9D}) : Present_Info (184), Blit_Info (166), Flip_Info (168), FlipMultiPlaneOverlay_Info (252)
-//     (fallback automatique pour Vulkan / OpenGL / Windows 11 25H2 Build 26200+, sans double comptage).
+// Moteur FPS ETW 100% natif Rust propulsé par `ferrisetw` (in-process, zéro exécutable externe, zéro injection DLL).
+// Écoute les providers officiels Windows avec les mots-clés canal Win11 25H2 (comme Intel PresentMon) :
+//   - Microsoft-Windows-DXGI     ({CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}) kw=0x8000_0000_0000_0002 lvl=5 : Present_Start (42), PresentMultiplaneOverlay_Start (55)
+//   - Microsoft-Windows-D3D9     ({783ACA0A-790E-4D7F-8451-AA850511C6B9}) kw=0x8000_0000_0000_0002 lvl=5 : Present_Start (1)
+//   - Microsoft-Windows-DxgKrnl  ({802EC45A-1E99-4B83-9920-87C98277BA9D}) kw=0x4000_0000_0800_0001 lvl=5 : Present_Info (184), PresentHistory_Start (171),
+//     PresentHistoryDetailed_Start (215), Blit_Info (166), Flip_Info (168), IndependentFlip_Info (266), FlipMultiPlaneOverlay_Info (252)
 
 use crate::win_util;
+use ferrisetw::parser::Parser;
+use ferrisetw::provider::{EventFilter, Provider};
+use ferrisetw::trace::{ClockType, LoggingMode, TraceProperties};
+use ferrisetw::{
+    EventRecord, GUID, SchemaLocator, UserTrace, query_running_trace_names, stop_trace_by_name,
+};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -14,33 +20,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, WIN32_ERROR};
-use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, ENABLE_TRACE_PARAMETERS,
-    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
-    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
-    OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
-};
-use windows::Win32::System::Performance::QueryPerformanceFrequency;
-use windows_core::{GUID, PCWSTR, PWSTR};
-
 const DXGI_GUID: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 const D3D9_GUID: GUID = GUID::from_u128(0x783aca0a_790e_4d7f_8451_aa850511c6b9);
 const DXGKRNL_GUID: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
 
-const DXGI_KW_PRESENT: u64 = 0x2;
-const D3D9_KW_PRESENT: u64 = 0x2;
-const DXGKRNL_KW_BASE: u64 = 0x1;
-const TRACE_LEVEL_INFORMATION: u8 = 4;
+// Mots-clés complets incluant les bits de canal Windows 11 24H2/25H2 (bit 63 Analytic, bit 62 Performance, bit 27 Win11 Present)
+const DXGI_KW_PRESENT: u64 = 0x8000_0000_0000_0002;
+const D3D9_KW_PRESENT: u64 = 0x8000_0000_0000_0002;
+const DXGKRNL_KW_PRESENT: u64 = 0x4000_0000_0800_0001;
+const TRACE_LEVEL_VERBOSE: u8 = 5;
 
 const DXGI_EVENT_PRESENT_START: u16 = 42;
 const DXGI_EVENT_PRESENT_MPO_START: u16 = 55;
 const D3D9_EVENT_PRESENT_START: u16 = 1;
 const DXGKRNL_EVENT_PRESENT_INFO: u16 = 184;
+const DXGKRNL_EVENT_PRESENT_HISTORY_START: u16 = 171;
+const DXGKRNL_EVENT_PRESENT_HISTORY_DETAILED_START: u16 = 215;
 const DXGKRNL_EVENT_BLIT_INFO: u16 = 166;
 const DXGKRNL_EVENT_FLIP_INFO: u16 = 168;
+const DXGKRNL_EVENT_INDEPENDENT_FLIP_INFO: u16 = 266;
 const DXGKRNL_EVENT_FLIP_MPO_INFO: u16 = 252;
+
+const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
+const DXGI_PRESENT_TEST_FLAG: u32 = 1;
+
+// `UserTrace` de ferrisetw n'active pas PROCESS_TRACE_MODE_RAW_TIMESTAMP : Windows fournit FILETIME 100 ns (10 MHz)
+const FILETIME_TICKS_PER_SEC: f64 = 10_000_000.0;
 
 const MAX_SAMPLES: usize = 180;
 const FPS_WINDOW: Duration = Duration::from_millis(850);
@@ -109,8 +114,11 @@ impl FrameSource {
             Self::Dxgi => "DXGI",
             Self::D3d9 => "D3D9",
             Self::DxgKrnl(DXGKRNL_EVENT_PRESENT_INFO) => "DxgKrnl:Present",
+            Self::DxgKrnl(DXGKRNL_EVENT_PRESENT_HISTORY_START) => "DxgKrnl:History",
+            Self::DxgKrnl(DXGKRNL_EVENT_PRESENT_HISTORY_DETAILED_START) => "DxgKrnl:HistoryDet",
             Self::DxgKrnl(DXGKRNL_EVENT_BLIT_INFO) => "DxgKrnl:Blit",
             Self::DxgKrnl(DXGKRNL_EVENT_FLIP_INFO) => "DxgKrnl:Flip",
+            Self::DxgKrnl(DXGKRNL_EVENT_INDEPENDENT_FLIP_INFO) => "DxgKrnl:IFlip",
             Self::DxgKrnl(DXGKRNL_EVENT_FLIP_MPO_INFO) => "DxgKrnl:FlipMPO",
             Self::DxgKrnl(_) => "DxgKrnl",
         }
@@ -119,12 +127,37 @@ impl FrameSource {
 
 fn dxgkrnl_priority(event_id: u16) -> u8 {
     match event_id {
-        DXGKRNL_EVENT_PRESENT_INFO => 4,
-        DXGKRNL_EVENT_BLIT_INFO => 3,
-        DXGKRNL_EVENT_FLIP_INFO => 2,
+        DXGKRNL_EVENT_PRESENT_INFO => 7,
+        DXGKRNL_EVENT_PRESENT_HISTORY_START => 6,
+        DXGKRNL_EVENT_PRESENT_HISTORY_DETAILED_START => 5,
+        DXGKRNL_EVENT_BLIT_INFO => 4,
+        DXGKRNL_EVENT_FLIP_INFO => 3,
+        DXGKRNL_EVENT_INDEPENDENT_FLIP_INFO => 2,
         DXGKRNL_EVENT_FLIP_MPO_INFO => 1,
         _ => 0,
     }
+}
+
+fn is_supported_dxgkrnl_event(event_id: u16) -> bool {
+    dxgkrnl_priority(event_id) > 0
+}
+
+#[allow(dead_code)]
+fn classify_dxgi_flags(event_flags: u16, user_data: &[u8]) -> Option<u32> {
+    let offset = if (event_flags & EVENT_HEADER_FLAG_32_BIT_HEADER) != 0 {
+        4
+    } else {
+        8
+    };
+    if user_data.len() < offset + 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        user_data[offset],
+        user_data[offset + 1],
+        user_data[offset + 2],
+        user_data[offset + 3],
+    ]))
 }
 
 #[derive(Debug, Clone)]
@@ -132,14 +165,14 @@ struct PidFrameBuffer {
     proc_name: String,
     last_um_at: Option<Instant>,
     locked_kernel_event: Option<u16>,
-    last_qpc: i64,
+    last_tick: i64,
     last_frame_at: Instant,
     last_source: FrameSource,
     samples: VecDeque<(Instant, f64)>,
 }
 
 impl PidFrameBuffer {
-    fn new(proc_name: String, source: FrameSource, qpc: i64, now: Instant) -> Self {
+    fn new(proc_name: String, source: FrameSource, tick: i64, now: Instant) -> Self {
         Self {
             proc_name,
             last_um_at: if source.is_user_mode() { Some(now) } else { None },
@@ -147,20 +180,20 @@ impl PidFrameBuffer {
                 FrameSource::DxgKrnl(id) => Some(id),
                 _ => None,
             },
-            last_qpc: qpc,
+            last_tick: tick,
             last_frame_at: now,
             last_source: source,
             samples: VecDeque::with_capacity(MAX_SAMPLES),
         }
     }
 
-    fn record(&mut self, source: FrameSource, qpc: i64, qpc_freq: f64, now: Instant) -> bool {
+    fn record(&mut self, source: FrameSource, tick: i64, tick_freq: f64, now: Instant) -> bool {
         match source {
             FrameSource::Dxgi | FrameSource::D3d9 => {
-                // Si on bascule depuis DxgKrnl vers DXGI/D3D9, repartir proprement pour éviter tout mix
+                // Bascule propre depuis DxgKrnl vers DXGI/D3D9 sans mélanger les horodatages
                 if !self.last_source.is_user_mode() {
                     self.samples.clear();
-                    self.last_qpc = qpc;
+                    self.last_tick = tick;
                     self.last_source = source;
                     self.last_um_at = Some(now);
                     self.last_frame_at = now;
@@ -180,17 +213,16 @@ impl PidFrameBuffer {
                     None => {
                         self.locked_kernel_event = Some(ev_id);
                         self.samples.clear();
-                        self.last_qpc = qpc;
+                        self.last_tick = tick;
                         self.last_source = source;
                         self.last_frame_at = now;
                         return false;
                     }
                     Some(cur_id) if cur_id != ev_id => {
-                        // Promouvoir uniquement vers un événement noyau plus fiable (Present_Info > Blit > Flip > FlipMPO)
                         if dxgkrnl_priority(ev_id) > dxgkrnl_priority(cur_id) {
                             self.locked_kernel_event = Some(ev_id);
                             self.samples.clear();
-                            self.last_qpc = qpc;
+                            self.last_tick = tick;
                             self.last_source = source;
                             self.last_frame_at = now;
                         }
@@ -201,15 +233,15 @@ impl PidFrameBuffer {
             }
         }
 
-        let prev_qpc = self.last_qpc;
-        self.last_qpc = qpc;
+        let prev_tick = self.last_tick;
+        self.last_tick = tick;
         self.last_source = source;
         self.last_frame_at = now;
 
-        if prev_qpc <= 0 || qpc <= prev_qpc || qpc_freq <= 0.0 {
+        if prev_tick <= 0 || tick <= prev_tick || tick_freq <= 0.0 {
             return false;
         }
-        let dt_ms = ((qpc - prev_qpc) as f64 / qpc_freq) * 1000.0;
+        let dt_ms = ((tick - prev_tick) as f64 / tick_freq) * 1000.0;
         if !(0.1..=5000.0).contains(&dt_ms) {
             return false;
         }
@@ -269,7 +301,7 @@ struct FpsEngineState {
     target_name: Option<String>,
     first_frame_logged: bool,
     last_purge: Instant,
-    qpc_freq: f64,
+    tick_freq: f64,
     proc_name_cache: HashMap<u32, (Instant, String, bool)>,
     pids: HashMap<u32, PidFrameBuffer>,
 }
@@ -284,7 +316,7 @@ impl Default for FpsEngineState {
             target_name: None,
             first_frame_logged: false,
             last_purge: Instant::now(),
-            qpc_freq: query_qpc_frequency(),
+            tick_freq: FILETIME_TICKS_PER_SEC,
             proc_name_cache: HashMap::new(),
             pids: HashMap::new(),
         }
@@ -314,7 +346,7 @@ impl FpsEngineState {
         (name, ignored)
     }
 
-    fn record_event_with_name(&mut self, pid: u32, proc_name: &str, source: FrameSource, qpc: i64, now: Instant) -> bool {
+    fn record_event_with_name(&mut self, pid: u32, proc_name: &str, source: FrameSource, tick: i64, now: Instant) -> bool {
         if pid == 0 || pid == std::process::id() {
             return false;
         }
@@ -325,29 +357,32 @@ impl FpsEngineState {
             self.last_purge = now;
             self.pids.retain(|_, b| now.duration_since(b.last_frame_at) <= STALE_PID_TIMEOUT);
         }
-        let freq = self.qpc_freq;
+        let freq = self.tick_freq;
         let accepted = match self.pids.get_mut(&pid) {
             Some(buf) => {
                 if buf.proc_name.is_empty() && !proc_name.is_empty() {
                     buf.proc_name = proc_name.to_string();
                 }
-                buf.record(source, qpc, freq, now)
+                buf.record(source, tick, freq, now)
             }
             None => {
-                let buf = PidFrameBuffer::new(proc_name.to_string(), source, qpc, now);
+                let buf = PidFrameBuffer::new(proc_name.to_string(), source, tick, now);
                 self.pids.insert(pid, buf);
                 false
             }
         };
-        if accepted && !self.first_frame_logged {
-            if let Some(buf) = self.pids.get(&pid) {
-                if let Some((fps, ft, _, _)) = buf.compute_metrics(now) {
-                    self.first_frame_logged = true;
-                    let label = if buf.proc_name.is_empty() { "<protected>" } else { &buf.proc_name };
-                    append_diag(&format!(
-                        "first_frame source={} pid={pid} proc={label} fps={fps} ms={ft:.2}",
-                        source.label()
-                    ));
+        if accepted {
+            ACCEPTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            if !self.first_frame_logged {
+                if let Some(buf) = self.pids.get(&pid) {
+                    if let Some((fps, ft, _, _)) = buf.compute_metrics(now) {
+                        self.first_frame_logged = true;
+                        let label = if buf.proc_name.is_empty() { "<protected>" } else { &buf.proc_name };
+                        append_diag(&format!(
+                            "first_frame source={} pid={pid} proc={label} fps={fps} ms={ft:.2}",
+                            source.label()
+                        ));
+                    }
                 }
             }
         }
@@ -359,7 +394,6 @@ impl FpsEngineState {
             !buf.samples.is_empty() && now.duration_since(buf.last_frame_at) <= ACTIVE_DISPLAY_TIMEOUT
         };
 
-        // 1. PID cible (jeu détecté dans la bibliothèque)
         if let Some(tpid) = self.target_pid {
             if let Some(buf) = self.pids.get(&tpid) {
                 if is_live(&buf) {
@@ -368,7 +402,6 @@ impl FpsEngineState {
             }
         }
 
-        // 2. Fenêtre de premier plan (si non ignorée)
         if let Some(fpid) = fg_pid {
             if let Some(buf) = self.pids.get(&fpid) {
                 if is_live(&buf) {
@@ -377,19 +410,16 @@ impl FpsEngineState {
             }
         }
 
-        // 3. Processus actif le plus bavard sur les 2 dernières secondes (ex. jeu sur 2e écran / borderless)
         self.pids
             .iter()
             .filter(|(_, b)| is_live(b))
             .max_by_key(|(_, b)| {
-                let recent = b
-                    .samples
+                b.samples
                     .iter()
                     .rev()
                     .take(60)
                     .filter(|(t, _)| now.duration_since(*t) <= ACTIVE_DISPLAY_TIMEOUT)
-                    .count();
-                recent
+                    .count()
             })
             .map(|(pid, buf)| (*pid, buf))
     }
@@ -433,13 +463,32 @@ impl FpsEngineState {
 }
 
 static STATE: OnceLock<Mutex<FpsEngineState>> = OnceLock::new();
+static ACTIVE_TRACE: OnceLock<Mutex<Option<UserTrace>>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_TRACE_HANDLE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+static RAW_TOTAL: AtomicU64 = AtomicU64::new(0);
+static RAW_DXGI: AtomicU64 = AtomicU64::new(0);
+static RAW_D3D9: AtomicU64 = AtomicU64::new(0);
+static RAW_DXGKRNL: AtomicU64 = AtomicU64::new(0);
+static IGNORED_EVENTS: AtomicU64 = AtomicU64::new(0);
+static ACCEPTED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> &'static Mutex<FpsEngineState> {
     STATE.get_or_init(|| Mutex::new(FpsEngineState::default()))
+}
+
+fn active_trace_slot() -> &'static Mutex<Option<UserTrace>> {
+    ACTIVE_TRACE.get_or_init(|| Mutex::new(None))
+}
+
+fn reset_counters() {
+    RAW_TOTAL.store(0, Ordering::Relaxed);
+    RAW_DXGI.store(0, Ordering::Relaxed);
+    RAW_D3D9.store(0, Ordering::Relaxed);
+    RAW_DXGKRNL.store(0, Ordering::Relaxed);
+    IGNORED_EVENTS.store(0, Ordering::Relaxed);
+    ACCEPTED_FRAMES.store(0, Ordering::Relaxed);
 }
 
 fn diag_path() -> PathBuf {
@@ -460,21 +509,6 @@ fn append_diag(line: &str) {
     }
 }
 
-fn session_name_wide() -> Vec<u16> {
-    let name = format!("VanguardFpsEtw_{}", std::process::id());
-    name.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn query_qpc_frequency() -> f64 {
-    let mut freq = 0i64;
-    unsafe {
-        if QueryPerformanceFrequency(&mut freq).is_ok() && freq > 0 {
-            return freq as f64;
-        }
-    }
-    10_000_000.0
-}
-
 fn query_process_basename(pid: u32) -> Option<String> {
     unsafe {
         use windows::Win32::Foundation::CloseHandle;
@@ -482,6 +516,7 @@ fn query_process_basename(pid: u32) -> Option<String> {
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         };
+        use windows_core::PWSTR;
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
@@ -520,102 +555,127 @@ fn foreground_window_pid() -> Option<u32> {
     }
 }
 
-fn build_trace_properties_buf(name_wide: &[u16]) -> (Vec<u8>, usize) {
-    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let name_bytes = name_wide.len() * 2;
-    let total = props_size + name_bytes + 4;
-    let mut buf = vec![0u8; total];
-    let props = unsafe { &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
-    props.Wnode.BufferSize = total as u32;
-    props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-    props.Wnode.ClientContext = 1; // QPC timestamps
-    props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    props.BufferSize = 64; // 64 KB
-    props.MinimumBuffers = 4;
-    props.MaximumBuffers = 32;
-    props.FlushTimer = 1; // Flush every 1s max
-    props.LoggerNameOffset = props_size as u32;
-    unsafe {
-        let dst = buf.as_mut_ptr().add(props_size) as *mut u16;
-        std::ptr::copy_nonoverlapping(name_wide.as_ptr(), dst, name_wide.len());
-    }
-    (buf, total)
-}
-
-fn stop_existing_session_by_name(name_wide: &[u16]) {
-    let (mut buf, _) = build_trace_properties_buf(name_wide);
-    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-    unsafe {
-        let _ = ControlTraceW(
-            CONTROLTRACE_HANDLE::default(),
-            PCWSTR(name_wide.as_ptr()),
-            props,
-            EVENT_TRACE_CONTROL_STOP,
-        );
-    }
-}
-
-fn classify_event(provider: &GUID, event_id: u16, user_data: &[u8]) -> Option<FrameSource> {
-    if *provider == DXGI_GUID {
-        if event_id == DXGI_EVENT_PRESENT_START || event_id == DXGI_EVENT_PRESENT_MPO_START {
-            // DXGI Present_Start payload: pIDXGISwapChain (u64, 0..8), Flags (u32, 8..12)
-            // Ignorer DXGI_PRESENT_TEST (bit 0)
-            if user_data.len() >= 12 {
-                let flags = u32::from_le_bytes([user_data[8], user_data[9], user_data[10], user_data[11]]);
-                if (flags & 1) != 0 {
-                    return None;
-                }
+fn cleanup_stale_sessions() {
+    if let Ok(names) = query_running_trace_names() {
+        for os_name in names {
+            let s = os_name.to_string_lossy();
+            if s.starts_with("VanguardFpsEtw_") {
+                let _ = stop_trace_by_name(s.as_ref());
             }
-            return Some(FrameSource::Dxgi);
         }
-        return None;
     }
-    if *provider == D3D9_GUID {
-        if event_id == D3D9_EVENT_PRESENT_START {
-            return Some(FrameSource::D3d9);
-        }
-        return None;
-    }
-    if *provider == DXGKRNL_GUID {
-        if matches!(
-            event_id,
-            DXGKRNL_EVENT_PRESENT_INFO
-                | DXGKRNL_EVENT_BLIT_INFO
-                | DXGKRNL_EVENT_FLIP_INFO
-                | DXGKRNL_EVENT_FLIP_MPO_INFO
-        ) {
-            return Some(FrameSource::DxgKrnl(event_id));
-        }
-        return None;
-    }
-    None
 }
 
-unsafe extern "system" fn event_record_callback(record: *mut EVENT_RECORD) {
-    if record.is_null() {
-        return;
-    }
-    let rec = unsafe { &*record };
-    let hdr = &rec.EventHeader;
-    let user_data = if !rec.UserData.is_null() && rec.UserDataLength > 0 {
-        unsafe { std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize) }
-    } else {
-        &[]
-    };
-    let Some(source) = classify_event(&hdr.ProviderId, hdr.EventDescriptor.Id, user_data) else {
-        return;
-    };
-    let pid = hdr.ProcessId;
+fn record_parsed_event(pid: u32, source: FrameSource, tick: i64) {
     if pid == 0 || pid == std::process::id() {
+        IGNORED_EVENTS.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let now = Instant::now();
     if let Ok(mut st) = state().lock() {
         let (name, ignored) = st.resolve_proc(pid, now);
-        if !ignored {
-            st.record_event_with_name(pid, &name, source, hdr.TimeStamp, now);
+        if ignored {
+            IGNORED_EVENTS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            st.record_event_with_name(pid, &name, source, tick, now);
         }
     }
+}
+
+fn build_providers(with_event_id_filter: bool) -> (Provider, Provider, Provider) {
+    let mut dxgi_builder = Provider::by_guid(DXGI_GUID)
+        .any(DXGI_KW_PRESENT)
+        .level(TRACE_LEVEL_VERBOSE)
+        .add_callback(|record: &EventRecord, schema_locator: &SchemaLocator| {
+            RAW_TOTAL.fetch_add(1, Ordering::Relaxed);
+            RAW_DXGI.fetch_add(1, Ordering::Relaxed);
+            let ev_id = record.event_id();
+            if ev_id != DXGI_EVENT_PRESENT_START && ev_id != DXGI_EVENT_PRESENT_MPO_START {
+                return;
+            }
+            // Ignorer DXGI_PRESENT_TEST (bit 0) en utilisant le schéma TDH (gère 32-bit WOW64 et 64-bit automatiquement)
+            if let Ok(schema) = schema_locator.event_schema(record) {
+                let parser = Parser::create(record, &schema);
+                if let Ok(flags) = parser.try_parse::<u32>("Flags") {
+                    if (flags & DXGI_PRESENT_TEST_FLAG) != 0 {
+                        IGNORED_EVENTS.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+            record_parsed_event(record.process_id(), FrameSource::Dxgi, record.raw_timestamp());
+        });
+
+    let mut d3d9_builder = Provider::by_guid(D3D9_GUID)
+        .any(D3D9_KW_PRESENT)
+        .level(TRACE_LEVEL_VERBOSE)
+        .add_callback(|record: &EventRecord, _: &SchemaLocator| {
+            RAW_TOTAL.fetch_add(1, Ordering::Relaxed);
+            RAW_D3D9.fetch_add(1, Ordering::Relaxed);
+            if record.event_id() != D3D9_EVENT_PRESENT_START {
+                return;
+            }
+            record_parsed_event(record.process_id(), FrameSource::D3d9, record.raw_timestamp());
+        });
+
+    let mut dxgkrnl_builder = Provider::by_guid(DXGKRNL_GUID)
+        .any(DXGKRNL_KW_PRESENT)
+        .level(TRACE_LEVEL_VERBOSE)
+        .add_callback(|record: &EventRecord, _: &SchemaLocator| {
+            RAW_TOTAL.fetch_add(1, Ordering::Relaxed);
+            RAW_DXGKRNL.fetch_add(1, Ordering::Relaxed);
+            let ev_id = record.event_id();
+            if !is_supported_dxgkrnl_event(ev_id) {
+                return;
+            }
+            record_parsed_event(
+                record.process_id(),
+                FrameSource::DxgKrnl(ev_id),
+                record.raw_timestamp(),
+            );
+        });
+
+    if with_event_id_filter {
+        dxgi_builder = dxgi_builder.add_filter(EventFilter::ByEventIds(vec![
+            DXGI_EVENT_PRESENT_START,
+            DXGI_EVENT_PRESENT_MPO_START,
+        ]));
+        d3d9_builder = d3d9_builder.add_filter(EventFilter::ByEventIds(vec![D3D9_EVENT_PRESENT_START]));
+        dxgkrnl_builder = dxgkrnl_builder.add_filter(EventFilter::ByEventIds(vec![
+            DXGKRNL_EVENT_PRESENT_HISTORY_START,
+            DXGKRNL_EVENT_PRESENT_HISTORY_DETAILED_START,
+            DXGKRNL_EVENT_PRESENT_INFO,
+            DXGKRNL_EVENT_BLIT_INFO,
+            DXGKRNL_EVENT_FLIP_INFO,
+            DXGKRNL_EVENT_INDEPENDENT_FLIP_INFO,
+            DXGKRNL_EVENT_FLIP_MPO_INFO,
+        ]));
+    }
+
+    (dxgi_builder.build(), d3d9_builder.build(), dxgkrnl_builder.build())
+}
+
+fn start_user_trace(session_name: &str, with_event_id_filter: bool) -> Result<UserTrace, String> {
+    let (dxgi, d3d9, dxgkrnl) = build_providers(with_event_id_filter);
+    let props = TraceProperties {
+        buffer_size: 64,
+        min_buffer: 4,
+        max_buffer: 64,
+        flush_timer: Duration::from_secs(1),
+        log_file_mode: LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+            | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+    };
+    UserTrace::new()
+        .named(session_name.to_string())
+        .stop_if_exist(true)
+        .set_trace_properties(props)
+        .set_clock_type(ClockType::QueryPerformanceCounter)
+        .isolate_callback_panics()
+        .enable(dxgi)
+        .enable(d3d9)
+        .enable(dxgkrnl)
+        .start_and_process()
+        .map_err(|e| e.to_string())
 }
 
 pub fn is_running() -> bool {
@@ -649,6 +709,7 @@ pub fn start(pid: u32, name: Option<String>) {
 
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     RUNNING.store(true, Ordering::SeqCst);
+    reset_counters();
 
     if let Ok(mut st) = state().lock() {
         st.is_capturing = false;
@@ -659,139 +720,81 @@ pub fn start(pid: u32, name: Option<String>) {
     }
 
     let is_adm = win_util::is_admin();
+    let session_name = format!("VanguardFpsEtw_{}_{}", std::process::id(), generation);
     reset_diag(&format!(
-        "start engine=native-rust-etw pid={} admin={is_adm} target_pid={pid}",
+        "start engine=ferrisetw session={session_name} pid={} admin={is_adm} target_pid={pid}",
         std::process::id()
     ));
 
     std::thread::Builder::new()
         .name("vanguard-fps-etw".into())
         .spawn(move || {
-            let name_wide = session_name_wide();
-            stop_existing_session_by_name(&name_wide);
+            cleanup_stale_sessions();
 
-            let (mut buf, _) = build_trace_properties_buf(&name_wide);
-            let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-            let mut session_handle = CONTROLTRACE_HANDLE::default();
-            let err = unsafe { StartTraceW(&mut session_handle, PCWSTR(name_wide.as_ptr()), props) };
-            let err = if err == ERROR_ALREADY_EXISTS {
-                stop_existing_session_by_name(&name_wide);
-                let (mut buf2, _) = build_trace_properties_buf(&name_wide);
-                unsafe { StartTraceW(&mut session_handle, PCWSTR(name_wide.as_ptr()), buf2.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) }
-            } else {
-                err
+            let trace_res = match start_user_trace(&session_name, true) {
+                Ok(t) => {
+                    append_diag(&format!(
+                        "started filtered=true dxgi_kw=0x{DXGI_KW_PRESENT:x} d3d9_kw=0x{D3D9_KW_PRESENT:x} dxgkrnl_kw=0x{DXGKRNL_KW_PRESENT:x} lvl={TRACE_LEVEL_VERBOSE}"
+                    ));
+                    Ok(t)
+                }
+                Err(first_err) => {
+                    append_diag(&format!("filtered_start_failed error={first_err}; retrying unfiltered"));
+                    start_user_trace(&session_name, false)
+                }
             };
 
-            if err != WIN32_ERROR(0) {
-                let code = err.0;
-                append_diag(&format!("StartTraceW failed error={code}"));
-                if GENERATION.load(Ordering::SeqCst) == generation {
-                    RUNNING.store(false, Ordering::SeqCst);
+            match trace_res {
+                Ok(trace) => {
+                    if GENERATION.load(Ordering::SeqCst) != generation {
+                        let _ = trace.stop();
+                        return;
+                    }
+                    if let Ok(mut slot) = active_trace_slot().lock() {
+                        *slot = Some(trace);
+                    }
                     if let Ok(mut st) = state().lock() {
-                        st.is_capturing = false;
-                        if code == 5 {
+                        st.is_capturing = true;
+                        st.status = "Capture en cours".into();
+                        st.status_message = "En attente de trames 3D…".into();
+                    }
+
+                    // Résumé de diagnostic unique 5s après le démarrage
+                    std::thread::Builder::new()
+                        .name("vanguard-fps-diag".into())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_secs(5));
+                            if GENERATION.load(Ordering::SeqCst) == generation && is_running() {
+                                append_diag(&format!(
+                                    "diag_5s total={} dxgi={} d3d9={} dxgkrnl={} ignored={} accepted={}",
+                                    RAW_TOTAL.load(Ordering::Relaxed),
+                                    RAW_DXGI.load(Ordering::Relaxed),
+                                    RAW_D3D9.load(Ordering::Relaxed),
+                                    RAW_DXGKRNL.load(Ordering::Relaxed),
+                                    IGNORED_EVENTS.load(Ordering::Relaxed),
+                                    ACCEPTED_FRAMES.load(Ordering::Relaxed),
+                                ));
+                            }
+                        })
+                        .ok();
+                }
+                Err(err) => {
+                    append_diag(&format!("start_failed error={err}"));
+                    if GENERATION.load(Ordering::SeqCst) == generation {
+                        RUNNING.store(false, Ordering::SeqCst);
+                        let is_denied = err.to_lowercase().contains("access is denied")
+                            || err.to_lowercase().contains("accès refusé")
+                            || err.contains("(os error 5)");
+                        if let Ok(mut st) = state().lock() {
+                            st.is_capturing = false;
                             st.status = "Capture refusée".into();
-                            st.status_message = "Exécutez en administrateur pour capturer les FPS".into();
-                        } else {
-                            st.status = "Capture refusée".into();
-                            st.status_message = format!("Erreur ETW Windows ({code})");
+                            st.status_message = if is_denied {
+                                "Exécutez en administrateur pour capturer les FPS".into()
+                            } else {
+                                format!("Erreur ETW Windows : {err}")
+                            };
                         }
                     }
-                }
-                return;
-            }
-
-            ACTIVE_SESSION_HANDLE.store(session_handle.Value, Ordering::SeqCst);
-
-            let mut enabled_any = false;
-            for (label, guid, kw) in [
-                ("DXGI", &DXGI_GUID, DXGI_KW_PRESENT),
-                ("D3D9", &D3D9_GUID, D3D9_KW_PRESENT),
-                ("DxgKrnl", &DXGKRNL_GUID, DXGKRNL_KW_BASE),
-            ] {
-                let params = ENABLE_TRACE_PARAMETERS {
-                    Version: 2,
-                    ..Default::default()
-                };
-                let e = unsafe {
-                    EnableTraceEx2(
-                        session_handle,
-                        guid,
-                        EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
-                        TRACE_LEVEL_INFORMATION,
-                        kw,
-                        0,
-                        0,
-                        Some(&params),
-                    )
-                };
-                if e == WIN32_ERROR(0) {
-                    enabled_any = true;
-                    append_diag(&format!("enabled provider={label} kw=0x{kw:x}"));
-                } else {
-                    append_diag(&format!("enable_failed provider={label} error={}", e.0));
-                }
-            }
-
-            if !enabled_any {
-                stop_existing_session_by_name(&name_wide);
-                if GENERATION.load(Ordering::SeqCst) == generation {
-                    RUNNING.store(false, Ordering::SeqCst);
-                    if let Ok(mut st) = state().lock() {
-                        st.status = "Capture refusée".into();
-                        st.status_message = "Aucun provider ETW graphique activable".into();
-                    }
-                }
-                return;
-            }
-
-            let mut logger_name = name_wide.clone();
-            let mut logfile = EVENT_TRACE_LOGFILEW::default();
-            logfile.LoggerName = PWSTR(logger_name.as_mut_ptr());
-            logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-            logfile.Anonymous2.EventRecordCallback = Some(event_record_callback);
-
-            let trace_handle = unsafe { OpenTraceW(&mut logfile) };
-            if trace_handle.Value == u64::MAX {
-                append_diag("OpenTraceW failed INVALID_PROCESSTRACE_HANDLE");
-                stop_existing_session_by_name(&name_wide);
-                if GENERATION.load(Ordering::SeqCst) == generation {
-                    RUNNING.store(false, Ordering::SeqCst);
-                    if let Ok(mut st) = state().lock() {
-                        st.status = "Capture refusée".into();
-                        st.status_message = "Impossible d'ouvrir le flux ETW temps réel".into();
-                    }
-                }
-                return;
-            }
-
-            ACTIVE_TRACE_HANDLE.store(trace_handle.Value, Ordering::SeqCst);
-            if GENERATION.load(Ordering::SeqCst) == generation {
-                if let Ok(mut st) = state().lock() {
-                    st.is_capturing = true;
-                    st.status = "Capture en cours".into();
-                    st.status_message = "En attente de trames 3D…".into();
-                }
-            }
-
-            let handles = [trace_handle];
-            let pt_err = unsafe { ProcessTrace(&handles, None, None) };
-            append_diag(&format!("ProcessTrace exited code={}", pt_err.0));
-
-            unsafe {
-                let _ = CloseTrace(trace_handle);
-            }
-            stop_existing_session_by_name(&name_wide);
-
-            if GENERATION.load(Ordering::SeqCst) == generation {
-                ACTIVE_SESSION_HANDLE.store(0, Ordering::SeqCst);
-                ACTIVE_TRACE_HANDLE.store(u64::MAX, Ordering::SeqCst);
-                RUNNING.store(false, Ordering::SeqCst);
-                if let Ok(mut st) = state().lock() {
-                    st.is_capturing = false;
-                    st.pids.clear();
-                    st.status = "En attente".into();
-                    st.status_message = "En attente de trames 3D…".into();
                 }
             }
         })
@@ -800,28 +803,12 @@ pub fn start(pid: u32, name: Option<String>) {
 
 pub fn stop() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    let trace_val = ACTIVE_TRACE_HANDLE.swap(u64::MAX, Ordering::SeqCst);
-    if trace_val != u64::MAX {
-        unsafe {
-            let _ = CloseTrace(windows::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
-                Value: trace_val,
-            });
+    if let Ok(mut slot) = active_trace_slot().lock() {
+        if let Some(trace) = slot.take() {
+            let _ = trace.stop();
         }
     }
-    let name_wide = session_name_wide();
-    let sess_val = ACTIVE_SESSION_HANDLE.swap(0, Ordering::SeqCst);
-    if sess_val != 0 {
-        let (mut buf, _) = build_trace_properties_buf(&name_wide);
-        unsafe {
-            let _ = ControlTraceW(
-                CONTROLTRACE_HANDLE { Value: sess_val },
-                PCWSTR::null(),
-                buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
-                EVENT_TRACE_CONTROL_STOP,
-            );
-        }
-    }
-    stop_existing_session_by_name(&name_wide);
+    cleanup_stale_sessions();
     RUNNING.store(false, Ordering::SeqCst);
     if let Ok(mut st) = state().lock() {
         st.is_capturing = false;
@@ -842,11 +829,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn computes_exact_fps_frametime_and_one_percent_low_from_qpc() {
+    fn computes_exact_fps_frametime_and_one_percent_low_from_filetime_ticks() {
         let mut st = FpsEngineState::default();
-        st.qpc_freq = 10_000_000.0; // 10 MHz
+        assert_eq!(st.tick_freq, 10_000_000.0);
         let t0 = Instant::now();
-        // 60 FPS -> 16.6667 ms -> 166_667 ticks
         for i in 0..40i64 {
             let now = t0 + Duration::from_micros((i as u64) * 16_667);
             st.record_event_with_name(4242, "GTA5.exe", FrameSource::Dxgi, 1_000_000 + i * 166_667, now);
@@ -857,21 +843,27 @@ mod tests {
         assert_eq!(snap["onePercentLowFps"], 60);
         assert_eq!(snap["gameProcessName"], "GTA5.exe");
         assert_eq!(snap["source"], "DXGI");
-
-        // Reject DXGI_PRESENT_TEST (bit 0 in Flags at offset 8)
-        let mut test_payload = [0u8; 12];
-        test_payload[8] = 1;
-        assert_eq!(classify_event(&DXGI_GUID, DXGI_EVENT_PRESENT_START, &test_payload), None);
-        test_payload[8] = 0;
-        assert_eq!(classify_event(&DXGI_GUID, DXGI_EVENT_PRESENT_START, &test_payload), Some(FrameSource::Dxgi));
     }
 
     #[test]
-    fn avoids_double_counting_dxgkrnl_and_supports_vulkan_fallback() {
+    fn parses_dxgi_flags_for_both_64bit_and_32bit_wow64_headers() {
+        let mut payload64 = [0u8; 12];
+        payload64[8] = 1;
+        assert_eq!(classify_dxgi_flags(0, &payload64), Some(1));
+        payload64[8] = 0;
+        assert_eq!(classify_dxgi_flags(0, &payload64), Some(0));
+
+        let mut payload32 = [0u8; 8];
+        payload32[4] = 1;
+        assert_eq!(classify_dxgi_flags(EVENT_HEADER_FLAG_32_BIT_HEADER, &payload32), Some(1));
+        payload32[4] = 0;
+        assert_eq!(classify_dxgi_flags(EVENT_HEADER_FLAG_32_BIT_HEADER, &payload32), Some(0));
+    }
+
+    #[test]
+    fn avoids_double_counting_dxgkrnl_and_supports_present_history_fallback() {
         let mut st = FpsEngineState::default();
-        st.qpc_freq = 10_000_000.0;
         let t0 = Instant::now();
-        // PID 1001 emits DXGI -> DxgKrnl must be ignored
         for i in 0..10i64 {
             let now = t0 + Duration::from_millis((i as u64) * 10);
             st.record_event_with_name(1001, "FortniteClient-Win64-Shipping.exe", FrameSource::Dxgi, 100 + i * 100_000, now);
@@ -881,21 +873,20 @@ mod tests {
         assert_eq!(snap_dxgi["fps"], 100);
         assert_eq!(snap_dxgi["source"], "DXGI");
 
-        // PID 2002 (Vulkan) emits only DxgKrnl: locked on one event ID, ignores competing Flip_Info
+        // Fallback PresentHistory_Start (171) + promotion vers Present_Info (184)
         for i in 0..10i64 {
             let now = t0 + Duration::from_millis((i as u64) * 7);
-            st.record_event_with_name(2002, "doom.exe", FrameSource::DxgKrnl(DXGKRNL_EVENT_PRESENT_INFO), 500 + i * 70_000, now);
+            st.record_event_with_name(2002, "doom.exe", FrameSource::DxgKrnl(DXGKRNL_EVENT_PRESENT_HISTORY_START), 500 + i * 70_000, now);
             assert!(!st.record_event_with_name(2002, "doom.exe", FrameSource::DxgKrnl(DXGKRNL_EVENT_FLIP_INFO), 500 + i * 70_000 + 10_000, now));
         }
         let snap_vk = st.snapshot_json(Some(2002), t0 + Duration::from_millis(63));
         assert_eq!(snap_vk["fps"], 143);
-        assert_eq!(snap_vk["source"], "DxgKrnl:Present");
+        assert_eq!(snap_vk["source"], "DxgKrnl:History");
     }
 
     #[test]
     fn prioritizes_target_then_foreground_and_ignores_system_and_webview2() {
         let mut st = FpsEngineState::default();
-        st.qpc_freq = 10_000_000.0;
         st.target_pid = Some(9000);
         let t0 = Instant::now();
         assert!(!st.record_event_with_name(111, "msedgewebview2.exe", FrameSource::Dxgi, 100, t0));
